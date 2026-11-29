@@ -28,7 +28,12 @@ func (s *Server) handleReceiveSettingsSync(w http.ResponseWriter, r *http.Reques
 	if applied > 0 && s.settingsManager != nil {
 		s.settingsManager.Forget()
 	}
-	targets := s.applyLoggingTargets(ctx, payload.LoggingTargets)
+	targets, err := s.applyLoggingTargets(ctx, payload.LoggingTargets)
+	if err != nil {
+		logrus.WithError(err).Warn("Settings sync batch not stored whole: a change could not be checked")
+		http.Error(w, "Failed to check a synced change", http.StatusInternalServerError)
+		return
+	}
 	if (applied > 0 || targets > 0) && s.loggingManager != nil {
 		s.loggingManager.Reconfigure()
 	}
@@ -56,10 +61,14 @@ func (s *Server) applySettings(ctx context.Context, settings []cluster.SettingRo
 	return applied
 }
 
-func (s *Server) applyLoggingTargets(ctx context.Context, targets []cluster.LoggingTargetRow) int {
+func (s *Server) applyLoggingTargets(ctx context.Context, targets []cluster.LoggingTargetRow) (int, error) {
 	applied := 0
 	for _, t := range targets {
-		if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeLoggingTarget, t.ID, t.UpdatedAt) {
+		superseded, err := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeLoggingTarget, t.ID, t.UpdatedAt)
+		if err != nil {
+			return applied, err
+		}
+		if superseded {
 			continue
 		}
 		// A target of the same name under another id, as the migration of the
@@ -67,7 +76,7 @@ func (s *Server) applyLoggingTargets(ctx context.Context, targets []cluster.Logg
 		// or the one of the smaller id when both are as late.
 		var otherID string
 		var otherUpdatedAt int64
-		err := s.db.QueryRowContext(ctx, `SELECT id, updated_at FROM logging_targets WHERE name = ? AND id != ?`,
+		err = s.db.QueryRowContext(ctx, `SELECT id, updated_at FROM logging_targets WHERE name = ? AND id != ?`,
 			t.Name, t.ID).Scan(&otherID, &otherUpdatedAt)
 		switch {
 		case err == nil:
@@ -108,7 +117,7 @@ func (s *Server) applyLoggingTargets(ctx context.Context, targets []cluster.Logg
 			applied++
 		}
 	}
-	return applied
+	return applied, nil
 }
 
 // triggerSettingsSync sends the settings and logging targets to the other

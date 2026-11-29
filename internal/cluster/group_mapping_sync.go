@@ -11,7 +11,6 @@ import (
 	"github.com/maxiofs/maxiofs/internal/bgwork"
 	"io"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -54,28 +53,11 @@ func NewGroupMappingSyncManager(db *sql.DB, clusterManager *Manager) *GroupMappi
 func (m *GroupMappingSyncManager) Start(ctx context.Context) {
 
 	// Get sync interval from config
-	intervalStr, err := GetGlobalConfig(ctx, m.db, "group_mapping_sync_interval_seconds")
-	if err != nil {
-		m.log.WithError(err).Warn("Failed to get group mapping sync interval, using default 30s")
-		intervalStr = "30"
-	}
-
-	interval, err := strconv.Atoi(intervalStr)
-	if err != nil {
-		m.log.WithError(err).Warn("Invalid group mapping sync interval, using default 30s")
-		interval = 30
-	}
-
-	// Check if auto group mapping sync is enabled
-	enabledStr, err := GetGlobalConfig(ctx, m.db, "auto_group_mapping_sync_enabled")
-	if err != nil || enabledStr != "true" {
-		m.log.Info("Automatic group mapping synchronization is disabled")
-		return
-	}
-
-	m.log.WithField("interval_seconds", interval).Info("Starting group mapping synchronization manager")
-
-	m.Spawn(func() { m.syncLoop(ctx, time.Duration(interval)*time.Second) })
+	// The loop always runs: each round looks at whether the cluster has
+	// this sync on, a node that just joined before its settings arrive too.
+	interval := SyncInterval(ctx, m.db, "group_mapping_sync_interval_seconds", m.log)
+	m.log.WithField("interval_seconds", int(interval/time.Second)).Info("Starting group mapping synchronization manager")
+	m.Spawn(func() { m.syncLoop(ctx, interval) })
 }
 
 // syncLoop runs the synchronization loop
@@ -84,7 +66,7 @@ func (m *GroupMappingSyncManager) syncLoop(ctx context.Context, interval time.Du
 	defer ticker.Stop()
 
 	// Run immediately on start
-	m.syncAllMappings(ctx)
+	syncIfEnabled(ctx, m.db, "auto_group_mapping_sync_enabled", m.syncAllMappings)
 
 	for {
 		select {
@@ -95,7 +77,7 @@ func (m *GroupMappingSyncManager) syncLoop(ctx context.Context, interval time.Du
 			m.log.Info("Group mapping sync loop stopped")
 			return
 		case <-ticker.C:
-			m.syncAllMappings(ctx)
+			syncIfEnabled(ctx, m.db, "auto_group_mapping_sync_enabled", m.syncAllMappings)
 		}
 	}
 }

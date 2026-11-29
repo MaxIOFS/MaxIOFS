@@ -11,7 +11,6 @@ import (
 	"github.com/maxiofs/maxiofs/internal/bgwork"
 	"io"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -79,28 +78,11 @@ func NewUserSyncManager(db *sql.DB, clusterManager *Manager) *UserSyncManager {
 func (m *UserSyncManager) Start(ctx context.Context) {
 
 	// Get sync interval from config
-	intervalStr, err := GetGlobalConfig(ctx, m.db, "user_sync_interval_seconds")
-	if err != nil {
-		m.log.WithError(err).Warn("Failed to get user sync interval, using default 30s")
-		intervalStr = "30"
-	}
-
-	interval, err := strconv.Atoi(intervalStr)
-	if err != nil {
-		m.log.WithError(err).Warn("Invalid user sync interval, using default 30s")
-		interval = 30
-	}
-
-	// Check if auto user sync is enabled
-	enabledStr, err := GetGlobalConfig(ctx, m.db, "auto_user_sync_enabled")
-	if err != nil || enabledStr != "true" {
-		m.log.Info("Automatic user synchronization is disabled")
-		return
-	}
-
-	m.log.WithField("interval_seconds", interval).Info("Starting user synchronization manager")
-
-	m.Spawn(func() { m.syncLoop(ctx, time.Duration(interval)*time.Second) })
+	// The loop always runs: each round looks at whether the cluster has
+	// this sync on, a node that just joined before its settings arrive too.
+	interval := SyncInterval(ctx, m.db, "user_sync_interval_seconds", m.log)
+	m.log.WithField("interval_seconds", int(interval/time.Second)).Info("Starting user synchronization manager")
+	m.Spawn(func() { m.syncLoop(ctx, interval) })
 }
 
 // syncLoop runs the synchronization loop
@@ -109,7 +91,7 @@ func (m *UserSyncManager) syncLoop(ctx context.Context, interval time.Duration) 
 	defer ticker.Stop()
 
 	// Run immediately on start
-	m.syncAllUsers(ctx)
+	syncIfEnabled(ctx, m.db, "auto_user_sync_enabled", m.syncAllUsers)
 
 	for {
 		select {
@@ -120,7 +102,7 @@ func (m *UserSyncManager) syncLoop(ctx context.Context, interval time.Duration) 
 			m.log.Info("User sync loop stopped")
 			return
 		case <-ticker.C:
-			m.syncAllUsers(ctx)
+			syncIfEnabled(ctx, m.db, "auto_user_sync_enabled", m.syncAllUsers)
 		}
 	}
 }

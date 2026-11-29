@@ -3,7 +3,10 @@ package cluster
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"github.com/sirupsen/logrus"
+	"strconv"
 	"time"
 )
 
@@ -158,6 +161,126 @@ func createClusterBucketPermissionSyncTable(ctx context.Context, db *sql.DB) err
 	return err
 }
 
+// globalConfigDefaults are the cluster settings, and their values on a node
+// that holds none of its own.
+var globalConfigDefaults = map[string]struct {
+	value       string
+	description string
+}{
+	"auto_tenant_sync_enabled": {
+		value:       "true",
+		description: "Enable automatic tenant synchronization between all nodes",
+	},
+	"tenant_sync_interval_seconds": {
+		value:       "30",
+		description: "Interval for tenant synchronization checks in seconds",
+	},
+	"auto_user_sync_enabled": {
+		value:       "true",
+		description: "Enable automatic user synchronization between all nodes",
+	},
+	"user_sync_interval_seconds": {
+		value:       "30",
+		description: "Interval for user synchronization checks in seconds",
+	},
+	"auto_access_key_sync_enabled": {
+		value:       "true",
+		description: "Enable automatic access key synchronization between all nodes",
+	},
+	"access_key_sync_interval_seconds": {
+		value:       "30",
+		description: "Interval for access key synchronization checks in seconds",
+	},
+	"auto_bucket_permission_sync_enabled": {
+		value:       "true",
+		description: "Enable automatic bucket permission synchronization between all nodes",
+	},
+	"bucket_permission_sync_interval_seconds": {
+		value:       "30",
+		description: "Interval for bucket permission synchronization checks in seconds",
+	},
+	"auto_idp_provider_sync_enabled": {
+		value:       "true",
+		description: "Enable automatic IDP provider synchronization between all nodes",
+	},
+	"idp_provider_sync_interval_seconds": {
+		value:       "30",
+		description: "Interval for IDP provider synchronization checks in seconds",
+	},
+	"auto_group_mapping_sync_enabled": {
+		value:       "true",
+		description: "Enable automatic IDP group mapping synchronization between all nodes",
+	},
+	"group_mapping_sync_interval_seconds": {
+		value:       "30",
+		description: "Interval for IDP group mapping synchronization checks in seconds",
+	},
+	"auto_group_sync_enabled": {
+		value:       "true",
+		description: "Enable automatic group and group-membership synchronization between all nodes",
+	},
+	"group_sync_interval_seconds": {
+		value:       "30",
+		description: "Interval for group synchronization checks in seconds",
+	},
+	"ha.replication_factor": {
+		value:       "1",
+		description: "Cluster-wide replication factor: 1 = no replication, 2 = mirror (tolerates 1 node failure), 3 = triple copy (tolerates 2 node failures)",
+	},
+	"ha.parity": {
+		value:       "false",
+		description: "Cut the data of each write in Reed-Solomon data and parity shards over the nodes instead of keeping whole copies: one parity shard up to 4 nodes (tolerates 1 node failure), two from 5 nodes (tolerates 2)",
+	},
+	"ha.storage_classes": {
+		value:       "[]",
+		description: "Storage classes kept on nodes of their own, each with its protection, as JSON; every node in no other class is STANDARD",
+	},
+	"ha.scrub_enabled": {
+		value:       "true",
+		description: "Enable the anti-entropy scrubber that detects and repairs replica divergences",
+	},
+	"ha.scrub_interval_hours": {
+		value:       "24",
+		description: "How often the anti-entropy scrubber runs a full cycle, in hours",
+	},
+	"ha.scrub_rate_limit": {
+		value:       "50",
+		description: "Maximum objects per second compared by the anti-entropy scrubber (per node)",
+	},
+	"ha.scrub_batch_size": {
+		value:       "500",
+		description: "Number of object keys compared per checksum-batch request",
+	},
+	"ha.dead_node_threshold_hours": {
+		value:       "24",
+		description: "Hours a node must remain continuously 'unavailable' before being marked 'dead' and its replicas redistributed",
+	},
+	"ha.redistribution_check_interval_minutes": {
+		value:       "5",
+		description: "How often the dead-node reconciler scans for unavailable nodes that crossed the dead threshold",
+	},
+	"ha.redistribution_enabled": {
+		value:       "true",
+		description: "Enable automatic redistribution of replicas from dead nodes to healthy nodes (kill-switch)",
+	},
+	"ha.rebalance_enabled": {
+		value:       "true",
+		description: "Spread the copies and shards of a class again when a node's fill is more than 10 points from the class's",
+	},
+	"ha.cluster_degraded_reason": {
+		value:       "",
+		description: "Non-empty string indicates the cluster cannot maintain the configured replication factor (e.g. insufficient capacity). Cleared automatically when capacity is restored",
+	},
+	"ha.storage_pressure_threshold_percent": {
+		value:       "90",
+		description: "Disk-usage percentage at which a healthy node is flipped to 'storage_pressure' and excluded from new-write target selection",
+	},
+	"ha.storage_pressure_release_percent": {
+		value:       "85",
+		description: "Disk-usage percentage at which a node in 'storage_pressure' is restored to 'healthy' (must be lower than threshold to provide hysteresis)",
+	},
+}
+
 func createClusterGlobalConfigTable(ctx context.Context, db *sql.DB) error {
 	query := `
 	CREATE TABLE IF NOT EXISTS cluster_global_config (
@@ -172,124 +295,6 @@ func createClusterGlobalConfigTable(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 
-	defaults := map[string]struct {
-		value       string
-		description string
-	}{
-		"auto_tenant_sync_enabled": {
-			value:       "true",
-			description: "Enable automatic tenant synchronization between all nodes",
-		},
-		"tenant_sync_interval_seconds": {
-			value:       "30",
-			description: "Interval for tenant synchronization checks in seconds",
-		},
-		"auto_user_sync_enabled": {
-			value:       "true",
-			description: "Enable automatic user synchronization between all nodes",
-		},
-		"user_sync_interval_seconds": {
-			value:       "30",
-			description: "Interval for user synchronization checks in seconds",
-		},
-		"auto_access_key_sync_enabled": {
-			value:       "true",
-			description: "Enable automatic access key synchronization between all nodes",
-		},
-		"access_key_sync_interval_seconds": {
-			value:       "30",
-			description: "Interval for access key synchronization checks in seconds",
-		},
-		"auto_bucket_permission_sync_enabled": {
-			value:       "true",
-			description: "Enable automatic bucket permission synchronization between all nodes",
-		},
-		"bucket_permission_sync_interval_seconds": {
-			value:       "30",
-			description: "Interval for bucket permission synchronization checks in seconds",
-		},
-		"auto_idp_provider_sync_enabled": {
-			value:       "true",
-			description: "Enable automatic IDP provider synchronization between all nodes",
-		},
-		"idp_provider_sync_interval_seconds": {
-			value:       "30",
-			description: "Interval for IDP provider synchronization checks in seconds",
-		},
-		"auto_group_mapping_sync_enabled": {
-			value:       "true",
-			description: "Enable automatic IDP group mapping synchronization between all nodes",
-		},
-		"group_mapping_sync_interval_seconds": {
-			value:       "30",
-			description: "Interval for IDP group mapping synchronization checks in seconds",
-		},
-		"auto_group_sync_enabled": {
-			value:       "true",
-			description: "Enable automatic group and group-membership synchronization between all nodes",
-		},
-		"group_sync_interval_seconds": {
-			value:       "30",
-			description: "Interval for group synchronization checks in seconds",
-		},
-		"ha.replication_factor": {
-			value:       "1",
-			description: "Cluster-wide replication factor: 1 = no replication, 2 = mirror (tolerates 1 node failure), 3 = triple copy (tolerates 2 node failures)",
-		},
-		"ha.parity": {
-			value:       "false",
-			description: "Cut the data of each write in Reed-Solomon data and parity shards over the nodes instead of keeping whole copies: one parity shard up to 4 nodes (tolerates 1 node failure), two from 5 nodes (tolerates 2)",
-		},
-		"ha.storage_classes": {
-			value:       "[]",
-			description: "Storage classes kept on nodes of their own, each with its protection, as JSON; every node in no other class is STANDARD",
-		},
-		"ha.scrub_enabled": {
-			value:       "true",
-			description: "Enable the anti-entropy scrubber that detects and repairs replica divergences",
-		},
-		"ha.scrub_interval_hours": {
-			value:       "24",
-			description: "How often the anti-entropy scrubber runs a full cycle, in hours",
-		},
-		"ha.scrub_rate_limit": {
-			value:       "50",
-			description: "Maximum objects per second compared by the anti-entropy scrubber (per node)",
-		},
-		"ha.scrub_batch_size": {
-			value:       "500",
-			description: "Number of object keys compared per checksum-batch request",
-		},
-		"ha.dead_node_threshold_hours": {
-			value:       "24",
-			description: "Hours a node must remain continuously 'unavailable' before being marked 'dead' and its replicas redistributed",
-		},
-		"ha.redistribution_check_interval_minutes": {
-			value:       "5",
-			description: "How often the dead-node reconciler scans for unavailable nodes that crossed the dead threshold",
-		},
-		"ha.redistribution_enabled": {
-			value:       "true",
-			description: "Enable automatic redistribution of replicas from dead nodes to healthy nodes (kill-switch)",
-		},
-		"ha.rebalance_enabled": {
-			value:       "true",
-			description: "Spread the copies and shards of a class again when a node's fill is more than 10 points from the class's",
-		},
-		"ha.cluster_degraded_reason": {
-			value:       "",
-			description: "Non-empty string indicates the cluster cannot maintain the configured replication factor (e.g. insufficient capacity). Cleared automatically when capacity is restored",
-		},
-		"ha.storage_pressure_threshold_percent": {
-			value:       "90",
-			description: "Disk-usage percentage at which a healthy node is flipped to 'storage_pressure' and excluded from new-write target selection",
-		},
-		"ha.storage_pressure_release_percent": {
-			value:       "85",
-			description: "Disk-usage percentage at which a node in 'storage_pressure' is restored to 'healthy' (must be lower than threshold to provide hysteresis)",
-		},
-	}
-
 	// A default no one changed is dated at the epoch, so any change made on
 	// any node is newer: a node installed after a setting changed takes the
 	// change, and its default replaces nothing. A default seeded with the
@@ -300,7 +305,7 @@ func createClusterGlobalConfigTable(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("failed to begin transaction for cluster global config defaults: %w", err)
 	}
 	defer tx.Rollback()
-	for key, config := range defaults {
+	for key, config := range globalConfigDefaults {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO cluster_global_config (key, value, description, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?)
@@ -518,6 +523,47 @@ func GetGlobalConfig(ctx context.Context, db *sql.DB, key string) (string, error
 		return "", err
 	}
 	return value, nil
+}
+
+// syncSetting is a sync's setting: the cluster's value, or its default when
+// this node holds none, as a node that just joined until the cluster's
+// settings reach it.
+func syncSetting(ctx context.Context, db *sql.DB, key string) (string, error) {
+	value, err := GetGlobalConfig(ctx, db, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return globalConfigDefaults[key].value, nil
+	}
+	return value, err
+}
+
+// SyncEnabled reports whether an automatic sync is on. A setting that cannot
+// be read leaves this round out.
+func SyncEnabled(ctx context.Context, db *sql.DB, key string) bool {
+	value, err := syncSetting(ctx, db, key)
+	return err == nil && value == "true"
+}
+
+// syncIfEnabled runs a round of a sync when the cluster has it on.
+func syncIfEnabled(ctx context.Context, db *sql.DB, key string, sync func(context.Context)) {
+	if SyncEnabled(ctx, db, key) {
+		sync(ctx)
+	}
+}
+
+// SyncInterval is a sync's interval: its setting, else its default, else 30
+// seconds.
+func SyncInterval(ctx context.Context, db *sql.DB, key string, log *logrus.Entry) time.Duration {
+	value, err := syncSetting(ctx, db, key)
+	if err != nil {
+		log.WithError(err).Warn("Failed to read the sync interval, using 30s")
+		return 30 * time.Second
+	}
+	seconds, err := strconv.Atoi(value)
+	if err != nil || seconds <= 0 {
+		log.WithField("value", value).Warn("Invalid sync interval, using 30s")
+		return 30 * time.Second
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // SetGlobalConfig sets a global configuration value in the cluster config

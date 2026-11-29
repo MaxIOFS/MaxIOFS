@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/maxiofs/maxiofs/internal/object"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/maxiofs/maxiofs/internal/metadata"
@@ -127,22 +129,7 @@ func (s *Server) encryptionPass(ctx context.Context) error {
 
 func (s *Server) runEncryptionPassLocked(ctx context.Context) {
 	encryptor := s.objectManager.(objectEncryptor)
-
-	state := s.loadEncryptionWorkerState(ctx)
-	resumeBucket := ""
-	resumeMarker := ""
-	if state.Status == "running" || state.Status == "waiting_load" {
-		// Previous pass was interrupted (restart) — resume from its checkpoint.
-		resumeBucket = state.CurrentBucket
-		resumeMarker = state.Marker
-		logrus.WithFields(logrus.Fields{"bucket": resumeBucket, "marker": resumeMarker}).
-			Info("Encryption worker: resuming interrupted pass")
-	} else {
-		state = &encryptionWorkerState{LastRunStart: time.Now().Unix()}
-	}
-	state.Status = "running"
-	state.LastError = ""
-
+	state, resumeBucket, resumeMarker := s.encryptionPassState(ctx)
 	allBuckets, err := s.metadataStore.ListBuckets(ctx, "")
 	if err != nil {
 		logrus.WithError(err).Error("Encryption worker: failed to list buckets")
@@ -153,42 +140,23 @@ func (s *Server) runEncryptionPassLocked(ctx context.Context) {
 	}
 	state.BucketsTotal = len(allBuckets)
 	s.saveEncryptionWorkerState(ctx, state)
-
-	if resumeBucket != "" {
-		found := false
-		for _, bkt := range allBuckets {
-			bp := bkt.Name
-			if bkt.TenantID != "" {
-				bp = bkt.TenantID + "/" + bkt.Name
-			}
-			if bp == resumeBucket {
-				found = true
-				break
-			}
-		}
-		if !found {
-			logrus.WithField("bucket", resumeBucket).
-				Warn("Encryption worker: checkpoint bucket no longer exists — restarting a full pass")
-			resumeBucket = ""
-			resumeMarker = ""
-		}
+	if resumeBucket != "" && !slices.ContainsFunc(allBuckets, func(b *metadata.BucketMetadata) bool {
+		return buildBucketPath(b.TenantID, b.Name) == resumeBucket
+	}) {
+		logrus.WithField("bucket", resumeBucket).
+			Warn("Encryption worker: checkpoint bucket no longer exists — restarting a full pass")
+		resumeBucket, resumeMarker = "", ""
 	}
 
 	logrus.WithField("buckets", len(allBuckets)).Info("Encryption worker: pass started")
 	started := time.Now()
 	skipUntilResume := resumeBucket != ""
-
 	for i, bkt := range allBuckets {
 		if ctx.Err() != nil {
 			s.saveEncryptionWorkerState(ctx, state)
 			return
 		}
-
-		bucketPath := bkt.Name
-		if bkt.TenantID != "" {
-			bucketPath = bkt.TenantID + "/" + bkt.Name
-		}
-
+		bucketPath := buildBucketPath(bkt.TenantID, bkt.Name)
 		if skipUntilResume {
 			if bucketPath != resumeBucket {
 				state.BucketsDone = i + 1
@@ -196,60 +164,14 @@ func (s *Server) runEncryptionPassLocked(ctx context.Context) {
 			}
 			skipUntilResume = false
 		}
-
 		state.CurrentBucket = bucketPath
 		marker := ""
 		if bucketPath == resumeBucket {
 			marker = resumeMarker
 		}
-
-		for {
-			// Back off while the node is busy.
-			if !s.waitForLowLoad(ctx, state) {
-				return // context cancelled
-			}
-
-			result, err := s.objectManager.ListObjects(ctx, bucketPath, "", "", marker, encWorkerPageSize)
-			if err != nil {
-				logrus.WithError(err).WithField("bucket", bucketPath).
-					Error("Encryption worker: failed to list objects")
-				state.LastError = err.Error()
-				break
-			}
-
-			for _, obj := range result.Objects {
-				if ctx.Err() != nil {
-					s.saveEncryptionWorkerState(ctx, state)
-					return
-				}
-				converted, _, cErr := encryptor.EncryptExistingObject(ctx, bucketPath, obj.Key)
-				if cErr != nil {
-					state.Failed++
-					state.LastError = cErr.Error()
-					logrus.WithError(cErr).WithFields(logrus.Fields{
-						"bucket": bucketPath, "key": obj.Key,
-					}).Error("Encryption worker: conversion failed")
-					continue
-				}
-				if converted > 0 {
-					state.Converted += int64(converted)
-				} else {
-					state.Skipped++
-				}
-				// Gentle pacing between objects (same spirit as the scrubber).
-				time.Sleep(10 * time.Millisecond)
-			}
-
-			// Checkpoint after each page.
-			state.Marker = result.NextMarker
-			s.saveEncryptionWorkerState(ctx, state)
-
-			if !result.IsTruncated || result.NextMarker == "" {
-				break
-			}
-			marker = result.NextMarker
+		if !s.encryptBucket(ctx, encryptor, state, bucketPath, marker) {
+			return
 		}
-
 		state.BucketsDone = i + 1
 		state.Marker = ""
 		s.saveEncryptionWorkerState(ctx, state)
@@ -260,7 +182,6 @@ func (s *Server) runEncryptionPassLocked(ctx context.Context) {
 	state.Marker = ""
 	state.LastRunEnd = time.Now().Unix()
 	s.saveEncryptionWorkerState(ctx, state)
-
 	logrus.WithFields(logrus.Fields{
 		"duration":  time.Since(started).String(),
 		"converted": state.Converted,
@@ -269,29 +190,87 @@ func (s *Server) runEncryptionPassLocked(ctx context.Context) {
 	}).Info("Encryption worker: pass complete")
 }
 
+// encryptionPassState is the state a pass starts from: the checkpoint of a
+// pass a restart interrupted, to resume, or a new pass.
+func (s *Server) encryptionPassState(ctx context.Context) (state *encryptionWorkerState, resumeBucket, resumeMarker string) {
+	state = s.loadEncryptionWorkerState(ctx)
+	if state.Status == "running" || state.Status == "waiting_load" {
+		resumeBucket, resumeMarker = state.CurrentBucket, state.Marker
+		logrus.WithFields(logrus.Fields{"bucket": resumeBucket, "marker": resumeMarker}).
+			Info("Encryption worker: resuming interrupted pass")
+	} else {
+		state = &encryptionWorkerState{LastRunStart: time.Now().Unix()}
+	}
+	state.Status = "running"
+	state.LastError = ""
+	return state, resumeBucket, resumeMarker
+}
+
+// encryptBucket converts a bucket's plaintext objects page by page from
+// marker, checkpointing after each page and backing off while the node is
+// busy. It reports false when the pass is to stop.
+func (s *Server) encryptBucket(ctx context.Context, encryptor objectEncryptor, state *encryptionWorkerState, bucketPath, marker string) bool {
+	for {
+		if !s.waitForLowLoad(ctx, state) {
+			return false
+		}
+		result, err := s.objectManager.ListObjects(ctx, bucketPath, "", "", marker, encWorkerPageSize)
+		if err != nil {
+			logrus.WithError(err).WithField("bucket", bucketPath).
+				Error("Encryption worker: failed to list objects")
+			state.LastError = err.Error()
+			return true
+		}
+		if !s.encryptPage(ctx, encryptor, state, bucketPath, result.Objects) {
+			return false
+		}
+		state.Marker = result.NextMarker
+		s.saveEncryptionWorkerState(ctx, state)
+		if !result.IsTruncated || result.NextMarker == "" {
+			return true
+		}
+		marker = result.NextMarker
+	}
+}
+
+// encryptPage converts the objects of a page, gently paced as the scrubber
+// is. It reports false when the pass is to stop.
+func (s *Server) encryptPage(ctx context.Context, encryptor objectEncryptor, state *encryptionWorkerState, bucketPath string, objects []object.Object) bool {
+	for _, obj := range objects {
+		if ctx.Err() != nil {
+			s.saveEncryptionWorkerState(ctx, state)
+			return false
+		}
+		converted, _, err := encryptor.EncryptExistingObject(ctx, bucketPath, obj.Key)
+		switch {
+		case err != nil:
+			state.Failed++
+			state.LastError = err.Error()
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"bucket": bucketPath, "key": obj.Key,
+			}).Error("Encryption worker: conversion failed")
+			continue
+		case converted > 0:
+			state.Converted += int64(converted)
+		default:
+			state.Skipped++
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return true
+}
+
 // waitForLowLoad blocks until CPU and memory are under the thresholds.
 // Returns false only when the context is cancelled.
 func (s *Server) waitForLowLoad(ctx context.Context, state *encryptionWorkerState) bool {
 	for {
-		if s.systemMetrics == nil {
-			return true
-		}
-		cpuOK := true
-		if cpu, err := s.systemMetrics.GetCPUUsage(); err == nil && cpu > encWorkerMaxCPU {
-			cpuOK = false
-		}
-		memOK := true
-		if mem, err := s.systemMetrics.GetMemoryUsage(); err == nil && mem.UsedPercent > encWorkerMaxMemory {
-			memOK = false
-		}
-		if cpuOK && memOK {
+		if !s.nodeBusy() {
 			if state.Status == "waiting_load" {
 				state.Status = "running"
 				s.saveEncryptionWorkerState(ctx, state)
 			}
 			return true
 		}
-
 		if state.Status != "waiting_load" {
 			state.Status = "waiting_load"
 			s.saveEncryptionWorkerState(ctx, state)
@@ -303,6 +282,19 @@ func (s *Server) waitForLowLoad(ctx context.Context, state *encryptionWorkerStat
 		case <-time.After(encWorkerLoadWait):
 		}
 	}
+}
+
+// nodeBusy reports whether this node's CPU or memory is over what the worker
+// leaves to the rest of the node. A reading it cannot take is no load.
+func (s *Server) nodeBusy() bool {
+	if s.systemMetrics == nil {
+		return false
+	}
+	if cpu, err := s.systemMetrics.GetCPUUsage(); err == nil && cpu > encWorkerMaxCPU {
+		return true
+	}
+	mem, err := s.systemMetrics.GetMemoryUsage()
+	return err == nil && mem.UsedPercent > encWorkerMaxMemory
 }
 
 // loadEncryptionWorkerState reads the persisted state (fresh zero state when absent).

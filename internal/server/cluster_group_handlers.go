@@ -55,7 +55,13 @@ func (s *Server) handleReceiveGroupSync(w http.ResponseWriter, r *http.Request) 
 	}).Info("Receiving group synchronization")
 
 	// Skip a copy older than a deletion this node recorded.
-	if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeGroup, data.ID, data.UpdatedAt) {
+	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeGroup, data.ID, data.UpdatedAt)
+	if checkErr != nil {
+		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
+		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
+		return
+	}
+	if superseded {
 		logrus.WithField("group_id", data.ID).Debug("Skipping sync for deleted group (tombstone exists)")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
@@ -100,6 +106,11 @@ func (s *Server) upsertGroupAndMembers(ctx context.Context, g *groupSyncPayload)
 		}
 	case err != nil:
 		return fmt.Errorf("read local updated_at: %w", err)
+	case g.UpdatedAt < localUpdatedAt:
+		// Older than this node's copy, a copy sent before the latest change
+		// (by a coordinator that has since stood down): nothing of it is taken.
+		logrus.WithField("group_id", g.ID).Debug("Skipping group sync: local copy is newer")
+		return nil
 	default:
 		// LWW: only overwrite if incoming is strictly newer than local.
 		if g.UpdatedAt > localUpdatedAt {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -56,7 +57,9 @@ type LeaderManager struct {
 	mu sync.RWMutex
 	// isLeader and leaderUntil are read on every configuration write, so they
 	// are held in memory rather than queried.
-	isLeader    bool
+	isLeader bool
+	// onElected is what this node does when it becomes the coordinator.
+	onElected   atomic.Pointer[func()]
 	leaderUntil time.Time
 	currentTerm int64
 	knownLeader string
@@ -285,6 +288,17 @@ func (m *LeaderManager) LiveLeaseHolder(ctx context.Context) string {
 	return leaderID
 }
 
+// LeadNewCluster makes this node the coordinator of the cluster it just
+// created. It is the only node, so the majority is itself: nothing is to be
+// chosen until another node joins, and then the lease is renewed with its vote.
+func (m *LeaderManager) LeadNewCluster(ctx context.Context) error {
+	if err := m.EnsureSchema(); err != nil {
+		return err
+	}
+	m.rememberLocalID(ctx)
+	return m.campaign(ctx, false)
+}
+
 // campaign asks every node for the lease and takes it on a majority.
 func (m *LeaderManager) campaign(ctx context.Context, renewal bool) error {
 	localNodeID, err := m.clusterManager.GetLocalNodeID(ctx)
@@ -337,6 +351,13 @@ func (m *LeaderManager) campaign(ctx context.Context, renewal bool) error {
 		return fmt.Errorf("won the election but could not record the lease: %w", err)
 	}
 
+	m.becomeLeader(localNodeID, term, votes, needed)
+	return nil
+}
+
+// becomeLeader takes the lease won for term. A node that was not leading
+// says so, and does what it does as the new coordinator.
+func (m *LeaderManager) becomeLeader(localNodeID string, term int64, votes, needed int) {
 	m.mu.Lock()
 	wasLeader := m.isLeader
 	m.isLeader = true
@@ -346,12 +367,19 @@ func (m *LeaderManager) campaign(ctx context.Context, renewal bool) error {
 	m.currentTerm = term
 	m.knownLeader = localNodeID
 	m.mu.Unlock()
-
-	if !wasLeader {
-		m.log.WithFields(logrus.Fields{"term": term, "votes": votes, "needed": needed}).
-			Info("This node is now the cluster coordinator")
+	if wasLeader {
+		return
 	}
-	return nil
+	m.log.WithFields(logrus.Fields{"term": term, "votes": votes, "needed": needed}).
+		Info("This node is now the cluster coordinator")
+	if elected := m.onElected.Load(); elected != nil {
+		go (*elected)()
+	}
+}
+
+// OnElected sets what this node does when it becomes the coordinator.
+func (m *LeaderManager) OnElected(fn func()) {
+	m.onElected.Store(&fn)
 }
 
 // electionRound is the outcome of asking every node once: how many voted for

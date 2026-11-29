@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"sort"
-	"strconv"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -52,34 +51,18 @@ func NewGroupSyncManager(db *sql.DB, clusterManager *Manager) *GroupSyncManager 
 // Start begins the group synchronization loop.
 func (m *GroupSyncManager) Start(ctx context.Context) {
 
-	intervalStr, err := GetGlobalConfig(ctx, m.db, "group_sync_interval_seconds")
-	if err != nil {
-		m.log.WithError(err).Warn("Failed to get group sync interval, using default 30s")
-		intervalStr = "30"
-	}
-
-	interval, err := strconv.Atoi(intervalStr)
-	if err != nil {
-		m.log.WithError(err).Warn("Invalid group sync interval, using default 30s")
-		interval = 30
-	}
-
-	enabledStr, err := GetGlobalConfig(ctx, m.db, "auto_group_sync_enabled")
-	if err != nil || enabledStr != "true" {
-		m.log.Info("Automatic group synchronization is disabled")
-		return
-	}
-
-	m.log.WithField("interval_seconds", interval).Info("Starting group synchronization manager")
-
-	m.Spawn(func() { m.syncLoop(ctx, time.Duration(interval)*time.Second) })
+	// The loop always runs: each round looks at whether the cluster has
+	// this sync on, a node that just joined before its settings arrive too.
+	interval := SyncInterval(ctx, m.db, "group_sync_interval_seconds", m.log)
+	m.log.WithField("interval_seconds", int(interval/time.Second)).Info("Starting group synchronization manager")
+	m.Spawn(func() { m.syncLoop(ctx, interval) })
 }
 
 func (m *GroupSyncManager) syncLoop(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	m.syncAllGroups(ctx)
+	syncIfEnabled(ctx, m.db, "auto_group_sync_enabled", m.syncAllGroups)
 
 	for {
 		select {
@@ -90,7 +73,7 @@ func (m *GroupSyncManager) syncLoop(ctx context.Context, interval time.Duration)
 			m.log.Info("Group sync loop stopped")
 			return
 		case <-ticker.C:
-			m.syncAllGroups(ctx)
+			syncIfEnabled(ctx, m.db, "auto_group_sync_enabled", m.syncAllGroups)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package server
 // Console API handlers for STS temporary credentials. See docs/reference/api.md.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -52,13 +53,11 @@ func (s *Server) startSTSSessionSweep(ctx context.Context, interval time.Duratio
 // POST /api/internal/cluster/sts-session-sync
 func (s *Server) handleReceiveSTSSessionSync(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-
 	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
 	if !ok {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-
 	var payload cluster.STSSessionSyncPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
@@ -66,52 +65,12 @@ func (s *Server) handleReceiveSTSSessionSync(w http.ResponseWriter, r *http.Requ
 	}
 	defer r.Body.Close()
 
-	now := time.Now().Unix()
-	applied := 0
-	for _, sess := range payload.Sessions {
-		// Never resurrect a session this node already knows was revoked, and
-		// don't bother storing one that is already expired.
-		if hasDeletion, _ := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeSTSSession, sess.TempAccessKeyID); hasDeletion {
-			continue
-		}
-		if sess.ExpiresAt <= now {
-			continue
-		}
-
-		var policy, roleARN, roleSessionName interface{}
-		if sess.SessionPolicy != "" {
-			policy = sess.SessionPolicy
-		}
-		if sess.RoleARN != "" {
-			roleARN = sess.RoleARN
-		}
-		if sess.RoleSessionName != "" {
-			roleSessionName = sess.RoleSessionName
-		}
-
-		// A batch from a node that predates role sessions carries no mode; treat
-		// it as a plain session, which is what it was there.
-		policyMode := sess.PolicyMode
-		if policyMode == "" {
-			policyMode = auth.STSPolicyModeRestrict
-		}
-
-		_, err := s.db.ExecContext(ctx, `
-			INSERT OR REPLACE INTO sts_sessions
-			(temp_access_key_id, secret_access_key, session_token, user_id, session_policy,
-			 role_arn, role_session_name, policy_mode, created_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, sess.TempAccessKeyID, sess.SecretAccessKey, sess.SessionToken,
-			sess.UserID, policy, roleARN, roleSessionName, policyMode,
-			sess.CreatedAt, sess.ExpiresAt)
-		if err != nil {
-			logrus.WithError(err).WithField("temp_access_key_id", sess.TempAccessKeyID).
-				Error("Failed to store synchronized STS session")
-			continue
-		}
-		applied++
+	applied, err := s.storeSyncedSTSSessions(ctx, payload.Sessions)
+	if err != nil {
+		logrus.WithError(err).Warn("Synced STS sessions not stored: a revocation could not be checked")
+		http.Error(w, "Failed to check for a revocation", http.StatusInternalServerError)
+		return
 	}
-
 	revoked := 0
 	for _, keyID := range payload.Deletions {
 		// The revocation keeps the time it was made; one sent without it
@@ -135,7 +94,6 @@ func (s *Server) handleReceiveSTSSessionSync(w http.ResponseWriter, r *http.Requ
 		"applied":        applied,
 		"revoked":        revoked,
 	}).Debug("STS session sync batch applied")
-
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -143,6 +101,43 @@ func (s *Server) handleReceiveSTSSessionSync(w http.ResponseWriter, r *http.Requ
 		"applied": applied,
 		"revoked": revoked,
 	})
+}
+
+// storeSyncedSTSSessions stores the sessions a peer sends that are neither
+// expired nor revoked here: a revoked one never comes back. A revocation that
+// cannot be checked stops the batch, which the peer sends again.
+func (s *Server) storeSyncedSTSSessions(ctx context.Context, sessions []*cluster.STSSessionData) (int, error) {
+	now := time.Now().Unix()
+	applied := 0
+	for _, sess := range sessions {
+		if sess.ExpiresAt <= now {
+			continue
+		}
+		revoked, err := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeSTSSession, sess.TempAccessKeyID)
+		if err != nil {
+			return applied, err
+		}
+		if revoked {
+			continue
+		}
+		// A batch from a node that predates role sessions carries no mode: it
+		// was a plain session there.
+		_, err = s.db.ExecContext(ctx, `
+			INSERT OR REPLACE INTO sts_sessions
+			(temp_access_key_id, secret_access_key, session_token, user_id, session_policy,
+			 role_arn, role_session_name, policy_mode, created_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, sess.TempAccessKeyID, sess.SecretAccessKey, sess.SessionToken,
+			sess.UserID, nullableString(sess.SessionPolicy), nullableString(sess.RoleARN), nullableString(sess.RoleSessionName),
+			cmp.Or(sess.PolicyMode, auth.STSPolicyModeRestrict), sess.CreatedAt, sess.ExpiresAt)
+		if err != nil {
+			logrus.WithError(err).WithField("temp_access_key_id", sess.TempAccessKeyID).
+				Error("Failed to store synchronized STS session")
+			continue
+		}
+		applied++
+	}
+	return applied, nil
 }
 
 // stsSessionResponse is the issuance payload. The secret and token are shown

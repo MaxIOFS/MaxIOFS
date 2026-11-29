@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/cluster"
@@ -239,12 +241,10 @@ func (s *Server) handleSetClusterHA(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
 		return
 	}
-
 	if !s.clusterManager.IsClusterEnabled() {
 		s.writeError(w, "Cluster is not enabled", http.StatusBadRequest)
 		return
 	}
-
 	var req struct {
 		Factor int  `json:"factor"`
 		Parity bool `json:"parity"`
@@ -257,110 +257,20 @@ func (s *Server) handleSetClusterHA(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "factor must be 1, 2, or 3", http.StatusBadRequest)
 		return
 	}
-	// Verify enough healthy nodes of STANDARD exist for the requested factor
-	healthy, err := s.clusterManager.GetHealthyNodes(r.Context())
+	nodes, err := s.healthyStandardNodes(r.Context())
 	if err != nil {
 		s.writeError(w, "Failed to retrieve cluster nodes: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	var nodes []*cluster.Node
-	for _, n := range healthy {
-		if s.clusterManager.NodeStorageClass(r.Context(), n) == storageclass.Standard {
-			nodes = append(nodes, n)
-		}
-	}
-	if req.Parity && len(nodes) < 3 {
-		s.writeError(w, fmt.Sprintf(
-			"Not enough healthy nodes: parity requires 3 healthy nodes, cluster has %d", len(nodes),
-		), http.StatusBadRequest)
+	if err := haNodesSuffice(nodes, req.Factor, req.Parity); err != nil {
+		s.writeError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if !req.Parity && len(nodes) < req.Factor {
-		s.writeError(w, fmt.Sprintf(
-			"Not enough healthy nodes: factor %d requires %d healthy node(s), cluster has %d",
-			req.Factor, req.Factor, len(nodes),
-		), http.StatusBadRequest)
-		return
-	}
-
-	// Space validation: sum total data size across all nodes
-	// Each node that will hold a replica must have enough free space
-	var totalDataBytes int64
-	for _, n := range nodes {
-		totalDataBytes += n.CapacityUsed
-	}
-	// With replication, each replica node needs totalDataBytes / currentFactor worth of data
-	// Simplified: each node needs totalDataBytes / factor free space
-	var requiredPerNode int64
-	if req.Parity {
-		// Each node holds a shard of each write: Width/Data of the data over
-		// the nodes.
-		if layout, ok := erasure.For(len(nodes)); ok {
-			requiredPerNode = totalDataBytes * int64(layout.Width()) / int64(layout.Data) / int64(len(nodes))
-		}
-	} else {
-		requiredPerNode = totalDataBytes / int64(req.Factor)
-	}
-	requiredWithHeadroom := int64(float64(requiredPerNode) * 1.2)
-
-	type insufficientNode struct {
-		NodeID    string `json:"node_id"`
-		NodeName  string `json:"node_name"`
-		FreeBytes int64  `json:"free_bytes"`
-		NeedBytes int64  `json:"need_bytes"`
-	}
-	var insufficientNodes []insufficientNode
-
-	for _, n := range nodes {
-		freeBytes := n.CapacityTotal - n.CapacityUsed
-		if freeBytes < requiredWithHeadroom {
-			insufficientNodes = append(insufficientNodes, insufficientNode{
-				NodeID:    n.ID,
-				NodeName:  n.Name,
-				FreeBytes: freeBytes,
-				NeedBytes: requiredWithHeadroom,
-			})
-		}
-	}
-
-	if len(insufficientNodes) > 0 {
-		s.writeError(w, fmt.Sprintf(
-			"Insufficient free space on %d node(s). Each node needs at least %d bytes free (current data × 1.2 headroom).",
-			len(insufficientNodes), requiredWithHeadroom,
-		), http.StatusBadRequest)
-		return
-	}
-
-	previous, _ := s.clusterManager.GetProtection(r.Context())
-	previousSettings := s.clusterManager.PlacementSettings(r.Context())
-
-	if req.Parity {
-		err = s.clusterManager.SetParity(r.Context(), true)
-	} else {
-		err = s.clusterManager.SetReplicationFactor(r.Context(), req.Factor)
-		if err == nil && previous.Parity {
-			err = s.clusterManager.SetParity(r.Context(), false)
-		}
-	}
+	previous, current, err := s.setProtection(r.Context(), req.Factor, req.Parity)
 	if err != nil {
 		s.writeError(w, "Failed to set replication factor: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	current, _ := s.clusterManager.GetProtection(r.Context())
-
-	logrus.WithFields(logrus.Fields{
-		"previous_factor": previous.Factor,
-		"previous_parity": previous.Parity,
-		"new_factor":      current.Factor,
-		"new_parity":      current.Parity,
-	}).Info("Cluster replication factor changed")
-
-	// Every node acts on the new protection; the others are told now.
-	if current != previous {
-		s.protectionChanged(previousSettings, s.clusterManager.PlacementSettings(r.Context()))
-		s.syncMembershipNow()
-	}
-
 	message := "Replication factor updated"
 	if current.Parity {
 		message = "Parity turned on"
@@ -372,6 +282,92 @@ func (s *Server) handleSetClusterHA(w http.ResponseWriter, r *http.Request) {
 		"new_factor":      current.Factor,
 		"parity":          current.Parity,
 	})
+}
+
+// healthyStandardNodes are the healthy nodes of the STANDARD class: those a
+// protection places the data on.
+func (s *Server) healthyStandardNodes(ctx context.Context) ([]*cluster.Node, error) {
+	healthy, err := s.clusterManager.GetHealthyNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var nodes []*cluster.Node
+	for _, n := range healthy {
+		if s.clusterManager.NodeStorageClass(ctx, n) == storageclass.Standard {
+			nodes = append(nodes, n)
+		}
+	}
+	return nodes, nil
+}
+
+// haNodesSuffice checks a protection has the nodes it needs, three for parity
+// and factor for copies, and that each has room for its share of the data
+// held now, with a fifth more. The nodes without it are named.
+func haNodesSuffice(nodes []*cluster.Node, factor int, parity bool) error {
+	if parity && len(nodes) < 3 {
+		return fmt.Errorf("Not enough healthy nodes: parity requires 3 healthy nodes, cluster has %d", len(nodes))
+	}
+	if !parity && len(nodes) < factor {
+		return fmt.Errorf("Not enough healthy nodes: factor %d requires %d healthy node(s), cluster has %d", factor, factor, len(nodes))
+	}
+	var held int64
+	for _, n := range nodes {
+		held += n.CapacityUsed
+	}
+	// Copies: each node holds the data over the factor. Parity: each node a
+	// shard of each write, Width/Data of the data over the nodes.
+	var share int64
+	if parity {
+		if layout, ok := erasure.For(len(nodes)); ok {
+			share = held * int64(layout.Width()) / int64(layout.Data) / int64(len(nodes))
+		}
+	} else {
+		share = held / int64(factor)
+	}
+	need := int64(float64(share) * 1.2)
+	var short []string
+	for _, n := range nodes {
+		if n.CapacityTotal-n.CapacityUsed < need {
+			short = append(short, n.Name)
+		}
+	}
+	if len(short) > 0 {
+		return fmt.Errorf("Insufficient free space on %d node(s) (%s). Each node needs at least %d bytes free (current data × 1.2 headroom).",
+			len(short), strings.Join(short, ", "), need)
+	}
+	return nil
+}
+
+// setProtection sets the cluster to parity or to a factor of copies, and has
+// every node act on it when it changed. It gives the protection before and
+// after.
+func (s *Server) setProtection(ctx context.Context, factor int, parity bool) (cluster.Protection, cluster.Protection, error) {
+	previous, _ := s.clusterManager.GetProtection(ctx)
+	previousSettings := s.clusterManager.PlacementSettings(ctx)
+	var err error
+	if parity {
+		err = s.clusterManager.SetParity(ctx, true)
+	} else {
+		err = s.clusterManager.SetReplicationFactor(ctx, factor)
+		if err == nil && previous.Parity {
+			err = s.clusterManager.SetParity(ctx, false)
+		}
+	}
+	if err != nil {
+		return previous, previous, err
+	}
+	current, _ := s.clusterManager.GetProtection(ctx)
+	logrus.WithFields(logrus.Fields{
+		"previous_factor": previous.Factor,
+		"previous_parity": previous.Parity,
+		"new_factor":      current.Factor,
+		"new_parity":      current.Parity,
+	}).Info("Cluster replication factor changed")
+	if current != previous {
+		s.protectionChanged(previousSettings, s.clusterManager.PlacementSettings(ctx))
+		s.syncMembershipNow()
+	}
+	return previous, current, nil
 }
 
 // protectionChanged makes this node act on a change of how the cluster keeps

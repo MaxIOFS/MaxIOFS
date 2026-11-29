@@ -2,11 +2,14 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -66,6 +69,13 @@ func (s *Server) handleInitializeCluster(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, "Failed to initialize cluster: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// The node that creates a cluster coordinates it from now: a change made
+	// right after is made here, not sent to a coordinator still to be chosen.
+	if s.leaderMgr != nil {
+		if err := s.leaderMgr.LeadNewCluster(r.Context()); err != nil {
+			logrus.WithError(err).Warn("The new cluster's node could not take the coordinator's lease yet; it campaigns on its next round")
+		}
+	}
 
 	// Cluster certs were just generated — restart the cluster listener with TLS and
 	// start all cluster background services (health checker, sync managers, etc.).
@@ -108,22 +118,64 @@ type joinAnswer struct {
 // TLS certificate and starts the cluster TLS listener before answering, so the
 // adding node knows the cluster port is ready.
 func (s *Server) handleJoinCluster(w http.ResponseWriter, r *http.Request) {
+	pkg, key, err := s.openJoinPackage(r)
+	if err != nil {
+		var refusal *consoleRefusal
+		if !errors.As(err, &refusal) {
+			logrus.WithError(err).WithField("from", r.RemoteAddr).Warn("Join package refused")
+			s.writeError(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		s.writeRefusal(w, err)
+		return
+	}
+	// Every answer from here on is sealed: node A tells by the seal it is ours.
+	answer := func(status int, resp APIResponse) {
+		plain, _ := json.Marshal(resp)
+		sealed, err := sealJoin(key, plain)
+		if err != nil {
+			s.writeError(w, "Failed to seal the answer", http.StatusInternalServerError)
+			return
+		}
+		s.writeJSONWithStatus(w, status, joinAnswer{Sealed: base64.StdEncoding.EncodeToString(sealed)})
+	}
+	if err := s.acceptJoin(r.Context(), pkg); err != nil {
+		var refusal *consoleRefusal
+		if errors.As(err, &refusal) {
+			answer(refusal.status, APIResponse{Error: refusal.message})
+			return
+		}
+		answer(http.StatusInternalServerError, APIResponse{Error: err.Error()})
+		return
+	}
+	// Health checks, sync managers and the other cluster services start; a
+	// sync.Once makes it safe if they already did.
+	bgCtx := s.serverCtx
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+	s.goWorker("cluster join background services", func() {
+		s.startClusterBackgroundServices(bgCtx)
+	})
+	answer(http.StatusOK, APIResponse{Success: true, Data: map[string]interface{}{"message": "Join accepted, cluster TLS ready"}})
+}
+
+// openJoinPackage opens the join package node A sealed with this node's join
+// code, and gives the key that seals the answer. A body it cannot read is a
+// refusal; a package the code does not open is the code's error.
+func (s *Server) openJoinPackage(r *http.Request) (*cluster.ClusterJoinPackage, []byte, error) {
 	var req joinRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, "Invalid request body", http.StatusBadRequest)
-		return
+		return nil, nil, refused(http.StatusBadRequest, "Invalid request body")
 	}
 	salt, err := base64.StdEncoding.DecodeString(req.Salt)
 	if err != nil {
-		s.writeError(w, "Invalid request body", http.StatusBadRequest)
-		return
+		return nil, nil, refused(http.StatusBadRequest, "Invalid request body")
 	}
 	sealed, err := base64.StdEncoding.DecodeString(req.Package)
 	if err != nil {
-		s.writeError(w, "Invalid request body", http.StatusBadRequest)
-		return
+		return nil, nil, refused(http.StatusBadRequest, "Invalid request body")
 	}
-
 	var pkg cluster.ClusterJoinPackage
 	var key []byte
 	err = s.joinCode.use(time.Now(), func(code string) bool {
@@ -139,90 +191,96 @@ func (s *Server) handleJoinCluster(w http.ResponseWriter, r *http.Request) {
 		return true
 	})
 	if err != nil {
-		logrus.WithError(err).WithField("from", r.RemoteAddr).Warn("Join package refused")
-		s.writeError(w, err.Error(), http.StatusForbidden)
-		return
+		return nil, nil, err
 	}
-	answer := func(status int, resp APIResponse) {
-		plain, _ := json.Marshal(resp)
-		sealed, err := sealJoin(key, plain)
-		if err != nil {
-			s.writeError(w, "Failed to seal the answer", http.StatusInternalServerError)
-			return
-		}
-		s.writeJSONWithStatus(w, status, joinAnswer{Sealed: base64.StdEncoding.EncodeToString(sealed)})
-	}
+	return &pkg, key, nil
+}
 
-	if s.clusterManager.IsClusterEnabled() {
-		answer(http.StatusConflict, APIResponse{Error: "this node is already in a cluster"})
-		return
+// acceptJoin makes this node, blank and in no cluster, a member: its cert
+// from the cluster's CA, the cluster's keys, secret and JWT secret, and its
+// cluster TLS port bound, so node A treats it as reachable on its answer.
+// All of it is checked before anything is written; a write that still fails
+// is undone, and the node can be joined anew.
+func (s *Server) acceptJoin(ctx context.Context, pkg *cluster.ClusterJoinPackage) error {
+	if err := s.checkJoin(ctx, pkg); err != nil {
+		return err
 	}
-	held, err := s.heldData(r.Context())
+	if err := s.clusterManager.AcceptClusterJoin(ctx, pkg); err != nil {
+		logrus.WithError(err).Error("Failed to accept cluster join package")
+		s.undoJoin(ctx)
+		return fmt.Errorf("Failed to join cluster: %w", err)
+	}
+	if err := s.adoptClusterSecrets(ctx, pkg); err != nil {
+		s.undoJoin(ctx)
+		return err
+	}
+	if err := s.enableClusterTLS(); err != nil {
+		logrus.WithError(err).Error("Failed to start cluster TLS after join")
+		s.undoJoin(ctx)
+		return fmt.Errorf("Failed to start cluster TLS, so this node did not join: %w", err)
+	}
+	return nil
+}
+
+// checkJoin checks this node can take a join package, writing nothing: it is
+// in no cluster and holds no data, the package makes it a certificate TLS
+// takes, and the cluster's keys and secret can be adopted.
+func (s *Server) checkJoin(ctx context.Context, pkg *cluster.ClusterJoinPackage) error {
+	if s.clusterManager.IsClusterEnabled() {
+		return refused(http.StatusConflict, "this node is already in a cluster")
+	}
+	held, err := s.heldData(ctx)
 	if err != nil {
-		answer(http.StatusInternalServerError, APIResponse{Error: "Failed to check the data this node holds: " + err.Error()})
-		return
+		return fmt.Errorf("Failed to check the data this node holds: %w", err)
 	}
 	if len(held) > 0 {
-		answer(http.StatusConflict, APIResponse{Error: "Only a node without data can join a cluster; this node holds " + strings.Join(held, ", ")})
-		return
+		return refused(http.StatusConflict, "Only a node without data can join a cluster; this node holds "+strings.Join(held, ", "))
 	}
-
-	// Generate this node's cert using the CA, save config to DB, load TLS into memory.
-	if err := s.clusterManager.AcceptClusterJoin(r.Context(), &pkg); err != nil {
-		logrus.WithError(err).Error("Failed to accept cluster join package")
-		answer(http.StatusInternalServerError, APIResponse{Error: "Failed to join cluster: " + err.Error()})
-		return
+	if err := s.clusterManager.CheckJoinPackage(pkg); err != nil {
+		return fmt.Errorf("Failed to join cluster: %w", err)
 	}
+	if len(pkg.EncryptionKeys) > 0 && s.kekStore != nil {
+		if err := s.kekStore.CheckClusterKeys(pkg.EncryptionKeys); err != nil {
+			return refused(http.StatusConflict, "Failed to join cluster: "+err.Error())
+		}
+	}
+	return nil
+}
 
+// adoptClusterSecrets takes the cluster's encryption keys, its secret, with
+// which the credentials stored here are encrypted again, and its JWT secret,
+// so sessions work across nodes at once.
+func (s *Server) adoptClusterSecrets(ctx context.Context, pkg *cluster.ClusterJoinPackage) error {
 	if len(pkg.EncryptionKeys) > 0 && s.kekStore != nil {
 		if err := s.kekStore.AdoptClusterKeys(pkg.EncryptionKeys); err != nil {
 			logrus.WithError(err).Error("Failed to adopt cluster encryption keys")
-			answer(http.StatusConflict, APIResponse{Error: "Failed to join cluster: " + err.Error()})
-			return
+			return refused(http.StatusConflict, "Failed to join cluster: "+err.Error())
 		}
 	}
-
-	// The credentials this node stores are re-encrypted with the cluster's
-	// secret, which it keeps from now on.
 	if pkg.EncryptionSecret != "" && s.encSecret != nil {
-		unreadable, err := s.encSecret.Adopt(r.Context(), pkg.EncryptionSecret)
+		unreadable, err := s.encSecret.Adopt(ctx, pkg.EncryptionSecret)
 		if err != nil {
 			logrus.WithError(err).Error("Failed to adopt the cluster encryption secret")
-			answer(http.StatusInternalServerError, APIResponse{Error: "Failed to join cluster: " + err.Error()})
-			return
+			return fmt.Errorf("Failed to join cluster: %w", err)
 		}
 		if len(unreadable) > 0 {
 			logrus.WithField("credentials", unreadable).
 				Error("Stored credentials no encryption secret decrypts; enter them again")
 		}
 	}
-
-	// Synchronize the cluster JWT secret so cross-node sessions work immediately.
 	if pkg.JWTSecret != "" {
 		if setter, ok := s.authManager.(interface{ SetJWTSecret(string) }); ok {
 			setter.SetJWTSecret(pkg.JWTSecret)
 		}
 	}
+	return nil
+}
 
-	// Bind the cluster TLS port synchronously. Node A receives 200 only after
-	// this succeeds, so it can immediately treat this node as reachable on 8082.
-	if err := s.enableClusterTLS(); err != nil {
-		logrus.WithError(err).Error("Failed to start cluster TLS after join")
-		answer(http.StatusInternalServerError, APIResponse{Error: "Join succeeded but failed to start cluster TLS: " + err.Error()})
-		return
+// undoJoin takes back a join this node could not finish.
+func (s *Server) undoJoin(ctx context.Context) {
+	if err := s.clusterManager.UndoJoin(ctx); err != nil {
+		logrus.WithError(err).Error("A join this node could not finish was not undone: remove its cluster configuration before joining it again")
 	}
-
-	// Start health checker, sync managers and all other cluster background services.
-	// Uses sync.Once so it's safe to call even if already started.
-	bgCtx := s.serverCtx
-	if bgCtx == nil {
-		bgCtx = context.Background()
-	}
-	s.goWorker("cluster join background services", func() {
-		s.startClusterBackgroundServices(bgCtx)
-	})
-
-	answer(http.StatusOK, APIResponse{Success: true, Data: map[string]interface{}{"message": "Join accepted, cluster TLS ready"}})
 }
 
 // heldData lists what this node holds that keeps it out of a cluster, which
@@ -443,132 +501,201 @@ func (s *Server) handleAddClusterNode(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
 		return
 	}
+	req, err := addNodeRequestOf(r)
+	if err != nil {
+		s.writeRefusal(w, err)
+		return
+	}
+	pkg, newNode, err := s.joinPackageFor(r.Context(), req)
+	if err != nil {
+		s.writeRefusal(w, err)
+		return
+	}
+	// B is sent the package only once this node knows it can record B: a
+	// join either side cannot finish is not started.
+	if err := s.clusterManager.CheckAddNode(r.Context(), newNode); err != nil {
+		logrus.WithError(err).Error("A new node could not be recorded: its join is not started")
+		s.writeError(w, "This node could not record the new node, so it was not added: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := pushJoinPackage(r.Context(), req, pkg); err != nil {
+		s.writeRefusal(w, err)
+		return
+	}
+	// Node B answered 200 only after its TLS port was bound: it is recorded
+	// here, or it is no node of this cluster.
+	if err := s.clusterManager.AddNode(r.Context(), newNode); err != nil {
+		logrus.WithError(err).Error("Failed to register new node in cluster after successful join")
+		s.writeError(w, "The node joined, but this node could not record it: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	// Every member learns of B now, and B gets users, access keys and tenants
+	// now, not at the next periodic sync.
+	bgCtx := s.serverCtx
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+	s.goWorker("broadcast new cluster node", func() {
+		s.broadcastNewNodeToCluster(bgCtx, newNode)
+	})
+	s.goWorker("kickstart new node sync", func() {
+		s.kickstartNewNodeSync(bgCtx, newNode)
+	})
+	logrus.WithField("endpoint", req.endpoint).Info("Remote node joined cluster successfully")
+	s.writeJSON(w, map[string]interface{}{
+		"message": "Node added to cluster successfully",
+	})
+}
 
+// addNodeRequest is a node to add: its console address, its join code
+// normalized, and the name it is given.
+type addNodeRequest struct {
+	endpoint, code, name string
+}
+
+// addNodeRequestOf reads the node to add: an address and a join code valid.
+func addNodeRequestOf(r *http.Request) (addNodeRequest, error) {
 	var req struct {
 		Endpoint string `json:"endpoint"`
 		JoinCode string `json:"join_code"`
 		NodeName string `json:"node_name"`
 	}
-
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, "Invalid request body", http.StatusBadRequest)
-		return
+		return addNodeRequest{}, refused(http.StatusBadRequest, "Invalid request body")
 	}
-
 	if req.Endpoint == "" || req.JoinCode == "" {
-		s.writeError(w, "Endpoint and join code are required", http.StatusBadRequest)
-		return
+		return addNodeRequest{}, refused(http.StatusBadRequest, "Endpoint and join code are required")
 	}
 	code := normalizeJoinCode(req.JoinCode)
 	if !validJoinCode(code) {
-		s.writeError(w, "The join code is not valid: copy it from the new node's Cluster page", http.StatusBadRequest)
-		return
+		return addNodeRequest{}, refused(http.StatusBadRequest, "The join code is not valid: copy it from the new node's Cluster page")
 	}
-
-	// Parse B's console address (default port 8081).
-	remoteConsoleURL, err := parseNodeAddress(req.Endpoint, "8081")
+	// B's console address, on port 8081 when none is given.
+	console, err := parseNodeAddress(req.Endpoint, "8081")
 	if err != nil {
-		s.writeError(w, "Invalid node address: "+err.Error(), http.StatusBadRequest)
-		return
+		return addNodeRequest{}, refused(http.StatusBadRequest, "Invalid node address: "+err.Error())
 	}
-	req.Endpoint = remoteConsoleURL
+	return addNodeRequest{endpoint: console, code: code, name: req.NodeName}, nil
+}
 
-	// Get Node A's cluster config (token, region) and CA key pair for cert generation
-	config, err := s.clusterManager.GetConfig(r.Context())
+// joinPackageFor builds what node B needs to join: its ID and name, the
+// cluster's token, CA and secrets, its own addresses and the nodes it joins.
+func (s *Server) joinPackageFor(ctx context.Context, req addNodeRequest) (cluster.ClusterJoinPackage, *cluster.Node, error) {
+	var pkg cluster.ClusterJoinPackage
+	config, err := s.clusterManager.GetConfig(ctx)
 	if err != nil {
-		s.writeError(w, "Cluster not initialized", http.StatusBadRequest)
-		return
+		return pkg, nil, refused(http.StatusBadRequest, "Cluster not initialized")
 	}
-	caCertPEM := s.clusterManager.GetCACertPEM()
-	caKeyPEM := s.clusterManager.GetCAKeyPEM()
+	caCertPEM, caKeyPEM := s.clusterManager.GetCACertPEM(), s.clusterManager.GetCAKeyPEM()
 	if caCertPEM == "" || caKeyPEM == "" {
-		s.writeError(w, "Cluster CA certificates not available", http.StatusInternalServerError)
-		return
+		return pkg, nil, refused(http.StatusInternalServerError, "Cluster CA certificates not available")
 	}
-
-	remoteEndpoint := strings.TrimRight(req.Endpoint, "/")
-
-	// Step 3: Build the join package
-	// Generate Node B's node ID, name, and TLS cert+key signed by Node A's CA
-	nodeID := uuid.New().String()
-	nodeName := req.NodeName
-	if nodeName == "" {
-		nodeName = fmt.Sprintf("node-%s", nodeID[:8])
-	}
-
-	remoteClusterPort := "8082"
-	if s.config.ClusterListen != "" {
-		if _, p, err := net.SplitHostPort(s.config.ClusterListen); err == nil && p != "" {
-			remoteClusterPort = p
-		}
-	}
-	remoteParsed, _ := url.Parse(remoteConsoleURL)
-	remoteClusterURL := "https://" + remoteParsed.Hostname() + ":" + remoteClusterPort
-
+	// A JWT secret only stored when it was generated: none is no error.
 	var jwtSecret string
-	_ = s.db.QueryRow(`SELECT value FROM system_settings WHERE key = ?`, "jwt_secret").Scan(&jwtSecret)
-
-	nodes, err := s.clusterManager.ListNodes(r.Context())
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, "jwt_secret").Scan(&jwtSecret); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return pkg, nil, refused(http.StatusInternalServerError, "Failed to read the cluster's JWT secret: "+err.Error())
+	}
+	nodes, err := s.clusterManager.ListNodes(ctx)
 	if err != nil {
 		logrus.WithError(err).Error("Failed to list cluster nodes")
-		s.writeError(w, "Failed to list cluster nodes: "+err.Error(), http.StatusInternalServerError)
-		return
+		return pkg, nil, refused(http.StatusInternalServerError, "Failed to list cluster nodes: "+err.Error())
 	}
-
-	// Node B's S3 API URL: same host as console, port 8080
-	remoteAPIURL := "http://" + remoteParsed.Hostname() + ":8080"
-
-	// Ensure a cluster-shared encryption KEK exists (created on first join) so
-	// every node wraps new objects with the same key — the basis for
-	// ciphertext HA replication.
+	// A cluster-shared KEK, made on the first join: every node wraps new
+	// objects with the same key, the basis for ciphertext HA replication.
 	var clusterKeys []kek.KeyRecord
 	if s.kekStore != nil {
-		clusterKeys, err = s.kekStore.EnsureClusterKey()
-		if err != nil {
+		if clusterKeys, err = s.kekStore.EnsureClusterKey(); err != nil {
 			logrus.WithError(err).Error("Failed to ensure cluster encryption KEK")
-			s.writeError(w, "Failed to prepare cluster encryption key: "+err.Error(), http.StatusInternalServerError)
-			return
+			return pkg, nil, refused(http.StatusInternalServerError, "Failed to prepare cluster encryption key: "+err.Error())
 		}
 	}
-
-	// Node B generates its own cert+key using the CA once it receives this package.
-	// CAKeyPEM is included so Node B can sign a cert with its own IP in the SANs.
-	pkg := cluster.ClusterJoinPackage{
-		NodeID:         nodeID,
-		NodeName:       nodeName,
+	nodeID := uuid.New().String()
+	node := &cluster.Node{
+		ID:        nodeID,
+		Name:      cmp.Or(req.name, fmt.Sprintf("node-%s", nodeID[:8])),
+		Endpoint:  s.remoteClusterURL(req.endpoint),
+		APIURL:    "http://" + hostOf(req.endpoint) + ":8080", // B's S3 API: its console's host, port 8080
+		NodeToken: config.ClusterToken,
+		Region:    config.Region,
+		Priority:  5,
+	}
+	// B makes its own cert and key with the CA once it gets the package: the
+	// CA key lets it sign one with its own IP in the SANs.
+	pkg = cluster.ClusterJoinPackage{
+		NodeID:         node.ID,
+		NodeName:       node.Name,
 		ClusterToken:   config.ClusterToken,
 		Region:         config.Region,
 		CACertPEM:      caCertPEM,
 		CAKeyPEM:       caKeyPEM,
 		JWTSecret:      jwtSecret,
-		SelfEndpoint:   remoteClusterURL,
-		APIURL:         remoteAPIURL,
+		SelfEndpoint:   node.Endpoint,
+		APIURL:         node.APIURL,
 		Nodes:          cluster.NodesToJoinPackage(nodes),
 		EncryptionKeys: clusterKeys,
 	}
 	if s.encSecret != nil {
 		pkg.EncryptionSecret = s.encSecret.Current()
 	}
+	return pkg, node, nil
+}
 
-	// Step 4: Push the join package to Node B via 8081, sealed with its join
-	// code. A standalone node may serve its console without TLS, or with a
-	// certificate no CA vouches for: the seal, not TLS, keeps the package
-	// secret and tells whether the answer is B's.
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
-		s.writeError(w, "Failed to seal the join package", http.StatusInternalServerError)
+// pushStateAsCoordinator sends this node's state to every node that answers,
+// as it becomes the coordinator: no node waits for the next periodic sync to
+// hold what the coordinator holds, and what is older than a node's own copy
+// is not taken there.
+func (s *Server) pushStateAsCoordinator(ctx context.Context) {
+	localID, err := s.clusterManager.GetLocalNodeID(ctx)
+	if err != nil {
+		logrus.WithError(err).Warn("New coordinator: could not read this node's ID to push its state")
 		return
 	}
-	key, err := joinKey(code, salt)
+	nodes, err := s.clusterManager.GetHealthyNodes(ctx)
 	if err != nil {
-		s.writeError(w, "Failed to seal the join package", http.StatusInternalServerError)
+		logrus.WithError(err).Warn("New coordinator: could not list the nodes to push its state to")
 		return
+	}
+	for _, node := range nodes {
+		if node.ID != localID {
+			s.kickstartNewNodeSync(ctx, node)
+		}
+	}
+}
+
+// remoteClusterURL is B's inter-node address: its console's host, on the
+// cluster port this node uses.
+func (s *Server) remoteClusterURL(consoleURL string) string {
+	port := "8082"
+	if s.config.ClusterListen != "" {
+		if _, p, err := net.SplitHostPort(s.config.ClusterListen); err == nil && p != "" {
+			port = p
+		}
+	}
+	return "https://" + hostOf(consoleURL) + ":" + port
+}
+
+func hostOf(rawURL string) string {
+	parsed, _ := url.Parse(rawURL)
+	return parsed.Hostname()
+}
+
+// pushJoinPackage sends B its join package through its console, sealed with
+// its join code, and opens B's sealed answer. A standalone node may serve its
+// console without TLS, or with a certificate no CA vouches for: the seal, not
+// TLS, keeps the package secret and tells whether the answer is B's.
+func pushJoinPackage(ctx context.Context, req addNodeRequest, pkg cluster.ClusterJoinPackage) error {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return refused(http.StatusInternalServerError, "Failed to seal the join package")
+	}
+	key, err := joinKey(req.code, salt)
+	if err != nil {
+		return refused(http.StatusInternalServerError, "Failed to seal the join package")
 	}
 	plain, _ := json.Marshal(pkg) //nolint:gosec // G117: sealed before it is sent
 	sealed, err := sealJoin(key, plain)
 	if err != nil {
-		s.writeError(w, "Failed to seal the join package", http.StatusInternalServerError)
-		return
+		return refused(http.StatusInternalServerError, "Failed to seal the join package")
 	}
 	joinPayload, _ := json.Marshal(joinRequest{
 		Salt:    base64.StdEncoding.EncodeToString(salt),
@@ -579,80 +706,48 @@ func (s *Server) handleAddClusterNode(w http.ResponseWriter, r *http.Request) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, //nolint:gosec // G402: the join package is sealed with the join code
 		},
 	}
-	joinReq, _ := http.NewRequestWithContext(r.Context(), "POST", remoteEndpoint+"/api/v1/cluster/join", bytes.NewReader(joinPayload))
+	joinReq, _ := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(req.endpoint, "/")+"/api/v1/cluster/join", bytes.NewReader(joinPayload))
 	joinReq.Header.Set("Content-Type", "application/json")
 	joinResp, err := client.Do(joinReq)
 	if err != nil {
 		logrus.WithError(err).Error("Failed to send join package to remote node")
-		s.writeError(w, "Failed to send join package to remote node: "+err.Error(), http.StatusBadGateway)
-		return
+		return refused(http.StatusBadGateway, "Failed to send join package to remote node: "+err.Error())
 	}
 	defer joinResp.Body.Close()
 	body, _ := io.ReadAll(joinResp.Body)
+	answer, err := openJoinAnswer(key, joinResp.StatusCode, body)
+	if err != nil {
+		return err
+	}
+	switch {
+	case joinResp.StatusCode == http.StatusOK && answer.Success:
+		return nil
+	case joinResp.StatusCode == http.StatusConflict:
+		return refused(http.StatusConflict, "Remote node refused to join the cluster: "+answer.Error)
+	}
+	return refused(http.StatusBadGateway, "Remote node failed to join cluster: "+answer.Error)
+}
+
+// openJoinAnswer opens B's answer sealed with the join code. One not sealed is
+// B refusing the code, or something that is not B answering.
+func openJoinAnswer(key []byte, status int, body []byte) (APIResponse, error) {
 	var sealedAnswer joinAnswer
 	var answer APIResponse
 	if json.Unmarshal(body, &sealedAnswer) != nil || sealedAnswer.Sealed == "" {
-		// Unsealed: B refused the package, or something that is not B answered.
-		var refused APIResponse
-		if joinResp.StatusCode == http.StatusForbidden && json.Unmarshal(body, &refused) == nil && refused.Error != "" {
-			s.writeError(w, "Remote node refused the join code: "+refused.Error, http.StatusConflict)
-			return
+		var refusal APIResponse
+		if status == http.StatusForbidden && json.Unmarshal(body, &refusal) == nil && refusal.Error != "" {
+			return answer, refused(http.StatusConflict, "Remote node refused the join code: "+refusal.Error)
 		}
-		s.writeError(w, "The answer did not come from the node with this join code", http.StatusBadGateway)
-		return
+		return answer, refused(http.StatusBadGateway, "The answer did not come from the node with this join code")
 	}
 	opened, err := base64.StdEncoding.DecodeString(sealedAnswer.Sealed)
 	if err == nil {
 		opened, err = openJoin(key, opened)
 	}
 	if err != nil || json.Unmarshal(opened, &answer) != nil {
-		s.writeError(w, "The answer did not come from the node with this join code", http.StatusBadGateway)
-		return
+		return answer, refused(http.StatusBadGateway, "The answer did not come from the node with this join code")
 	}
-	if joinResp.StatusCode != http.StatusOK || !answer.Success {
-		if joinResp.StatusCode == http.StatusConflict {
-			s.writeError(w, "Remote node refused to join the cluster: "+answer.Error, http.StatusConflict)
-			return
-		}
-		s.writeError(w, "Remote node failed to join cluster: "+answer.Error, http.StatusBadGateway)
-		return
-	}
-
-	// Step 5: Node B responded 200 only after its TLS port was bound — no polling needed.
-	// Register Node B in Node A's cluster_nodes.
-	newNode := &cluster.Node{
-		ID:        nodeID,
-		Name:      nodeName,
-		Endpoint:  remoteClusterURL,
-		APIURL:    remoteAPIURL,
-		NodeToken: config.ClusterToken,
-		Region:    config.Region,
-		Priority:  5,
-	}
-	if err := s.clusterManager.AddNode(r.Context(), newNode); err != nil {
-		logrus.WithError(err).Warn("Failed to register new node in cluster after successful join")
-	}
-
-	// Step 6: Broadcast Node B to ALL existing cluster nodes so every member's
-	// registry is updated immediately (not waiting for the next periodic sync).
-	bgCtx := s.serverCtx
-	if bgCtx == nil {
-		bgCtx = context.Background()
-	}
-	s.goWorker("broadcast new cluster node", func() {
-		s.broadcastNewNodeToCluster(bgCtx, newNode)
-	})
-
-	// Step 7: Health-check + immediate data push to new node so users, access keys
-	// and tenants are available right away (no 30-second wait for the periodic ticker).
-	s.goWorker("kickstart new node sync", func() {
-		s.kickstartNewNodeSync(bgCtx, newNode)
-	})
-
-	logrus.WithField("endpoint", req.Endpoint).Info("Remote node joined cluster successfully")
-	s.writeJSON(w, map[string]interface{}{
-		"message": "Node added to cluster successfully",
-	})
+	return answer, nil
 }
 
 // handleGetClusterNode gets details of a specific node
@@ -921,45 +1016,40 @@ func (s *Server) broadcastNewNodeToCluster(ctx context.Context, newNode *cluster
 	}
 }
 
-// resolveLocalClusterEndpoint returns this node's cluster endpoint.
+// resolveLocalClusterEndpoint returns this node's cluster endpoint: an IP
+// address, found when no setting names one, on the cluster port.
 func (s *Server) resolveLocalClusterEndpoint(r *http.Request, overrideAddr string) (string, error) {
-	scheme := "https"
-
-	clusterPort := "8082"
-	clusterHost := strings.TrimSpace(overrideAddr)
-
-	// cluster_advertise_address: explicit IP for Docker/K8s deployments
-	if clusterHost == "" && s.config.ClusterAdvertiseAddress != "" {
-		clusterHost = strings.TrimSpace(s.config.ClusterAdvertiseAddress)
-	}
-
-	if s.config.ClusterListen != "" {
-		if h, p, err := net.SplitHostPort(s.config.ClusterListen); err == nil {
-			if p != "" {
-				clusterPort = p
-			}
-			if clusterHost == "" && h != "" && h != "0.0.0.0" && h != "::" {
-				clusterHost = h
-			}
-		}
-	}
-
-	if clusterHost == "" {
-		// Discover the local IP by opening a UDP "connection" (no traffic sent).
+	host, port := clusterHostPort(overrideAddr, s.config.ClusterAdvertiseAddress, s.config.ClusterListen)
+	if host == "" {
+		// The local IP a UDP "connection" goes out from; no traffic is sent.
 		conn, err := net.Dial("udp4", "8.8.8.8:80")
 		if err != nil {
 			return "", fmt.Errorf("unable to determine local IP: %w", err)
 		}
 		defer conn.Close()
-		clusterHost = conn.LocalAddr().(*net.UDPAddr).IP.String()
+		host = conn.LocalAddr().(*net.UDPAddr).IP.String()
 	}
-
-	// Validate that the chosen IP is a valid IP address
-	if net.ParseIP(clusterHost) == nil {
-		return "", fmt.Errorf("invalid IP address: %s", clusterHost)
+	if net.ParseIP(host) == nil {
+		return "", fmt.Errorf("invalid IP address: %s", host)
 	}
+	return "https://" + net.JoinHostPort(host, port), nil
+}
 
-	return scheme + "://" + clusterHost + ":" + clusterPort, nil
+// clusterHostPort is this node's inter-node host and port: the address given,
+// else the one advertised (Docker, Kubernetes), else the cluster listener's
+// host when it names one; the port is the listener's, 8082 without one.
+func clusterHostPort(override, advertise, listen string) (host, port string) {
+	host, port = cmp.Or(strings.TrimSpace(override), strings.TrimSpace(advertise)), "8082"
+	if listen == "" {
+		return host, port
+	}
+	if h, p, err := net.SplitHostPort(listen); err == nil {
+		port = cmp.Or(p, port)
+		if host == "" && h != "0.0.0.0" && h != "::" {
+			host = h
+		}
+	}
+	return host, port
 }
 
 // parseNodeAddress parses a user-provided node address into a full URL.

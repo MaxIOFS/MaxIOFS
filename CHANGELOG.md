@@ -66,6 +66,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A version restored from the console lost its tags: it keeps them, as an S3 copy does.
 - `GET /api/v1/tenants` answered its list inside a second envelope, and `null` for none: it answers the list, as every console endpoint does.
 - Deleting a user, a group or a tenant went on when what it held in IAM could not be read whole, and the other cluster nodes kept it: the deletion is refused.
+- A change made right after creating a cluster, adding its first node too, was answered "the cluster is choosing a coordinator, try again": the node that creates a cluster coordinates it from that moment.
+- A cluster join that failed after its first step left the new node in a cluster that did not list it, unable to join again: both nodes check everything before either writes, and a join that still fails is undone.
+- A copy of a group sent before its latest change, by a coordinator that stood down, put back the group's former members: a change of members dates its group, an older copy takes nothing, and a new coordinator sends its state to every node at once.
+- A node that joined a cluster never ran the periodic syncs of tenants, users, access keys, permissions, identity providers, groups and STS sessions: a node back from being down missed what changed meanwhile until the next change. Every node runs them.
+- A cluster node with an IPv6 address gave itself an endpoint without brackets, which is no URL.
+- A cluster node that could not read its deletion log, or its own copy, stored a synced change it may have deleted, revoked or changed later (access keys, STS sessions, permissions, tenants, users, groups, identity providers, IAM, logging targets): it stores nothing and the sender retries.
+- A cluster node that could not read its deletion log stored the copy of an object it may have deleted, and the anti-entropy could bring the object back: the copy is refused, and the key waits for the next round.
 - The console took object tags S3 refuses, and answered more than 10 with `500`: they are refused with `400`.
 - The console's list of a bucket's versions said it was cut when it held exactly as many as asked.
 - Share links and presigned URLs from the console broke when `public_api_url` ended in `/`, and pointed at the console's port when it was empty: they point at the S3 API.

@@ -700,7 +700,15 @@ func (s *AntiEntropyScrubber) processBatch(
 			peerEntry := peerByKey[key]
 			deletedAt := int64(0)
 			if peerEntry == nil || !peerEntry.Found {
-				deletedAt = DeletionTime(ctx, s.mgr.db, EntityTypeObject, ObjectTombstoneID(bucketPath, key))
+				// A key whose deletion cannot be told is left for the next round:
+				// neither copied back nor removed.
+				var err error
+				if deletedAt, err = DeletedAt(ctx, s.mgr.db, EntityTypeObject, ObjectTombstoneID(bucketPath, key)); err != nil {
+					logrus.WithError(err).WithFields(logrus.Fields{"bucket": bucketPath, "key": key}).
+						Warn("AntiEntropyScrubber: deletion check failed, key left for the next round")
+					cp.Unreconciled++
+					continue
+				}
 			}
 			divergence, action := classifyDivergence(local, peerEntry, deletedAt)
 			// The versions and delete markers held here that the peer lacks
@@ -1126,8 +1134,8 @@ func (s *AntiEntropyScrubber) pullObjectFromPeer(
 		return fmt.Errorf("GET object returned %d: %s", resp.StatusCode, string(b))
 	}
 	written, _ := HALastModifiedFromHeader(resp.Header)
-	if VersionDeleted(ctx, s.mgr.db, bucketPath, key, resp.Header.Get(HAObjectVersionHeader), written) {
-		return nil
+	if deleted, err := VersionDeleted(ctx, s.mgr.db, bucketPath, key, resp.Header.Get(HAObjectVersionHeader), written); err != nil || deleted {
+		return err
 	}
 
 	_, err = s.objMgr.PutObject(ReplicaWriteContext(ctx, resp.Header), bucketPath, key, resp.Body, resp.Header.Clone())
@@ -1146,9 +1154,8 @@ func (s *AntiEntropyScrubber) pullEntryFromPeer(
 	if err != nil || entry == nil {
 		return err
 	}
-	if VersionDeleted(ctx, s.mgr.db, bucketPath, key, entry.VersionID, entry.LastModified) ||
-		(entry.VersionID == "" && KeyDeletedAfter(ctx, s.mgr.db, bucketPath, key, entry.LastModified)) {
-		return nil
+	if deleted, err := CopyDeleted(ctx, s.mgr.db, bucketPath, key, entry.VersionID, entry.LastModified); err != nil || deleted {
+		return err
 	}
 	writer, ok := ReplicaWriter(s.objMgr)
 	if !ok {

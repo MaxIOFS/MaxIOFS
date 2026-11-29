@@ -56,7 +56,13 @@ func (s *Server) handleReceiveTenantSync(w http.ResponseWriter, r *http.Request)
 	}).Info("Receiving tenant synchronization")
 
 	// Skip a copy older than a deletion this node recorded.
-	if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeTenant, tenantData.ID, tenantData.UpdatedAt) {
+	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeTenant, tenantData.ID, tenantData.UpdatedAt)
+	if checkErr != nil {
+		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
+		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
+		return
+	}
+	if superseded {
 		logrus.WithField("tenant_id", tenantData.ID).Debug("Skipping sync for deleted tenant (tombstone exists)")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
@@ -100,124 +106,58 @@ func (s *Server) upsertTenant(ctx context.Context, tenant *struct {
 	CreatedAt               int64             `json:"created_at"`
 	UpdatedAt               int64             `json:"updated_at"`
 }) error {
-	// Marshal metadata to JSON
 	metadataJSON, err := json.Marshal(tenant.Metadata)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
-
-	// Check if tenant exists
-	var exists bool
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tenants WHERE id = ?)`, tenant.ID).Scan(&exists)
-	if err != nil {
-		return fmt.Errorf("failed to check tenant existence: %w", err)
+	// New here, or changed later than this node's copy: last writer wins, on
+	// the source's times. Usage is what this node stores, never another's.
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO tenants (
+			id, name, display_name, description, status,
+			max_access_keys, max_storage_bytes, max_bandwidth_bytes_per_sec, current_storage_bytes,
+			max_buckets, current_buckets, metadata, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			display_name = excluded.display_name,
+			description = excluded.description,
+			status = excluded.status,
+			max_access_keys = excluded.max_access_keys,
+			max_storage_bytes = excluded.max_storage_bytes,
+			max_bandwidth_bytes_per_sec = excluded.max_bandwidth_bytes_per_sec,
+			max_buckets = excluded.max_buckets,
+			metadata = excluded.metadata,
+			updated_at = excluded.updated_at
+		WHERE excluded.updated_at > tenants.updated_at
+	`,
+		tenant.ID, tenant.Name, tenant.DisplayName, tenant.Description, tenant.Status,
+		tenant.MaxAccessKeys, tenant.MaxStorageBytes, tenant.MaxBandwidthBytesPerSec,
+		tenant.MaxBuckets, string(metadataJSON), tenant.CreatedAt, tenant.UpdatedAt,
+	)
+	if err == nil {
+		return nil
 	}
-
-	if exists {
-		// LWW: only apply if the incoming record is strictly newer than the local one.
-		var localUpdatedAt int64
-		if err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM tenants WHERE id = ?`, tenant.ID).Scan(&localUpdatedAt); err != nil {
-			return fmt.Errorf("failed to read local tenant updated_at: %w", err)
-		}
-		if tenant.UpdatedAt <= localUpdatedAt {
-			logrus.WithField("tenant_id", tenant.ID).Debug("Skipping tenant update: local record is newer or equal (LWW)")
-			return nil
-		}
-
-		// Update existing tenant — preserve source updated_at so all nodes agree on the timestamp.
-		// Usage is what this node stores and is not taken from another node.
-		_, err = s.db.ExecContext(ctx, `
-			UPDATE tenants SET
-				name = ?,
-				display_name = ?,
-				description = ?,
-				status = ?,
-				max_access_keys = ?,
-				max_storage_bytes = ?,
-				max_bandwidth_bytes_per_sec = ?,
-				max_buckets = ?,
-				metadata = ?,
-				updated_at = ?
-			WHERE id = ?
-		`,
-			tenant.Name,
-			tenant.DisplayName,
-			tenant.Description,
-			tenant.Status,
-			tenant.MaxAccessKeys,
-			tenant.MaxStorageBytes,
-			tenant.MaxBandwidthBytesPerSec,
-			tenant.MaxBuckets,
-			string(metadataJSON),
-			tenant.UpdatedAt,
-			tenant.ID,
-		)
-		if err != nil {
-			return fmt.Errorf("failed to update tenant: %w", err)
-		}
-
-		logrus.WithField("tenant_id", tenant.ID).Debug("Updated existing tenant")
-	} else {
-		// Insert new tenant (preserve original created_at and updated_at from source).
-		// This node stores nothing of it yet.
-		_, err = s.db.ExecContext(ctx, `
-			INSERT INTO tenants (
-				id, name, display_name, description, status,
-				max_access_keys, max_storage_bytes, max_bandwidth_bytes_per_sec, current_storage_bytes,
-				max_buckets, current_buckets, metadata, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)
-		`,
-			tenant.ID,
-			tenant.Name,
-			tenant.DisplayName,
-			tenant.Description,
-			tenant.Status,
-			tenant.MaxAccessKeys,
-			tenant.MaxStorageBytes,
-			tenant.MaxBandwidthBytesPerSec,
-			tenant.MaxBuckets,
-			string(metadataJSON),
-			tenant.CreatedAt,
-			tenant.UpdatedAt,
-		)
-		if err != nil {
-			if strings.Contains(err.Error(), "UNIQUE constraint failed: tenants.name") {
-				var conflictID string
-				if qErr := s.db.QueryRowContext(ctx,
-					`SELECT id FROM tenants WHERE name = ?`, tenant.Name,
-				).Scan(&conflictID); qErr == nil && conflictID != tenant.ID {
-					logrus.WithFields(logrus.Fields{
-						"incoming_id": tenant.ID,
-						"existing_id": conflictID,
-						"name":        tenant.Name,
-					}).Warn("Tenant name conflict during sync: re-keying local tenant to canonical ID from primary node")
-					// Re-key users referencing this tenant, then re-key tenant row.
-					if _, err2 := s.db.ExecContext(ctx,
-						`UPDATE users SET tenant_id = ? WHERE tenant_id = ?`, tenant.ID, conflictID,
-					); err2 != nil {
-						return fmt.Errorf("failed to re-key users for conflicting tenant %s: %w", conflictID, err2)
-					}
-					if _, err2 := s.db.ExecContext(ctx,
-						`UPDATE tenants SET id = ? WHERE id = ?`, tenant.ID, conflictID,
-					); err2 != nil {
-						return fmt.Errorf("failed to re-key conflicting tenant %s: %w", conflictID, err2)
-					}
-					return s.upsertTenant(ctx, tenant)
-				}
-			}
-			// Check if it's a unique constraint violation on id (race condition)
-			if err == sql.ErrNoRows || strings.Contains(err.Error(), "UNIQUE constraint failed: tenants.id") {
-				// Try update instead
-				logrus.WithField("tenant_id", tenant.ID).Debug("Tenant created concurrently, updating instead")
-				return s.upsertTenant(ctx, tenant) // Retry as update
-			}
-			return fmt.Errorf("failed to insert tenant: %w", err)
-		}
-
-		logrus.WithField("tenant_id", tenant.ID).Debug("Inserted new tenant")
+	if !strings.Contains(err.Error(), "UNIQUE constraint failed: tenants.name") {
+		return fmt.Errorf("failed to store tenant: %w", err)
 	}
-
-	return nil
+	// A tenant of the same name under another ID here takes the source's ID.
+	var conflictID string
+	if qErr := s.db.QueryRowContext(ctx, `SELECT id FROM tenants WHERE name = ?`, tenant.Name).Scan(&conflictID); qErr != nil || conflictID == tenant.ID {
+		return fmt.Errorf("failed to store tenant: %w", err)
+	}
+	logrus.WithFields(logrus.Fields{
+		"incoming_id": tenant.ID,
+		"existing_id": conflictID,
+		"name":        tenant.Name,
+	}).Warn("Tenant name conflict during sync: re-keying local tenant to canonical ID from primary node")
+	if _, err := s.db.ExecContext(ctx, `UPDATE users SET tenant_id = ? WHERE tenant_id = ?`, tenant.ID, conflictID); err != nil {
+		return fmt.Errorf("failed to re-key users for conflicting tenant %s: %w", conflictID, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE tenants SET id = ? WHERE id = ?`, tenant.ID, conflictID); err != nil {
+		return fmt.Errorf("failed to re-key conflicting tenant %s: %w", conflictID, err)
+	}
+	return s.upsertTenant(ctx, tenant)
 }
 
 // handleReceiveUserSync handles incoming user synchronization requests from other nodes
@@ -249,7 +189,13 @@ func (s *Server) handleReceiveUserSync(w http.ResponseWriter, r *http.Request) {
 	}).Info("Receiving user synchronization")
 
 	// Skip a copy older than a deletion this node recorded.
-	if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeUser, userData.ID, userData.UpdatedAt) {
+	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeUser, userData.ID, userData.UpdatedAt)
+	if checkErr != nil {
+		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
+		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
+		return
+	}
+	if superseded {
 		logrus.WithField("user_id", userData.ID).Debug("Skipping sync for deleted user (tombstone exists)")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})

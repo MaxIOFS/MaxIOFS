@@ -80,11 +80,16 @@ func TestAnEntityAndItsDeletionAreOrderedByTime(t *testing.T) {
 	assert.False(t, EntityIsNewerThanTombstone(ctx, db, EntityTypeAccessKey, "k1", 1), "a type without a change time loses")
 	assert.False(t, EntityIsNewerThanTombstone(ctx, db, EntityTypeUser, "missing", 1))
 
-	assert.False(t, DeletionSupersedes(ctx, db, EntityTypeUser, "u2", 50), "no deletion recorded")
+	superseded := func(changedAt int64) bool {
+		got, err := DeletionSupersedes(ctx, db, EntityTypeUser, "u2", changedAt)
+		require.NoError(t, err)
+		return got
+	}
+	assert.False(t, superseded(50), "no deletion recorded")
 	require.NoError(t, RecordDeletion(ctx, db, EntityTypeUser, "u2", "n", 100))
-	assert.True(t, DeletionSupersedes(ctx, db, EntityTypeUser, "u2", 99))
-	assert.False(t, DeletionSupersedes(ctx, db, EntityTypeUser, "u2", 100), "a copy changed in the second of the deletion is taken")
-	assert.False(t, DeletionSupersedes(ctx, db, EntityTypeUser, "u2", 101))
+	assert.True(t, superseded(99))
+	assert.False(t, superseded(100), "a copy changed in the second of the deletion is taken")
+	assert.False(t, superseded(101))
 }
 
 // The deletion log of an earlier release gets its sequence; its object

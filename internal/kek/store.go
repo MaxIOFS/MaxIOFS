@@ -163,6 +163,33 @@ func (s *Store) EnsureClusterKey() ([]KeyRecord, error) {
 	return s.ClusterSharedKeys(), nil
 }
 
+// CheckClusterKeys checks the cluster-shared keys of a join package can be
+// adopted, without adopting them.
+func (s *Store) CheckClusterKeys(records []KeyRecord) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range records {
+		if _, err := s.checkClusterKey(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkClusterKey reads a cluster key: well formed, and of no version this
+// node holds with other material. The caller holds s.mu.
+func (s *Store) checkClusterKey(r KeyRecord) ([]byte, error) {
+	key, err := decodeKeyHex(r.KeyHex)
+	if err != nil {
+		return nil, fmt.Errorf("cluster key version %d is malformed: %w", r.Version, err)
+	}
+	if local, exists := s.keys[r.Version]; exists && hex.EncodeToString(local) != r.KeyHex {
+		return nil, fmt.Errorf("%w: encryption key version %d already exists on this node with different material — "+
+			"this node holds objects wrapped with its own key v%d and cannot join without recovery", ErrKeyConflict, r.Version, r.Version)
+	}
+	return key, nil
+}
+
 // AdoptClusterKeys merges the cluster-shared keys received in a join package
 // or from a peer. Keys it already holds as they are change nothing.
 func (s *Store) AdoptClusterKeys(records []KeyRecord) error {
@@ -183,15 +210,10 @@ func (s *Store) AdoptClusterKeys(records []KeyRecord) error {
 	currentVersion := 0
 	s.mu.RLock()
 	for _, r := range records {
-		key, err := decodeKeyHex(r.KeyHex)
+		key, err := s.checkClusterKey(r)
 		if err != nil {
 			s.mu.RUnlock()
-			return fmt.Errorf("cluster key version %d is malformed: %w", r.Version, err)
-		}
-		if local, exists := s.keys[r.Version]; exists && hex.EncodeToString(local) != r.KeyHex {
-			s.mu.RUnlock()
-			return fmt.Errorf("%w: encryption key version %d already exists on this node with different material — "+
-				"this node holds objects wrapped with its own key v%d and cannot join without recovery", ErrKeyConflict, r.Version, r.Version)
+			return err
 		}
 		if r.IsCurrent {
 			currentVersion = r.Version

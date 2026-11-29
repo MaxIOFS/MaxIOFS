@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/maxiofs/maxiofs/internal/bgwork"
 	"io"
@@ -205,37 +206,64 @@ func HasDeletion(ctx context.Context, db *sql.DB, entityType, entityID string) (
 // DeletionTime returns when the cluster recorded a delete for an entity, or 0
 // if it holds no tombstone for it.
 func DeletionTime(ctx context.Context, db *sql.DB, entityType, entityID string) int64 {
+	deletedAt, _ := DeletedAt(ctx, db, entityType, entityID)
+	return deletedAt
+}
+
+// DeletedAt is when this node deleted an entity, 0 when it did not. A
+// deletion log that cannot be read is an error.
+func DeletedAt(ctx context.Context, db *sql.DB, entityType, entityID string) (int64, error) {
 	var deletedAt int64
 	err := db.QueryRowContext(ctx, `
 		SELECT deleted_at FROM cluster_deletion_log WHERE entity_type = ? AND entity_id = ?
 	`, entityType, entityID).Scan(&deletedAt)
-	if err != nil {
-		return 0
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("failed to check deletion: %w", err)
 	}
-	return deletedAt
+	return deletedAt, nil
 }
 
 // VersionDeleted reports whether this node deleted the version or delete
 // marker of key a copy written at written is of: a copy from a node that
 // missed the delete is not stored. The null version is written again under
 // the same ID, so its delete counts only for a copy written before it.
-func VersionDeleted(ctx context.Context, db *sql.DB, bucket, key, versionID string, written time.Time) bool {
+func VersionDeleted(ctx context.Context, db *sql.DB, bucket, key, versionID string, written time.Time) (bool, error) {
 	if versionID == "" {
-		return false
+		return false, nil
 	}
-	deletedAt := DeletionTime(ctx, db, EntityTypeObjectVersion, ObjectVersionTombstoneID(bucket, key, versionID))
+	deletedAt, err := DeletedAt(ctx, db, EntityTypeObjectVersion, ObjectVersionTombstoneID(bucket, key, versionID))
+	if err != nil {
+		return false, err
+	}
 	if versionID == metadata.NullVersionID {
-		return deletedAt > 0 && written.Unix() < deletedAt
+		return deletedAt > 0 && written.Unix() < deletedAt, nil
 	}
-	return deletedAt > 0
+	return deletedAt > 0, nil
 }
 
 // KeyDeletedAfter reports whether this node deleted a key after a write made
 // at written. A copy of that write without a version, from a node that missed
 // the delete, is not stored; a write in the second of the delete or later is.
-func KeyDeletedAfter(ctx context.Context, db *sql.DB, bucket, key string, written time.Time) bool {
-	deletedAt := DeletionTime(ctx, db, EntityTypeObject, ObjectTombstoneID(bucket, key))
-	return deletedAt > 0 && written.Unix() < deletedAt
+func KeyDeletedAfter(ctx context.Context, db *sql.DB, bucket, key string, written time.Time) (bool, error) {
+	deletedAt, err := DeletedAt(ctx, db, EntityTypeObject, ObjectTombstoneID(bucket, key))
+	if err != nil {
+		return false, err
+	}
+	return deletedAt > 0 && written.Unix() < deletedAt, nil
+}
+
+// CopyDeleted reports whether this node deleted what a copy written at
+// written is of: its version, or, for a copy without one, its key after the
+// write. One that cannot be told is an error: the copy is not stored.
+func CopyDeleted(ctx context.Context, db *sql.DB, bucket, key, versionID string, written time.Time) (bool, error) {
+	deleted, err := VersionDeleted(ctx, db, bucket, key, versionID, written)
+	if err != nil || deleted || versionID != "" {
+		return deleted, err
+	}
+	return KeyDeletedAfter(ctx, db, bucket, key, written)
 }
 
 // EntityUpdatedAt returns when this node's copy of an entity last changed
@@ -294,8 +322,18 @@ func EntityIsNewerThanTombstone(ctx context.Context, q sqlQuerier, entityType, e
 // DeletionSupersedes reports whether this node recorded a deletion of an
 // entity after changedAt, the change time of a copy another node sent: such a
 // copy is not stored.
-func DeletionSupersedes(ctx context.Context, db *sql.DB, entityType, entityID string, changedAt int64) bool {
-	return DeletionTime(ctx, db, entityType, entityID) > changedAt
+func DeletionSupersedes(ctx context.Context, db *sql.DB, entityType, entityID string, changedAt int64) (bool, error) {
+	var deletedAt int64
+	err := db.QueryRowContext(ctx, `
+		SELECT deleted_at FROM cluster_deletion_log WHERE entity_type = ? AND entity_id = ?
+	`, entityType, entityID).Scan(&deletedAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("failed to check deletion: %w", err)
+	}
+	return deletedAt > changedAt, nil
 }
 
 // CleanupOldDeletions forgets deletions older than maxAge that every member

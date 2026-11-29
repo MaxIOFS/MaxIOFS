@@ -9,7 +9,6 @@ import (
 	"github.com/maxiofs/maxiofs/internal/bgwork"
 	"io"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -65,21 +64,11 @@ func NewSTSSessionSyncManager(db *sql.DB, clusterManager *Manager) *STSSessionSy
 // shorter life, and splitting the knobs would only invite them to drift apart.
 func (m *STSSessionSyncManager) Start(ctx context.Context) {
 
-	interval := 30
-	if intervalStr, err := GetGlobalConfig(ctx, m.db, "access_key_sync_interval_seconds"); err == nil {
-		if v, convErr := strconv.Atoi(intervalStr); convErr == nil && v > 0 {
-			interval = v
-		}
-	}
-
-	enabledStr, err := GetGlobalConfig(ctx, m.db, "auto_access_key_sync_enabled")
-	if err != nil || enabledStr != "true" {
-		m.log.Info("Automatic STS session synchronization is disabled")
-		return
-	}
-
-	m.log.WithField("interval_seconds", interval).Info("Starting STS session synchronization manager")
-	m.Spawn(func() { m.syncLoop(ctx, time.Duration(interval)*time.Second) })
+	// The loop always runs: each round looks at whether the cluster has
+	// this sync on, a node that just joined before its settings arrive too.
+	interval := SyncInterval(ctx, m.db, "access_key_sync_interval_seconds", m.log)
+	m.log.WithField("interval_seconds", int(interval/time.Second)).Info("Starting STS session synchronization manager")
+	m.Spawn(func() { m.syncLoop(ctx, interval) })
 }
 
 // TriggerSync pushes the current state to all peers immediately. Called right
@@ -93,7 +82,7 @@ func (m *STSSessionSyncManager) syncLoop(ctx context.Context, interval time.Dura
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	m.syncAllSessions(ctx)
+	syncIfEnabled(ctx, m.db, "auto_access_key_sync_enabled", m.syncAllSessions)
 
 	for {
 		select {
@@ -104,7 +93,7 @@ func (m *STSSessionSyncManager) syncLoop(ctx context.Context, interval time.Dura
 			m.log.Info("STS session sync loop stopped")
 			return
 		case <-ticker.C:
-			m.syncAllSessions(ctx)
+			syncIfEnabled(ctx, m.db, "auto_access_key_sync_enabled", m.syncAllSessions)
 		}
 	}
 }

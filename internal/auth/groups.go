@@ -207,22 +207,35 @@ func (s *SQLiteStore) ListAllGroups() ([]*Group, error) {
 // =============================================================================
 
 func (s *SQLiteStore) AddGroupMember(groupID, userID, addedBy string) error {
-	_, err := s.db.Exec(`
+	return s.changeGroupMembers(groupID, `
 		INSERT OR IGNORE INTO group_members (group_id, user_id, added_at, added_by)
 		VALUES (?, ?, ?, ?)
 	`, groupID, userID, time.Now().Unix(), addedBy)
-	if err != nil {
-		return fmt.Errorf("failed to add group member: %w", err)
-	}
-	return nil
 }
 
 func (s *SQLiteStore) RemoveGroupMember(groupID, userID string) error {
-	_, err := s.db.Exec(`DELETE FROM group_members WHERE group_id = ? AND user_id = ?`, groupID, userID)
+	return s.changeGroupMembers(groupID, `DELETE FROM group_members WHERE group_id = ? AND user_id = ?`, groupID, userID)
+}
+
+// changeGroupMembers changes a group's members and, when they changed, dates
+// the group later than any change before it: every node takes the latest
+// members, and a copy sent before them is older.
+func (s *SQLiteStore) changeGroupMembers(groupID, change string, args ...any) error {
+	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("failed to remove group member: %w", err)
+		return fmt.Errorf("failed to change group members: %w", err)
 	}
-	return nil
+	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	result, err := tx.Exec(change, args...)
+	if err != nil {
+		return fmt.Errorf("failed to change group members: %w", err)
+	}
+	if changed, _ := result.RowsAffected(); changed > 0 {
+		if _, err := tx.Exec(`UPDATE groups SET updated_at = MAX(?, updated_at + 1) WHERE id = ?`, time.Now().Unix(), groupID); err != nil {
+			return fmt.Errorf("failed to date the group: %w", err)
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) ListGroupMembers(groupID string) ([]*GroupMember, error) {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -33,11 +34,22 @@ func (s *Server) handleReceiveIAMSync(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 
+	// What cannot be checked stops the batch: the peer sends it again.
 	applied := 0
-	applied += s.applyIAMPolicies(ctx, payload.Policies)
-	applied += s.applyIAMRoles(ctx, payload.Roles)
-	applied += s.applyIAMAttachments(ctx, payload.Attachments)
-	applied += s.applyIAMInlinePolicies(ctx, payload.Inline)
+	for _, apply := range []func() (int, error){
+		func() (int, error) { return s.applyIAMPolicies(ctx, payload.Policies) },
+		func() (int, error) { return s.applyIAMRoles(ctx, payload.Roles) },
+		func() (int, error) { return s.applyIAMAttachments(ctx, payload.Attachments) },
+		func() (int, error) { return s.applyIAMInlinePolicies(ctx, payload.Inline) },
+	} {
+		n, err := apply()
+		applied += n
+		if err != nil {
+			logrus.WithError(err).Warn("IAM sync batch not stored whole: a change could not be checked")
+			http.Error(w, "Failed to check a synced change", http.StatusInternalServerError)
+			return
+		}
+	}
 
 	removed := s.applyIAMDeletions(ctx, &payload, sourceNodeID)
 
@@ -51,7 +63,7 @@ func (s *Server) handleReceiveIAMSync(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"applied": applied, "removed": removed})
 }
 
-func (s *Server) applyIAMPolicies(ctx context.Context, policies []*cluster.IAMPolicyData) int {
+func (s *Server) applyIAMPolicies(ctx context.Context, policies []*cluster.IAMPolicyData) (int, error) {
 	applied := 0
 	for _, p := range policies {
 		// A policy always has its default version: a copy without it is one a
@@ -60,10 +72,18 @@ func (s *Server) applyIAMPolicies(ctx context.Context, policies []*cluster.IAMPo
 			logrus.WithField("policy", p.Name).Warn("A peer sent an IAM policy without its default version; this node keeps its own")
 			continue
 		}
-		if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIAMPolicy, p.Name, p.UpdatedAt) {
+		superseded, err := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIAMPolicy, p.Name, p.UpdatedAt)
+		if err != nil {
+			return applied, err
+		}
+		if superseded {
 			continue
 		}
-		if !s.iamIncomingIsNewer(ctx, `SELECT updated_at FROM iam_policies WHERE name = ?`, p.Name, p.UpdatedAt) {
+		newer, err := s.iamIncomingIsNewer(ctx, `SELECT updated_at FROM iam_policies WHERE name = ?`, p.Name, p.UpdatedAt)
+		if err != nil {
+			return applied, err
+		}
+		if !newer {
 			continue
 		}
 		if err := s.storeIAMPolicy(ctx, p); err != nil {
@@ -72,7 +92,7 @@ func (s *Server) applyIAMPolicies(ctx context.Context, policies []*cluster.IAMPo
 		}
 		applied++
 	}
-	return applied
+	return applied, nil
 }
 
 // storeIAMPolicy replaces a policy and its versions with p, all or nothing.
@@ -105,13 +125,21 @@ func (s *Server) storeIAMPolicy(ctx context.Context, p *cluster.IAMPolicyData) e
 	return tx.Commit()
 }
 
-func (s *Server) applyIAMRoles(ctx context.Context, roles []*cluster.IAMRoleData) int {
+func (s *Server) applyIAMRoles(ctx context.Context, roles []*cluster.IAMRoleData) (int, error) {
 	applied := 0
 	for _, role := range roles {
-		if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIAMRole, role.Name, role.UpdatedAt) {
+		superseded, err := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIAMRole, role.Name, role.UpdatedAt)
+		if err != nil {
+			return applied, err
+		}
+		if superseded {
 			continue
 		}
-		if !s.iamIncomingIsNewer(ctx, `SELECT updated_at FROM iam_roles WHERE name = ?`, role.Name, role.UpdatedAt) {
+		newer, err := s.iamIncomingIsNewer(ctx, `SELECT updated_at FROM iam_roles WHERE name = ?`, role.Name, role.UpdatedAt)
+		if err != nil {
+			return applied, err
+		}
+		if !newer {
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, `
@@ -125,14 +153,18 @@ func (s *Server) applyIAMRoles(ctx context.Context, roles []*cluster.IAMRoleData
 		}
 		applied++
 	}
-	return applied
+	return applied, nil
 }
 
-func (s *Server) applyIAMAttachments(ctx context.Context, attachments []*cluster.IAMAttachmentData) int {
+func (s *Server) applyIAMAttachments(ctx context.Context, attachments []*cluster.IAMAttachmentData) (int, error) {
 	applied := 0
 	for _, a := range attachments {
 		id := cluster.IAMAttachmentID(a.PolicyName, a.TargetType, a.TargetID)
-		if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIAMAttachment, id, a.AttachedAt) {
+		superseded, err := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIAMAttachment, id, a.AttachedAt)
+		if err != nil {
+			return applied, err
+		}
+		if superseded {
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, `
@@ -145,23 +177,31 @@ func (s *Server) applyIAMAttachments(ctx context.Context, attachments []*cluster
 		}
 		applied++
 	}
-	return applied
+	return applied, nil
 }
 
-func (s *Server) applyIAMInlinePolicies(ctx context.Context, inline []*cluster.IAMInlinePolicyData) int {
+func (s *Server) applyIAMInlinePolicies(ctx context.Context, inline []*cluster.IAMInlinePolicyData) (int, error) {
 	applied := 0
 	for _, p := range inline {
 		id := cluster.IAMInlinePolicyID(p.TargetType, p.TargetID, p.Name)
-		if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIAMInlinePolicy, id, p.UpdatedAt) {
+		superseded, err := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIAMInlinePolicy, id, p.UpdatedAt)
+		if err != nil {
+			return applied, err
+		}
+		if superseded {
 			continue
 		}
 
 		var localUpdated int64
-		err := s.db.QueryRowContext(ctx, `
+		err = s.db.QueryRowContext(ctx, `
 			SELECT updated_at FROM iam_inline_policies
 			WHERE target_type = ? AND target_id = ? AND name = ?
 		`, p.TargetType, p.TargetID, p.Name).Scan(&localUpdated)
-		if err == nil && localUpdated > p.UpdatedAt {
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return applied, fmt.Errorf("read the local copy of inline policy %s: %w", p.Name, err)
+		case localUpdated > p.UpdatedAt:
 			continue
 		}
 
@@ -175,7 +215,7 @@ func (s *Server) applyIAMInlinePolicies(ctx context.Context, inline []*cluster.I
 		}
 		applied++
 	}
-	return applied
+	return applied, nil
 }
 
 // applyIAMDeletions records the deletions a peer sends and removes each
@@ -242,12 +282,16 @@ func (s *Server) deleteIAMEntityLocally(ctx context.Context, entityType, id stri
 }
 
 // iamIncomingIsNewer reports whether a synchronized row should overwrite the
-func (s *Server) iamIncomingIsNewer(ctx context.Context, query, key string, incomingUpdatedAt int64) bool {
+func (s *Server) iamIncomingIsNewer(ctx context.Context, query, key string, incomingUpdatedAt int64) (bool, error) {
 	var localUpdated int64
-	if err := s.db.QueryRowContext(ctx, query, key).Scan(&localUpdated); err != nil {
-		return true
+	err := s.db.QueryRowContext(ctx, query, key).Scan(&localUpdated)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("read the local copy of %s: %w", key, err)
 	}
-	return incomingUpdatedAt >= localUpdated
+	return incomingUpdatedAt >= localUpdated, nil
 }
 
 // --- tombstone recording, used by the IAM handler ---

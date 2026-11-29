@@ -778,6 +778,17 @@ func New(cfg *config.Config) (*Server, error) {
 		server.notificationHub.SendNotification(notification)
 	})
 
+	// A new coordinator holds the state every node is to hold: it sends it now.
+	leaderMgr.OnElected(func() {
+		server.goWorker("push state as the new coordinator", func() {
+			ctx := server.serverCtx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			server.pushStateAsCoordinator(ctx)
+		})
+	})
+
 	// Connect storage quota alert callback to send SSE + email notifications
 	authManager.SetStorageQuotaAlertCallback(func(tenantID string, currentBytes, maxBytes int64) {
 		server.checkQuotaAlert(tenantID, currentBytes, maxBytes)

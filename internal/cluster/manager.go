@@ -336,12 +336,53 @@ func (m *Manager) emptyForJoin(ctx context.Context) error {
 	return tx.Commit()
 }
 
+func checkJoinFields(pkg *ClusterJoinPackage) error {
+	if pkg.ClusterToken == "" || pkg.CACertPEM == "" || pkg.CAKeyPEM == "" || pkg.SelfEndpoint == "" {
+		return fmt.Errorf("incomplete join package: missing required fields")
+	}
+	return nil
+}
+
+// CheckJoinPackage checks a join package before this node acts on it: its
+// fields, and a certificate the cluster's CA signs for this node that TLS
+// takes. Nothing is written.
+func (m *Manager) CheckJoinPackage(pkg *ClusterJoinPackage) error {
+	if err := checkJoinFields(pkg); err != nil {
+		return err
+	}
+	nodeCertPEM, nodeKeyPEM, err := GenerateNodeCert([]byte(pkg.CACertPEM), []byte(pkg.CAKeyPEM), pkg.NodeName, pkg.SelfEndpoint)
+	if err != nil {
+		return fmt.Errorf("failed to generate node certificate: %w", err)
+	}
+	var probe atomic.Pointer[tls.Certificate]
+	if _, err := BuildClusterTLSConfig([]byte(pkg.CACertPEM), nodeCertPEM, nodeKeyPEM, &probe); err != nil {
+		return fmt.Errorf("the cluster's certificates make no TLS configuration: %w", err)
+	}
+	return nil
+}
+
+// UndoJoin removes what accepting a join wrote: this node stands alone
+// again, and can be joined to a cluster anew.
+func (m *Manager) UndoJoin(ctx context.Context) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	for _, table := range []string{"cluster_config", "cluster_nodes"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil { //nolint:gosec // G202: a table named here
+			return fmt.Errorf("undo join: empty %s: %w", table, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // AcceptClusterJoin applies a ClusterJoinPackage sent by Node A.
 // Generates this node's own TLS cert+key using the cluster CA (with SelfEndpoint IP in the SANs),
 // stores config in DB, and loads TLS into memory.
 func (m *Manager) AcceptClusterJoin(ctx context.Context, pkg *ClusterJoinPackage) error {
-	if pkg.ClusterToken == "" || pkg.CACertPEM == "" || pkg.CAKeyPEM == "" || pkg.SelfEndpoint == "" {
-		return fmt.Errorf("incomplete join package: missing required fields")
+	if err := checkJoinFields(pkg); err != nil {
+		return err
 	}
 
 	// Generate this node's own cert+key. SelfEndpoint carries the node's real IP so
@@ -473,15 +514,39 @@ func (m *Manager) GetConfig(ctx context.Context) (*ClusterConfig, error) {
 // AddNode adds a new node to the cluster (or updates key fields if it already exists).
 // Uses INSERT ... ON CONFLICT to preserve health_status, latency, capacity, etc.
 func (m *Manager) AddNode(ctx context.Context, node *Node) error {
+	if err := m.insertNode(ctx, m.db, node); err != nil {
+		return err
+	}
+	m.log.WithFields(logrus.Fields{
+		"node_id":   node.ID,
+		"node_name": node.Name,
+		"endpoint":  node.Endpoint,
+	}).Info("Node added to cluster")
+	return nil
+}
+
+// CheckAddNode checks this node can record a node, without recording it.
+func (m *Manager) CheckAddNode(ctx context.Context, node *Node) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to add node: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // nothing is kept
+	probe := *node
+	return m.insertNode(ctx, tx, &probe)
+}
+
+func (m *Manager) insertNode(ctx context.Context, q interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, node *Node) error {
 	if node.ID == "" {
 		node.ID = uuid.New().String()
 	}
-
 	now := time.Now()
 	if node.ChangedAt == 0 {
 		node.ChangedAt = now.Unix()
 	}
-	_, err := m.db.ExecContext(ctx, `
+	_, err := q.ExecContext(ctx, `
 		INSERT INTO cluster_nodes (
 			id, name, endpoint, api_url, node_token, region, priority,
 			health_status, latency_ms, capacity_total, capacity_used,
@@ -500,17 +565,9 @@ func (m *Manager) AddNode(ctx context.Context, node *Node) error {
 			storage_class = excluded.storage_class
 	`, node.ID, node.Name, node.Endpoint, node.APIURL, node.NodeToken, node.Region, node.Priority,
 		HealthStatusUnknown, 0, 0, 0, 0, node.Metadata, now, now, node.ChangedAt, node.Drained, node.StorageClass)
-
 	if err != nil {
 		return fmt.Errorf("failed to add node: %w", err)
 	}
-
-	m.log.WithFields(logrus.Fields{
-		"node_id":   node.ID,
-		"node_name": node.Name,
-		"endpoint":  node.Endpoint,
-	}).Info("Node added to cluster")
-
 	return nil
 }
 

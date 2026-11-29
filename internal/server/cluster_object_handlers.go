@@ -57,7 +57,14 @@ func (s *Server) handleReceiveAccessKeySync(w http.ResponseWriter, r *http.Reque
 	}).Info("Receiving access key from synchronization")
 
 	// Skip if this entity has been deleted (tombstone exists)
-	if hasDeletion, _ := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeAccessKey, accessKeyData.AccessKeyID); hasDeletion {
+	// A deletion that cannot be checked is not overwritten: the peer sends again.
+	hasDeletion, checkErr := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeAccessKey, accessKeyData.AccessKeyID)
+	if checkErr != nil {
+		logrus.WithError(checkErr).WithField("access_key_id", accessKeyData.AccessKeyID).Warn("Synced access key not stored: its deletion could not be checked")
+		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
+		return
+	}
+	if hasDeletion {
 		logrus.WithField("access_key_id", accessKeyData.AccessKeyID).Debug("Skipping sync for deleted access key (tombstone exists)")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
@@ -140,7 +147,14 @@ func (s *Server) handleReceiveBucketPermissionSync(w http.ResponseWriter, r *htt
 	}).Info("Receiving bucket permission from synchronization")
 
 	// Skip if this entity has been deleted (tombstone exists)
-	if hasDeletion, _ := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeBucketPermission, permissionData.ID); hasDeletion {
+	// A deletion that cannot be checked is not overwritten: the peer sends again.
+	hasDeletion, checkErr := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeBucketPermission, permissionData.ID)
+	if checkErr != nil {
+		logrus.WithError(checkErr).WithField("permission_id", permissionData.ID).Warn("Synced bucket permission not stored: its deletion could not be checked")
+		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
+		return
+	}
+	if hasDeletion {
 		logrus.WithField("permission_id", permissionData.ID).Debug("Skipping sync for deleted bucket permission (tombstone exists)")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
@@ -227,7 +241,13 @@ func (s *Server) handleReceiveIDPProviderSync(w http.ResponseWriter, r *http.Req
 	}).Info("Receiving IDP provider from synchronization")
 
 	// Skip a copy older than a deletion this node recorded.
-	if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIDPProvider, providerData.ID, providerData.UpdatedAt) {
+	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIDPProvider, providerData.ID, providerData.UpdatedAt)
+	if checkErr != nil {
+		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
+		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
+		return
+	}
+	if superseded {
 		logrus.WithField("provider_id", providerData.ID).Debug("Skipping sync for deleted IDP provider (tombstone exists)")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
@@ -235,80 +255,20 @@ func (s *Server) handleReceiveIDPProviderSync(w http.ResponseWriter, r *http.Req
 	}
 
 	// Handle NULL tenant_id
-	var tenantID interface{}
-	if providerData.TenantID != "" {
-		tenantID = providerData.TenantID
-	}
-
-	// Check if provider exists
-	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM identity_providers WHERE id = ?)`, providerData.ID).Scan(&exists)
-	if err != nil {
-		logrus.WithError(err).Error("Failed to check IDP provider existence")
-		http.Error(w, fmt.Sprintf("Failed to check provider: %v", err), http.StatusInternalServerError)
+	// New here, or changed later than this node's copy: last writer wins.
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO identity_providers (id, name, type, tenant_id, status, config, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name, type = excluded.type, tenant_id = excluded.tenant_id,
+			status = excluded.status, config = excluded.config, updated_at = excluded.updated_at
+		WHERE excluded.updated_at > identity_providers.updated_at
+	`, providerData.ID, providerData.Name, providerData.Type, nullableString(providerData.TenantID),
+		providerData.Status, providerData.Config, providerData.CreatedBy, providerData.CreatedAt, providerData.UpdatedAt); err != nil {
+		logrus.WithError(err).Error("Failed to store IDP provider")
+		http.Error(w, fmt.Sprintf("Failed to sync provider: %v", err), http.StatusInternalServerError)
 		return
 	}
-
-	if exists {
-		// LWW: only apply if the incoming record is strictly newer than the local one.
-		var localUpdatedAt int64
-		if err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM identity_providers WHERE id = ?`, providerData.ID).Scan(&localUpdatedAt); err != nil {
-			logrus.WithError(err).Error("Failed to read local IDP provider updated_at")
-			http.Error(w, fmt.Sprintf("Failed to check provider timestamp: %v", err), http.StatusInternalServerError)
-			return
-		}
-		if providerData.UpdatedAt <= localUpdatedAt {
-			logrus.WithField("provider_id", providerData.ID).Debug("Skipping IDP provider update: local record is newer or equal (LWW)")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "IDP provider synchronized successfully"})
-			return
-		}
-
-		// Update existing provider — preserve source updated_at so all nodes agree on the timestamp.
-		_, err = s.db.ExecContext(ctx, `
-			UPDATE identity_providers SET
-				name = ?, type = ?, tenant_id = ?, status = ?, config = ?, updated_at = ?
-			WHERE id = ?
-		`,
-			providerData.Name,
-			providerData.Type,
-			tenantID,
-			providerData.Status,
-			providerData.Config,
-			providerData.UpdatedAt,
-			providerData.ID,
-		)
-		if err != nil {
-			logrus.WithError(err).Error("Failed to update IDP provider")
-			http.Error(w, fmt.Sprintf("Failed to sync provider: %v", err), http.StatusInternalServerError)
-			return
-		}
-		logrus.WithField("provider_id", providerData.ID).Debug("Updated existing IDP provider")
-	} else {
-		// Insert new provider — preserve source updated_at for cross-node consistency.
-		_, err = s.db.ExecContext(ctx, `
-			INSERT INTO identity_providers (id, name, type, tenant_id, status, config, created_by, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`,
-			providerData.ID,
-			providerData.Name,
-			providerData.Type,
-			tenantID,
-			providerData.Status,
-			providerData.Config,
-			providerData.CreatedBy,
-			providerData.CreatedAt,
-			providerData.UpdatedAt,
-		)
-		if err != nil {
-			logrus.WithError(err).Error("Failed to insert IDP provider")
-			http.Error(w, fmt.Sprintf("Failed to sync provider: %v", err), http.StatusInternalServerError)
-			return
-		}
-		logrus.WithField("provider_id", providerData.ID).Debug("Inserted new IDP provider")
-	}
-
 	logrus.WithFields(logrus.Fields{
 		"provider_id":   providerData.ID,
 		"provider_name": providerData.Name,
@@ -409,7 +369,13 @@ func (s *Server) handleReceiveGroupMappingSync(w http.ResponseWriter, r *http.Re
 	}).Info("Receiving group mapping from synchronization")
 
 	// Skip a copy older than a deletion this node recorded.
-	if cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeGroupMapping, mappingData.ID, mappingData.UpdatedAt) {
+	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeGroupMapping, mappingData.ID, mappingData.UpdatedAt)
+	if checkErr != nil {
+		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
+		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
+		return
+	}
+	if superseded {
 		logrus.WithField("mapping_id", mappingData.ID).Debug("Skipping sync for deleted group mapping (tombstone exists)")
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
@@ -417,91 +383,28 @@ func (s *Server) handleReceiveGroupMappingSync(w http.ResponseWriter, r *http.Re
 	}
 
 	// Handle NULL tenant_id
-	var tenantID interface{}
-	if mappingData.TenantID != "" {
-		tenantID = mappingData.TenantID
-	}
-
-	// Handle NULL last_synced_at
 	var lastSyncedAt interface{}
 	if mappingData.LastSyncedAt > 0 {
 		lastSyncedAt = mappingData.LastSyncedAt
 	}
-
-	// Check if mapping exists
-	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM idp_group_mappings WHERE id = ?)`, mappingData.ID).Scan(&exists)
-	if err != nil {
-		logrus.WithError(err).Error("Failed to check group mapping existence")
-		http.Error(w, fmt.Sprintf("Failed to check mapping: %v", err), http.StatusInternalServerError)
+	// New here, or changed later than this node's copy: last writer wins.
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO idp_group_mappings (id, provider_id, external_group, external_group_name,
+			role, tenant_id, auto_sync, last_synced_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			provider_id = excluded.provider_id, external_group = excluded.external_group,
+			external_group_name = excluded.external_group_name, role = excluded.role,
+			tenant_id = excluded.tenant_id, auto_sync = excluded.auto_sync,
+			last_synced_at = excluded.last_synced_at, updated_at = excluded.updated_at
+		WHERE excluded.updated_at > idp_group_mappings.updated_at
+	`, mappingData.ID, mappingData.ProviderID, mappingData.ExternalGroup, mappingData.ExternalGroupName,
+		mappingData.Role, nullableString(mappingData.TenantID), mappingData.AutoSync, lastSyncedAt,
+		mappingData.CreatedAt, mappingData.UpdatedAt); err != nil {
+		logrus.WithError(err).Error("Failed to store group mapping")
+		http.Error(w, fmt.Sprintf("Failed to sync mapping: %v", err), http.StatusInternalServerError)
 		return
 	}
-
-	if exists {
-		// LWW: only apply if the incoming record is strictly newer than the local one.
-		var localUpdatedAt int64
-		if err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM idp_group_mappings WHERE id = ?`, mappingData.ID).Scan(&localUpdatedAt); err != nil {
-			logrus.WithError(err).Error("Failed to read local group mapping updated_at")
-			http.Error(w, fmt.Sprintf("Failed to check mapping timestamp: %v", err), http.StatusInternalServerError)
-			return
-		}
-		if mappingData.UpdatedAt <= localUpdatedAt {
-			logrus.WithField("mapping_id", mappingData.ID).Debug("Skipping group mapping update: local record is newer or equal (LWW)")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Group mapping synchronized successfully"})
-			return
-		}
-
-		// Update existing mapping — preserve source updated_at so all nodes agree on the timestamp.
-		_, err = s.db.ExecContext(ctx, `
-			UPDATE idp_group_mappings SET
-				provider_id = ?, external_group = ?, external_group_name = ?,
-				role = ?, tenant_id = ?, auto_sync = ?, last_synced_at = ?, updated_at = ?
-			WHERE id = ?
-		`,
-			mappingData.ProviderID,
-			mappingData.ExternalGroup,
-			mappingData.ExternalGroupName,
-			mappingData.Role,
-			tenantID,
-			mappingData.AutoSync,
-			lastSyncedAt,
-			mappingData.UpdatedAt,
-			mappingData.ID,
-		)
-		if err != nil {
-			logrus.WithError(err).Error("Failed to update group mapping")
-			http.Error(w, fmt.Sprintf("Failed to sync mapping: %v", err), http.StatusInternalServerError)
-			return
-		}
-		logrus.WithField("mapping_id", mappingData.ID).Debug("Updated existing group mapping")
-	} else {
-		// Insert new mapping — preserve source updated_at for cross-node consistency.
-		_, err = s.db.ExecContext(ctx, `
-			INSERT INTO idp_group_mappings (id, provider_id, external_group, external_group_name,
-				role, tenant_id, auto_sync, last_synced_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`,
-			mappingData.ID,
-			mappingData.ProviderID,
-			mappingData.ExternalGroup,
-			mappingData.ExternalGroupName,
-			mappingData.Role,
-			tenantID,
-			mappingData.AutoSync,
-			lastSyncedAt,
-			mappingData.CreatedAt,
-			mappingData.UpdatedAt,
-		)
-		if err != nil {
-			logrus.WithError(err).Error("Failed to insert group mapping")
-			http.Error(w, fmt.Sprintf("Failed to sync mapping: %v", err), http.StatusInternalServerError)
-			return
-		}
-		logrus.WithField("mapping_id", mappingData.ID).Debug("Inserted new group mapping")
-	}
-
 	logrus.WithFields(logrus.Fields{
 		"mapping_id":     mappingData.ID,
 		"external_group": mappingData.ExternalGroupName,
@@ -728,14 +631,14 @@ func (s *Server) handleHAReceivePut(w http.ResponseWriter, r *http.Request) {
 
 	ctx = cluster.WithHAReplicaContext(ctx)
 	written, _ := cluster.HALastModifiedFromHeader(r.Header)
-	if cluster.VersionDeleted(ctx, s.db, bucketPath, key, r.Header.Get(cluster.HAObjectVersionHeader), written) {
-		w.WriteHeader(http.StatusNoContent)
+	if deleted, err := cluster.VersionDeleted(ctx, s.db, bucketPath, key, r.Header.Get(cluster.HAObjectVersionHeader), written); s.copyRefused(w, deleted, err) {
 		return
 	}
 	if lm, ok := cluster.HALastModifiedFromHeader(r.Header); ok && r.Header.Get(cluster.HARawHeader) != "true" &&
-		r.Header.Get(cluster.HAObjectVersionHeader) == "" && cluster.KeyDeletedAfter(ctx, s.db, bucketPath, key, lm) {
-		w.WriteHeader(http.StatusNoContent)
-		return
+		r.Header.Get(cluster.HAObjectVersionHeader) == "" {
+		if deleted, err := cluster.KeyDeletedAfter(ctx, s.db, bucketPath, key, lm); s.copyRefused(w, deleted, err) {
+			return
+		}
 	}
 
 	// Raw ciphertext transfer: store the encrypted bytes + sidecar + Pebble
@@ -786,9 +689,7 @@ func (s *Server) handleHAReceiveRawPut(w http.ResponseWriter, r *http.Request, c
 		http.Error(w, "invalid raw object-meta payload", http.StatusBadRequest)
 		return
 	}
-	if cluster.VersionDeleted(ctx, s.db, bucketPath, key, metaObj.VersionID, metaObj.LastModified) ||
-		(metaObj.VersionID == "" && cluster.KeyDeletedAfter(ctx, s.db, bucketPath, key, metaObj.LastModified)) {
-		w.WriteHeader(http.StatusNoContent)
+	if deleted, err := cluster.CopyDeleted(ctx, s.db, bucketPath, key, metaObj.VersionID, metaObj.LastModified); s.copyRefused(w, deleted, err) {
 		return
 	}
 
@@ -828,8 +729,7 @@ func (s *Server) handleHAReceiveDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	markedAt, _ := cluster.HALastModifiedFromHeader(r.Header)
-	if cluster.VersionDeleted(ctx, s.db, bucketPath, key, deleteMarkerVersionID, markedAt) {
-		w.WriteHeader(http.StatusNoContent)
+	if deleted, err := cluster.VersionDeleted(ctx, s.db, bucketPath, key, deleteMarkerVersionID, markedAt); s.copyRefused(w, deleted, err) {
 		return
 	}
 	// A delete of the null version made before the null version held here
@@ -974,98 +874,118 @@ func metadataOpStatus(err error) int {
 	}
 }
 
-// applyHAMetadataOp dispatches a received metadata operation to the object manager.
+// copyRefused answers a copy of an object this node deleted with 204, and
+// one it cannot tell was deleted with 500, so its sender counts it as not
+// stored and sends again.
+func (s *Server) copyRefused(w http.ResponseWriter, deleted bool, err error) bool {
+	if err != nil {
+		logrus.WithError(err).Warn("HA copy not stored: its deletion could not be checked")
+		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
+		return true
+	}
+	if deleted {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
+}
+
+// applyHAMetadataOp dispatches a received metadata operation to the object
+// manager. One this node does not know, from a newer node, is let pass.
 func (s *Server) applyHAMetadataOp(ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
-	om := s.objectManager
-	switch op.Op {
-	case "update-metadata":
-		var m map[string]string
-		if err := json.Unmarshal(op.Data, &m); err != nil {
+	apply, known := haMetadataOps[op.Op]
+	if !known {
+		logrus.WithField("op", op.Op).Warn("HA receive metadata-op: unknown operation, ignoring")
+		return nil
+	}
+	return apply(s, ctx, bucket, op)
+}
+
+// haMetadataOps apply each metadata operation a peer sends.
+var haMetadataOps = map[string]func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error{
+	"update-metadata": func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
+		m, err := opData[map[string]string](op)
+		if err != nil {
 			return err
 		}
-		return om.UpdateObjectMetadata(ctx, bucket, op.Key, m)
-
-	case "set-tagging":
-		var tags object.TagSet
-		if err := json.Unmarshal(op.Data, &tags); err != nil {
+		return s.objectManager.UpdateObjectMetadata(ctx, bucket, op.Key, *m)
+	},
+	"set-tagging": func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
+		tags, err := opData[object.TagSet](op)
+		if err != nil {
 			return err
 		}
-		if op.VersionID != "" {
-			return om.SetObjectTagging(ctx, bucket, op.Key, &tags, op.VersionID)
-		}
-		return om.SetObjectTagging(ctx, bucket, op.Key, &tags)
-
-	case "delete-tagging":
-		if op.VersionID != "" {
-			return om.DeleteObjectTagging(ctx, bucket, op.Key, op.VersionID)
-		}
-		return om.DeleteObjectTagging(ctx, bucket, op.Key)
-
-	case "set-acl":
-		var acl object.ACL
-		if err := json.Unmarshal(op.Data, &acl); err != nil {
+		return s.objectManager.SetObjectTagging(ctx, bucket, op.Key, tags, opVersion(op)...)
+	},
+	"delete-tagging": func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
+		return s.objectManager.DeleteObjectTagging(ctx, bucket, op.Key, opVersion(op)...)
+	},
+	"set-acl": func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
+		acl, err := opData[object.ACL](op)
+		if err != nil {
 			return err
 		}
-		if op.VersionID != "" {
-			return om.SetObjectACL(ctx, bucket, op.Key, &acl, op.VersionID)
-		}
-		return om.SetObjectACL(ctx, bucket, op.Key, &acl)
-
-	case "set-retention":
-		var cfg object.RetentionConfig
-		if err := json.Unmarshal(op.Data, &cfg); err != nil {
+		return s.objectManager.SetObjectACL(ctx, bucket, op.Key, acl, opVersion(op)...)
+	},
+	"set-retention": func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
+		cfg, err := opData[object.RetentionConfig](op)
+		if err != nil {
 			return err
 		}
 		if op.BypassGovernance {
 			ctx = object.WithBypassGovernance(ctx)
 		}
-		if op.VersionID != "" {
-			return om.SetObjectRetention(ctx, bucket, op.Key, &cfg, op.VersionID)
-		}
-		return om.SetObjectRetention(ctx, bucket, op.Key, &cfg)
-
-	case "set-legal-hold":
-		var cfg object.LegalHoldConfig
-		if err := json.Unmarshal(op.Data, &cfg); err != nil {
+		return s.objectManager.SetObjectRetention(ctx, bucket, op.Key, cfg, opVersion(op)...)
+	},
+	"set-legal-hold": func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
+		cfg, err := opData[object.LegalHoldConfig](op)
+		if err != nil {
 			return err
 		}
-		if op.VersionID != "" {
-			return om.SetObjectLegalHold(ctx, bucket, op.Key, &cfg, op.VersionID)
-		}
-		return om.SetObjectLegalHold(ctx, bucket, op.Key, &cfg)
-
-	case "set-locations":
-		var change object.LocationsChange
-		if err := json.Unmarshal(op.Data, &change); err != nil {
+		return s.objectManager.SetObjectLegalHold(ctx, bucket, op.Key, cfg, opVersion(op)...)
+	},
+	"set-locations": func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
+		change, err := opData[object.LocationsChange](op)
+		if err != nil {
 			return err
 		}
-		writer, ok := cluster.ReplicaWriter(om)
+		writer, ok := cluster.ReplicaWriter(s.objectManager)
 		if !ok {
 			return fmt.Errorf("this node keeps no entries")
 		}
-		if err := writer.SetLocations(ctx, bucket, op.Key, change); err != nil {
+		if err := writer.SetLocations(ctx, bucket, op.Key, *change); err != nil {
 			return err
 		}
 		s.clusterManager.NotePlacementChange()
 		return nil
-
-	case "set-restore-status":
-		var p struct {
+	},
+	"set-restore-status": func(s *Server, ctx context.Context, bucket string, op cluster.HAMetadataOp) error {
+		p, err := opData[struct {
 			Status    string     `json:"status"`
 			ExpiresAt *time.Time `json:"expires_at,omitempty"`
-		}
-		if err := json.Unmarshal(op.Data, &p); err != nil {
+		}](op)
+		if err != nil {
 			return err
 		}
-		if op.VersionID != "" {
-			return om.SetRestoreStatus(ctx, bucket, op.Key, p.Status, p.ExpiresAt, op.VersionID)
-		}
-		return om.SetRestoreStatus(ctx, bucket, op.Key, p.Status, p.ExpiresAt)
+		return s.objectManager.SetRestoreStatus(ctx, bucket, op.Key, p.Status, p.ExpiresAt, opVersion(op)...)
+	},
+}
 
-	default:
-		logrus.WithField("op", op.Op).Warn("HA receive metadata-op: unknown operation, ignoring")
+// opData reads what an operation carries.
+func opData[T any](op cluster.HAMetadataOp) (*T, error) {
+	var v T
+	if err := json.Unmarshal(op.Data, &v); err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// opVersion is the version an operation names, none for the latest.
+func opVersion(op cluster.HAMetadataOp) []string {
+	if op.VersionID == "" {
 		return nil
 	}
+	return []string{op.VersionID}
 }
 
 // handleHAGetObject serves an object to a rejoining stale replica.
@@ -1252,9 +1172,7 @@ func (s *Server) handleHAReceiveObjectEntry(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	ctx := cluster.WithHAReplicaContext(r.Context())
-	if cluster.VersionDeleted(ctx, s.db, entry.Bucket, entry.Key, entry.VersionID, entry.LastModified) ||
-		(entry.VersionID == "" && cluster.KeyDeletedAfter(ctx, s.db, entry.Bucket, entry.Key, entry.LastModified)) {
-		w.WriteHeader(http.StatusNoContent)
+	if deleted, err := cluster.CopyDeleted(ctx, s.db, entry.Bucket, entry.Key, entry.VersionID, entry.LastModified); s.copyRefused(w, deleted, err) {
 		return
 	}
 	writer, ok := cluster.ReplicaWriter(s.objectManager)
