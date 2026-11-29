@@ -22,21 +22,16 @@ const CONTENT_TYPE_PRESETS = [
 
 type SizeUnit = 'B' | 'KB' | 'MB' | 'GB';
 
+const unitBytes: Record<SizeUnit, number> = { B: 1, KB: 1024, MB: 1024 * 1024, GB: 1024 * 1024 * 1024 };
+
 // The search takes whole bytes only.
 function toBytes(value: number, unit: SizeUnit): number {
-  switch (unit) {
-    case 'KB': return Math.round(value * 1024);
-    case 'MB': return Math.round(value * 1024 * 1024);
-    case 'GB': return Math.round(value * 1024 * 1024 * 1024);
-    default: return Math.round(value);
-  }
+  return Math.round(value * unitBytes[unit]);
 }
 
-function fromBytes(bytes: number): { value: number; unit: SizeUnit } {
-  if (bytes >= 1024 * 1024 * 1024) return { value: Math.round(bytes / (1024 * 1024 * 1024)), unit: 'GB' };
-  if (bytes >= 1024 * 1024) return { value: Math.round(bytes / (1024 * 1024)), unit: 'MB' };
-  if (bytes >= 1024) return { value: Math.round(bytes / 1024), unit: 'KB' };
-  return { value: bytes, unit: 'B' };
+// A size shown in the unit chosen, to three decimals at most.
+function inUnit(bytes: number | undefined, unit: SizeUnit): number | '' {
+  return bytes === undefined ? '' : Number((bytes / unitBytes[unit]).toFixed(3));
 }
 
 export function ObjectFilterPanel({ filters, onFiltersChange, onClear }: ObjectFilterPanelProps) {
@@ -45,8 +40,17 @@ export function ObjectFilterPanel({ filters, onFiltersChange, onClear }: ObjectF
   const [newTagKey, setNewTagKey] = useState('');
   const [newTagValue, setNewTagValue] = useState('');
 
-  const minSizeDisplay = filters.minSize !== undefined ? fromBytes(filters.minSize) : null;
-  const maxSizeDisplay = filters.maxSize !== undefined ? fromBytes(filters.maxSize) : null;
+  // A new unit applies to the number shown: 5 KB made MB is 5 MB.
+  const changeMinUnit = (unit: SizeUnit) => {
+    const shown = inUnit(filters.minSize, minSizeUnit);
+    if (shown !== '') onFiltersChange({ ...filters, minSize: toBytes(shown, unit) });
+    setMinSizeUnit(unit);
+  };
+  const changeMaxUnit = (unit: SizeUnit) => {
+    const shown = inUnit(filters.maxSize, maxSizeUnit);
+    if (shown !== '') onFiltersChange({ ...filters, maxSize: toBytes(shown, unit) });
+    setMaxSizeUnit(unit);
+  };
 
   const toggleContentType = (prefix: string) => {
     const current = filters.contentTypes || [];
@@ -149,14 +153,14 @@ export function ObjectFilterPanel({ filters, onFiltersChange, onClear }: ObjectF
             <Input
               type="number"
               placeholder="Min"
-              value={minSizeDisplay ? minSizeDisplay.value : ''}
+              value={inUnit(filters.minSize, minSizeUnit)}
               onChange={(e) => handleMinSizeChange(e.target.value)}
               className="w-24 text-sm"
               min={0}
             />
             <select
               value={minSizeUnit}
-              onChange={(e) => setMinSizeUnit(e.target.value as SizeUnit)}
+              onChange={(e) => changeMinUnit(e.target.value as SizeUnit)}
               className="text-xs border border-border rounded-md px-2 py-2 bg-white dark:bg-gray-700 text-foreground"
             >
               <option value="B">B</option>
@@ -170,14 +174,14 @@ export function ObjectFilterPanel({ filters, onFiltersChange, onClear }: ObjectF
             <Input
               type="number"
               placeholder="Max"
-              value={maxSizeDisplay ? maxSizeDisplay.value : ''}
+              value={inUnit(filters.maxSize, maxSizeUnit)}
               onChange={(e) => handleMaxSizeChange(e.target.value)}
               className="w-24 text-sm"
               min={0}
             />
             <select
               value={maxSizeUnit}
-              onChange={(e) => setMaxSizeUnit(e.target.value as SizeUnit)}
+              onChange={(e) => changeMaxUnit(e.target.value as SizeUnit)}
               className="text-xs border border-border rounded-md px-2 py-2 bg-white dark:bg-gray-700 text-foreground"
             >
               <option value="B">B</option>

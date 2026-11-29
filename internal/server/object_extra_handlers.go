@@ -96,12 +96,8 @@ func (s *Server) renameObject(ctx context.Context, bucketPath, objectKey, newKey
 	if err := renameRefusal(source); err != nil {
 		return err
 	}
-	if _, err := s.objectManager.PutObject(ctx, bucketPath, newKey, reader, rewriteHeaders(source)); err != nil {
+	if err := s.writeCopy(ctx, bucketPath, newKey, source, reader); err != nil {
 		return refused(writeErrorStatus(err), "Failed to write object at new key: "+err.Error())
-	}
-	// Tags are copied when they can be; the rename stands without them.
-	if tags, err := s.objectManager.GetObjectTagging(ctx, bucketPath, objectKey); err == nil && tags != nil && len(tags.Tags) > 0 {
-		_ = s.objectManager.SetObjectTagging(ctx, bucketPath, newKey, tags)
 	}
 	// The data is already at the new key: a failed delete is logged, not answered.
 	if _, err := s.objectManager.DeleteObject(ctx, bucketPath, objectKey, false); err != nil {
@@ -456,8 +452,21 @@ func (s *Server) restoreVersion(ctx context.Context, bucketPath, objectKey, vers
 		return err
 	}
 	defer reader.Close()
-	if _, err := s.objectManager.PutObject(ctx, bucketPath, objectKey, reader, rewriteHeaders(source)); err != nil {
+	if err := s.writeCopy(ctx, bucketPath, objectKey, source, reader); err != nil {
 		return refused(writeErrorStatus(err), "Failed to restore version: "+err.Error())
+	}
+	return nil
+}
+
+// writeCopy writes an object's data at a key as a new object, with its
+// headers, metadata and tags, as an S3 copy keeps them. The tags are set when
+// they can be: the copy stands without them.
+func (s *Server) writeCopy(ctx context.Context, bucketPath, key string, source *object.Object, data io.Reader) error {
+	if _, err := s.objectManager.PutObject(ctx, bucketPath, key, data, rewriteHeaders(source)); err != nil {
+		return err
+	}
+	if source.Tags != nil && len(source.Tags.Tags) > 0 {
+		_ = s.objectManager.SetObjectTagging(ctx, bucketPath, key, source.Tags)
 	}
 	return nil
 }

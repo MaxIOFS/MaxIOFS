@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 
@@ -325,8 +326,10 @@ type sqlQueryer interface {
 }
 
 // iamHeldByTarget reads, from q, the inline policies and attachments an
-// identity about to be deleted holds, with the time each last changed.
-func iamHeldByTarget(ctx context.Context, q sqlQueryer, targetType, targetID string) []iamDeletion {
+// identity about to be deleted holds, with the time each last changed. What
+// cannot be read whole is an error: the deletion would leave it on the other
+// nodes.
+func iamHeldByTarget(ctx context.Context, q sqlQueryer, targetType, targetID string) ([]iamDeletion, error) {
 	var out []iamDeletion
 	for _, part := range []struct {
 		entityType, query string
@@ -339,53 +342,80 @@ func iamHeldByTarget(ctx context.Context, q sqlQueryer, targetType, targetID str
 			`SELECT policy_name, attached_at FROM iam_policy_attachments WHERE target_type = ? AND target_id = ?`,
 			func(name string) string { return cluster.IAMAttachmentID(name, targetType, targetID) }},
 	} {
-		rows, err := q.QueryContext(ctx, part.query, targetType, targetID)
+		held, err := queryHeld(ctx, q, part.query, targetType, targetID, func(name string, at int64) iamDeletion {
+			return iamDeletion{entityType: part.entityType, id: part.id(name), lastChange: at}
+		})
 		if err != nil {
-			continue
+			return nil, err
 		}
-		for rows.Next() {
-			var name string
-			var at int64
-			if rows.Scan(&name, &at) == nil {
-				out = append(out, iamDeletion{entityType: part.entityType, id: part.id(name), lastChange: at})
-			}
-		}
-		rows.Close()
+		out = append(out, held...)
 	}
-	return out
+	return out, nil
+}
+
+// queryHeld reads the name and change time of each row of a query.
+func queryHeld(ctx context.Context, q sqlQueryer, query, targetType, targetID string, held func(name string, at int64) iamDeletion) ([]iamDeletion, error) {
+	rows, err := q.QueryContext(ctx, query, targetType, targetID)
+	if err != nil {
+		return nil, fmt.Errorf("read what %s %s holds: %w", targetType, targetID, err)
+	}
+	defer rows.Close()
+	var out []iamDeletion
+	for rows.Next() {
+		var name string
+		var at int64
+		if err := rows.Scan(&name, &at); err != nil {
+			return nil, fmt.Errorf("read what %s %s holds: %w", targetType, targetID, err)
+		}
+		out = append(out, held(name, at))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read what %s %s holds: %w", targetType, targetID, err)
+	}
+	return out, nil
 }
 
 // iamHeldByTargets is iamHeldByTarget on the server's database.
-func (s *Server) iamHeldByTargets(ctx context.Context, targetType, targetID string) []iamDeletion {
+func (s *Server) iamHeldByTargets(ctx context.Context, targetType, targetID string) ([]iamDeletion, error) {
 	if s.db == nil {
-		return nil
+		return nil, nil
 	}
 	return iamHeldByTarget(ctx, s.db, targetType, targetID)
 }
 
 // iamHeldByTenantUsers reads what the users of a tenant about to be deleted
 // hold.
-func (s *Server) iamHeldByTenantUsers(ctx context.Context, tenantID string) []iamDeletion {
+func (s *Server) iamHeldByTenantUsers(ctx context.Context, tenantID string) ([]iamDeletion, error) {
 	if s.db == nil {
-		return nil
+		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM users WHERE tenant_id = ?`, tenantID)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("read the users of tenant %s: %w", tenantID, err)
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read the users of tenant %s: %w", tenantID, err)
 		}
+		ids = append(ids, id)
 	}
+	err = rows.Err()
 	rows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read the users of tenant %s: %w", tenantID, err)
+	}
 	var out []iamDeletion
 	for _, id := range ids {
-		out = append(out, iamHeldByTarget(ctx, s.db, auth.IAMTargetUser, id)...)
+		held, err := iamHeldByTarget(ctx, s.db, auth.IAMTargetUser, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, held...)
 	}
-	return out
+	return out, nil
 }
 
 // iamHeldBy reads the inline policies and attachments an identity about to be

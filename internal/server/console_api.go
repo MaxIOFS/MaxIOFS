@@ -1709,7 +1709,11 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userChanged := s.changedAt(r.Context(), cluster.EntityTypeUser, userID)
-	userPolicies := s.iamHeldByTargets(r.Context(), auth.IAMTargetUser, userID)
+	userPolicies, err := s.iamHeldByTargets(r.Context(), auth.IAMTargetUser, userID)
+	if err != nil {
+		s.writeError(w, "Failed to read what the user holds: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	// Delete user
 	if err := s.authManager.DeleteUser(r.Context(), userID); err != nil {
@@ -3012,11 +3016,10 @@ func (s *Server) handleListTenants(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Return in APIResponse format
-	response := APIResponse{
-		Success: true,
-		Data:    filteredTenants,
+	if filteredTenants == nil {
+		filteredTenants = []*auth.Tenant{}
 	}
-	s.writeJSON(w, response)
+	s.writeJSON(w, filteredTenants)
 }
 
 func (s *Server) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
@@ -3352,7 +3355,11 @@ func (s *Server) handleDeleteTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tenantChanged := s.changedAt(r.Context(), cluster.EntityTypeTenant, tenantID)
-	tenantPolicies := s.iamHeldByTenantUsers(r.Context(), tenantID)
+	tenantPolicies, err := s.iamHeldByTenantUsers(r.Context(), tenantID)
+	if err != nil {
+		s.writeError(w, "Failed to read what the tenant's users hold: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	if err := s.authManager.DeleteTenant(r.Context(), tenantID); err != nil {
 		s.writeError(w, err.Error(), http.StatusInternalServerError)
 		return

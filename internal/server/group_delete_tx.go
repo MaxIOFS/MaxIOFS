@@ -21,7 +21,10 @@ func (s *Server) deleteGroupAndRecordTombstone(ctx context.Context, groupID, nod
 	defer tx.Rollback() //nolint:errcheck
 
 	groupChanged, _ := cluster.EntityUpdatedAt(ctx, tx, cluster.EntityTypeGroup, groupID)
-	policies := iamHeldByTarget(ctx, tx, auth.IAMTargetGroup, groupID)
+	policies, err := iamHeldByTarget(ctx, tx, auth.IAMTargetGroup, groupID)
+	if err != nil {
+		return 0, err
+	}
 	rowsAffected, err := deleteGroupRows(ctx, tx, groupID)
 	if err != nil {
 		return 0, err

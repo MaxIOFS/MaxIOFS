@@ -23,7 +23,6 @@ type FrontendLogRequest struct {
 
 // handlePostFrontendLogs receives logs from the frontend
 func (s *Server) handlePostFrontendLogs(w http.ResponseWriter, r *http.Request) {
-	// Check if frontend logging is enabled
 	enabled, err := s.settingsManager.GetBool("logging.frontend_enabled")
 	if err != nil {
 		enabled = true // default to enabled
@@ -32,91 +31,64 @@ func (s *Server) handlePostFrontendLogs(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "Frontend logging is disabled", http.StatusForbidden)
 		return
 	}
-
-	// Parse request
 	var logReq FrontendLogRequest
 	if err := json.NewDecoder(r.Body).Decode(&logReq); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-
-	// Get minimum log level for frontend logs
 	minLevel, err := s.settingsManager.Get("logging.frontend_level")
 	if err != nil {
 		minLevel = "error" // default
 	}
-
-	// Check if this log level should be logged
 	if !shouldLogLevel(logReq.Level, minLevel) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-
-	// Get user from context (if authenticated)
-	var userID, username, tenantID string
-	if user, exists := auth.GetUserFromContext(r.Context()); exists {
-		userID = user.ID
-		username = user.Username
-		tenantID = user.TenantID
-	}
-
-	// Build log fields
-	fields := logrus.Fields{
-		"component": "frontend",
-		"url":       logReq.URL,
-		"userAgent": logReq.UserAgent,
-	}
-
-	// Add user info if available
-	if userID != "" {
-		fields["userId"] = userID
-		fields["username"] = username
-		fields["tenantId"] = tenantID
-	}
-
-	// Add context fields
-	for k, v := range logReq.Context {
-		fields[k] = v
-	}
-
-	// Log with appropriate level
-	entry := logrus.WithFields(fields)
-	switch logReq.Level {
-	case "debug":
-		entry.Debug(logReq.Message)
-	case "info":
-		entry.Info(logReq.Message)
-	case "warn", "warning":
-		entry.Warn(logReq.Message)
-	case "error":
-		entry.Error(logReq.Message)
-	default:
-		entry.Info(logReq.Message)
-	}
-
+	logrus.WithFields(frontendLogFields(r, &logReq)).Log(frontendLevel(logReq.Level, logrus.InfoLevel), logReq.Message)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// shouldLogLevel checks if a log level should be logged based on minimum level
+// frontendLogFields are a frontend log's fields: the client's context, then
+// what the server knows of the request. Who sent it is only ever the user
+// signed in: the context never names one.
+func frontendLogFields(r *http.Request, logReq *FrontendLogRequest) logrus.Fields {
+	fields := logrus.Fields{}
+	for k, v := range logReq.Context {
+		fields[k] = v
+	}
+	delete(fields, "userId")
+	delete(fields, "username")
+	delete(fields, "tenantId")
+	fields["component"] = "frontend"
+	fields["url"] = logReq.URL
+	fields["userAgent"] = logReq.UserAgent
+	if user, exists := auth.GetUserFromContext(r.Context()); exists {
+		fields["userId"] = user.ID
+		fields["username"] = user.Username
+		fields["tenantId"] = user.TenantID
+	}
+	return fields
+}
+
+// frontendLevels are the levels a frontend log names; "warning" is warn.
+var frontendLevels = map[string]logrus.Level{
+	"debug": logrus.DebugLevel, "info": logrus.InfoLevel, "warn": logrus.WarnLevel,
+	"warning": logrus.WarnLevel, "error": logrus.ErrorLevel,
+}
+
+// frontendLevel is the level a name stands for, or the one given for a name
+// it does not know.
+func frontendLevel(name string, unknown logrus.Level) logrus.Level {
+	if level, ok := frontendLevels[name]; ok {
+		return level
+	}
+	return unknown
+}
+
+// shouldLogLevel checks if a log level should be logged based on minimum
+// level: a log of no known level is info, a minimum of none known is error.
 func shouldLogLevel(level, minLevel string) bool {
-	levels := map[string]int{
-		"debug": 0,
-		"info":  1,
-		"warn":  2,
-		"error": 3,
-	}
-
-	logLevel, ok := levels[level]
-	if !ok {
-		logLevel = 1 // default to info
-	}
-
-	minLogLevel, ok := levels[minLevel]
-	if !ok {
-		minLogLevel = 3 // default to error
-	}
-
-	return logLevel >= minLogLevel
+	return frontendLevel(level, logrus.InfoLevel) <= frontendLevel(minLevel, logrus.ErrorLevel)
 }
 
 // handleReconfigureLogging reconfigures logging based on current settings
@@ -145,102 +117,115 @@ func (s *Server) handleReconfigureLogging(w http.ResponseWriter, r *http.Request
 
 // ---- Logging Targets CRUD ----
 
-// handleListLoggingTargets returns all logging targets
-func (s *Server) handleListLoggingTargets(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !exists || !isGlobalAdmin {
-		s.writeError(w, "Forbidden", http.StatusForbidden)
-		return
-	}
+// maskedSecret stands for a secret the console is not shown.
+const maskedSecret = "••••••••"
 
+// loggingAdmin checks the caller is a global administrator and the targets are
+// available.
+func (s *Server) loggingAdmin(w http.ResponseWriter, r *http.Request) (*auth.User, *logging.TargetStore, bool) {
+	user, exists := auth.GetUserFromContext(r.Context())
+	if !exists || user.TenantID != "" || !auth.IsAdminUser(r.Context()) {
+		s.writeError(w, "Forbidden", http.StatusForbidden)
+		return nil, nil, false
+	}
 	store := s.loggingManager.GetTargetStore()
 	if store == nil {
 		s.writeError(w, "Logging targets not available", http.StatusServiceUnavailable)
+		return nil, nil, false
+	}
+	return user, store, true
+}
+
+// maskSecrets hides a target's secrets: its TLS key is never shown, its auth
+// token is masked.
+func maskSecrets(target *logging.TargetConfig) {
+	target.TLSKey = ""
+	if target.AuthToken != "" {
+		target.AuthToken = maskedSecret
+	}
+}
+
+// withStoredSecrets gives a stored target's secrets back to a config the
+// console sends for it: a TLS key left empty or masked, an auth token masked.
+func withStoredSecrets(store *logging.TargetStore, cfg *logging.TargetConfig) {
+	keyKept := cfg.TLSKey == "" || cfg.TLSKey == maskedSecret
+	tokenKept := cfg.AuthToken == maskedSecret
+	if cfg.ID == "" || !keyKept && !tokenKept {
 		return
 	}
+	stored, err := store.Get(cfg.ID)
+	if err != nil {
+		return
+	}
+	if keyKept {
+		cfg.TLSKey = stored.TLSKey
+	}
+	if tokenKept {
+		cfg.AuthToken = stored.AuthToken
+	}
+}
 
+// decodeTarget reads a target config from the request.
+func (s *Server) decodeTarget(w http.ResponseWriter, r *http.Request) (*logging.TargetConfig, bool) {
+	var cfg logging.TargetConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		s.writeError(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
+		return nil, false
+	}
+	return &cfg, true
+}
+
+// handleListLoggingTargets returns all logging targets
+func (s *Server) handleListLoggingTargets(w http.ResponseWriter, r *http.Request) {
+	_, store, ok := s.loggingAdmin(w, r)
+	if !ok {
+		return
+	}
 	targets, err := store.List()
 	if err != nil {
 		s.writeError(w, "Failed to list logging targets: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	// Sanitize: don't return TLS keys or auth tokens in list view
 	for i := range targets {
-		targets[i].TLSKey = ""
-		if targets[i].AuthToken != "" {
-			targets[i].AuthToken = "••••••••"
-		}
+		maskSecrets(&targets[i])
 	}
-
 	s.writeJSON(w, map[string]interface{}{
 		"targets":      targets,
 		"active_count": s.loggingManager.GetActiveOutputs(),
 	})
 }
 
-// handleGetLoggingTarget returns a single logging target
+// handleGetLoggingTarget returns a logging target
 func (s *Server) handleGetLoggingTarget(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !exists || !isGlobalAdmin {
-		s.writeError(w, "Forbidden", http.StatusForbidden)
+	_, store, ok := s.loggingAdmin(w, r)
+	if !ok {
 		return
 	}
-
-	store := s.loggingManager.GetTargetStore()
-	if store == nil {
-		s.writeError(w, "Logging targets not available", http.StatusServiceUnavailable)
-		return
-	}
-
-	id := mux.Vars(r)["id"]
-	target, err := store.Get(id)
+	target, err := store.Get(mux.Vars(r)["id"])
 	if err != nil {
 		s.writeError(w, "Logging target not found", http.StatusNotFound)
 		return
 	}
-
-	// Sanitize secrets
-	target.TLSKey = ""
-	if target.AuthToken != "" {
-		target.AuthToken = "••••••••"
-	}
-
+	maskSecrets(target)
 	s.writeJSON(w, target)
 }
 
-// handleCreateLoggingTarget creates a new logging target
+// handleCreateLoggingTarget creates a logging target
 func (s *Server) handleCreateLoggingTarget(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !exists || !isGlobalAdmin {
-		s.writeError(w, "Forbidden", http.StatusForbidden)
+	user, store, ok := s.loggingAdmin(w, r)
+	if !ok {
 		return
 	}
-
-	store := s.loggingManager.GetTargetStore()
-	if store == nil {
-		s.writeError(w, "Logging targets not available", http.StatusServiceUnavailable)
+	cfg, ok := s.decodeTarget(w, r)
+	if !ok {
 		return
 	}
-
-	var cfg logging.TargetConfig
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-		s.writeError(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	if err := store.Create(&cfg); err != nil {
+	if err := store.Create(cfg); err != nil {
 		s.writeError(w, "Failed to create logging target: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	s.triggerSettingsSync(r.Context())
-
-	// Reconfigure to pick up the new target
 	s.loggingManager.Reconfigure()
-
 	logrus.WithFields(logrus.Fields{
 		"userId":      user.ID,
 		"username":    user.Username,
@@ -248,7 +233,6 @@ func (s *Server) handleCreateLoggingTarget(w http.ResponseWriter, r *http.Reques
 		"target_name": cfg.Name,
 		"target_type": cfg.Type,
 	}).Info("Logging target created by admin")
-
 	s.writeJSONWithStatus(w, http.StatusCreated, APIResponse{
 		Success: true,
 		Data: map[string]interface{}{
@@ -259,157 +243,103 @@ func (s *Server) handleCreateLoggingTarget(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-// handleUpdateLoggingTarget updates an existing logging target
+// handleUpdateLoggingTarget changes a logging target; its secrets sent back
+// masked or empty are kept.
 func (s *Server) handleUpdateLoggingTarget(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !exists || !isGlobalAdmin {
-		s.writeError(w, "Forbidden", http.StatusForbidden)
+	user, store, ok := s.loggingAdmin(w, r)
+	if !ok {
 		return
 	}
-
-	store := s.loggingManager.GetTargetStore()
-	if store == nil {
-		s.writeError(w, "Logging targets not available", http.StatusServiceUnavailable)
+	cfg, ok := s.decodeTarget(w, r)
+	if !ok {
 		return
 	}
-
 	id := mux.Vars(r)["id"]
-
-	var cfg logging.TargetConfig
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-		s.writeError(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
-		return
-	}
 	cfg.ID = id
-
-	// If TLS key is masked or empty, preserve the existing one
-	if cfg.TLSKey == "" || cfg.TLSKey == "••••••••" {
-		existing, err := store.Get(id)
-		if err == nil {
-			cfg.TLSKey = existing.TLSKey
-		}
-	}
-	// Same for auth token
-	if cfg.AuthToken == "••••••••" {
-		existing, err := store.Get(id)
-		if err == nil {
-			cfg.AuthToken = existing.AuthToken
-		}
-	}
-
-	if err := store.Update(&cfg); err != nil {
+	withStoredSecrets(store, cfg)
+	if err := store.Update(cfg); err != nil {
 		s.writeError(w, "Failed to update logging target: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	s.triggerSettingsSync(r.Context())
-
-	// Reconfigure to apply changes
 	s.loggingManager.Reconfigure()
-
 	logrus.WithFields(logrus.Fields{
 		"userId":      user.ID,
 		"username":    user.Username,
 		"target_id":   id,
 		"target_name": cfg.Name,
 	}).Info("Logging target updated by admin")
-
 	s.writeJSON(w, map[string]interface{}{
 		"id":      id,
 		"message": "Logging target updated successfully",
 	})
 }
 
-// handleDeleteLoggingTarget deletes a logging target
+// handleDeleteLoggingTarget removes a logging target
 func (s *Server) handleDeleteLoggingTarget(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !exists || !isGlobalAdmin {
-		s.writeError(w, "Forbidden", http.StatusForbidden)
+	user, store, ok := s.loggingAdmin(w, r)
+	if !ok {
 		return
 	}
-
-	store := s.loggingManager.GetTargetStore()
-	if store == nil {
-		s.writeError(w, "Logging targets not available", http.StatusServiceUnavailable)
-		return
-	}
-
 	id := mux.Vars(r)["id"]
-
 	targetChanged := s.changedAt(r.Context(), cluster.EntityTypeLoggingTarget, id)
 	if err := store.Delete(id); err != nil {
 		s.writeError(w, "Failed to delete logging target: "+err.Error(), http.StatusNotFound)
 		return
 	}
+	// Record tombstone so the deletion propagates to other cluster nodes
 	if s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
 		nodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
 		if err := cluster.RecordDeletion(r.Context(), s.db, cluster.EntityTypeLoggingTarget, id, nodeID, cluster.DeletedAfter(targetChanged)); err != nil {
 			logrus.WithError(err).WithField("target_id", id).Warn("Failed to record logging target deletion tombstone")
 		}
 	}
-
-	// Reconfigure to remove the output
 	s.loggingManager.Reconfigure()
-
 	logrus.WithFields(logrus.Fields{
 		"userId":    user.ID,
 		"username":  user.Username,
 		"target_id": id,
 	}).Info("Logging target deleted by admin")
-
 	s.writeJSON(w, map[string]interface{}{
 		"id":      id,
 		"message": "Logging target deleted successfully",
 	})
 }
 
-// handleTestLoggingTarget tests an existing logging target by ID
+// handleTestLoggingTarget sends a test message through a stored target
 func (s *Server) handleTestLoggingTarget(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !exists || !isGlobalAdmin {
-		s.writeError(w, "Forbidden", http.StatusForbidden)
+	if _, _, ok := s.loggingAdmin(w, r); !ok {
 		return
 	}
-
 	id := mux.Vars(r)["id"]
-
-	err := s.loggingManager.TestTarget(id)
-	if err != nil {
+	if err := s.loggingManager.TestTarget(id); err != nil {
 		logrus.WithError(err).WithField("target_id", id).Error("Failed to test logging target")
 		s.writeError(w, "Test failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
 		"message": "Test message sent successfully",
 	})
 }
 
-// handleTestLoggingTargetConfig tests a logging target configuration without saving
+// handleTestLoggingTargetConfig sends a test message through a target config
+// not saved: one the console edits takes the stored secrets it shows masked.
 func (s *Server) handleTestLoggingTargetConfig(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !exists || !isGlobalAdmin {
-		s.writeError(w, "Forbidden", http.StatusForbidden)
+	_, store, ok := s.loggingAdmin(w, r)
+	if !ok {
 		return
 	}
-
-	var cfg logging.TargetConfig
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-		s.writeError(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
+	cfg, ok := s.decodeTarget(w, r)
+	if !ok {
 		return
 	}
-
-	err := s.loggingManager.TestTargetConfig(&cfg)
-	if err != nil {
+	withStoredSecrets(store, cfg)
+	if err := s.loggingManager.TestTargetConfig(cfg); err != nil {
 		logrus.WithError(err).WithField("target_type", cfg.Type).Error("Failed to test logging target config")
 		s.writeError(w, "Test failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
 		"message": "Test message sent successfully",

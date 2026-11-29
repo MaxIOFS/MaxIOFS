@@ -176,13 +176,11 @@ func TestTenantBucketCountCoversTheCluster(t *testing.T) {
 	a.handleListTenants(w, req)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	var listed struct {
-		Data struct {
-			Data []auth.Tenant `json:"data"`
-		} `json:"data"`
+		Data []auth.Tenant `json:"data"`
 	}
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&listed))
 	var found bool
-	for _, tenant := range listed.Data.Data {
+	for _, tenant := range listed.Data {
 		if tenant.ID == tenantID {
 			found = true
 			assert.Equal(t, int64(3), tenant.CurrentBuckets)

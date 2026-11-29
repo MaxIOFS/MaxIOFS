@@ -11,6 +11,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bucket"
+	"github.com/maxiofs/maxiofs/internal/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -56,7 +57,9 @@ func TestAVersionIsRestoredAndOnlyAMarkerIsRemoved(t *testing.T) {
 		return rec
 	}
 
-	first, second := put("first"), put("second")
+	first := put("first")
+	require.NoError(t, s.objectManager.SetObjectTagging(ctx, "acme/history", "doc", &object.TagSet{Tags: []object.Tag{{Key: "env", Value: "prod"}}}))
+	second := put("second")
 	rec := httptest.NewRecorder()
 	s.handleRestoreObjectVersion(rec, mux.SetURLVars(httptest.NewRequest(http.MethodPost, "/", nil), map[string]string{"bucket": "history", "object": "doc"}))
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
@@ -72,6 +75,10 @@ func TestAVersionIsRestoredAndOnlyAMarkerIsRemoved(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, restore(tenantAdmin, `{"versionId":"`+first+`"}`, "s3:*").Code)
 	assert.Equal(t, "first", latest(), "the version restored is the latest")
+	tags, err := s.objectManager.GetObjectTagging(ctx, "acme/history", "doc")
+	require.NoError(t, err)
+	require.Len(t, tags.Tags, 1, "the version restored keeps its tags")
+	assert.Equal(t, "prod", tags.Tags[0].Value)
 	assert.True(t, versionExists(second))
 	assert.Equal(t, http.StatusNotFound, restore(tenantAdmin, `{"versionId":"no-such-version"}`, "s3:*").Code)
 

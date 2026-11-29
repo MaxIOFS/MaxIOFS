@@ -63,15 +63,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A bucket of a tenant owned by one of its users could be given a size quota larger than the tenant's storage: no bucket of a tenant can.
 - A bucket inventory's time changed before its first report was ignored: the report ran at the time first set. It runs at the time last set, and a time that is not `HH:MM` is refused with `400`.
 - Restoring from the console removed for good a version with data when the request called it a delete marker: only a real delete marker is removed as one.
+- A version restored from the console lost its tags: it keeps them, as an S3 copy does.
+- `GET /api/v1/tenants` answered its list inside a second envelope, and `null` for none: it answers the list, as every console endpoint does.
+- Deleting a user, a group or a tenant went on when what it held in IAM could not be read whole, and the other cluster nodes kept it: the deletion is refused.
 - The console took object tags S3 refuses, and answered more than 10 with `500`: they are refused with `400`.
 - The console's list of a bucket's versions said it was cut when it held exactly as many as asked.
 - Share links and presigned URLs from the console broke when `public_api_url` ended in `/`, and pointed at the console's port when it was empty: they point at the S3 API.
 - Searching objects by a size with decimals (1.1 MB) listed every object: the console sends whole bytes, and the server refuses a filter it cannot read with `400`.
+- The size filter of an object search showed the size in another unit than the one chosen, rounded, and ignored a change of unit: it shows the size in the unit chosen, and a new unit applies to the number shown.
 - An object uploaded from the console with a retention of its own got the bucket's default retention instead.
 - The console refused to overwrite an object with one as large when its tenant was near its storage limit.
 - Invalid Object Lock headers on an upload from the console answered `500`: they are refused with `400`.
 - A website routing rule on `HttpErrorCodeReturnedEquals` redirected every page, and `ReplaceKeyPrefixWith` without a key prefix looped: both work as in AWS.
 - An alert or test email the SMTP server refused was taken as sent, and a server that did not answer held the send for good: a refusal is a failure, and a send waits 30 seconds at most.
+- Testing an HTTP logging target always succeeded, whether or not the endpoint took the message, and testing a target being edited used its masked token: the test is the endpoint's answer, with the stored secrets.
+- HTTP logging targets on an internal network or on the same host never got a log: they are reached wherever they are.
+- A frontend log could name any user in the server's log through its context, and one of level `warning` was dropped with the frontend level at `warn`: the user is the one signed in.
 - A user made again from the console with the username of a deleted one took the deleted one's ID, and with it the console sessions the deleted one still had open: a user made gets an ID no user had.
 - Deleting an access key that does not exist answered `500`: it answers `404`.
 - The audit log named the owner of an access key an administrator made as who made it: it names the administrator.

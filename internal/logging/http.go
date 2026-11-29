@@ -2,7 +2,6 @@ package logging
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -23,46 +22,6 @@ type HTTPOutput struct {
 	mu            sync.Mutex
 	stopChan      chan struct{}
 	wg            sync.WaitGroup
-}
-
-// ssrfBlockingDialer returns a net.Dialer DialContext function that rejects
-// connections to loopback, private, link-local, and unspecified IP ranges
-// to prevent SSRF attacks via the log HTTP forwarder target URL.
-func ssrfBlockingDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {
-	privateRanges := []string{
-		"127.0.0.0/8", "::1/128",
-		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
-		"fc00::/7", "fe80::/10",
-		"169.254.0.0/16", // AWS/GCP metadata
-		"0.0.0.0/8",
-	}
-	nets := make([]*net.IPNet, 0, len(privateRanges))
-	for _, cidr := range privateRanges {
-		_, n, _ := net.ParseCIDR(cidr)
-		if n != nil {
-			nets = append(nets, n)
-		}
-	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid address %q: %w", addr, err)
-		}
-		ips, err := net.DefaultResolver.LookupHost(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve %q: %w", host, err)
-		}
-		for _, ipStr := range ips {
-			ip := net.ParseIP(ipStr)
-			for _, n := range nets {
-				if n.Contains(ip) {
-					return nil, fmt.Errorf("log HTTP forwarder target resolves to a private/internal address: %s", ipStr)
-				}
-			}
-		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0], port))
-	}
 }
 
 // validateLogURL ensures the URL scheme is http or https (rejects file://, etc.).
@@ -86,12 +45,13 @@ func NewHTTPOutput(rawURL, authToken string, batchSize int, flushInterval time.D
 		flushInterval: flushInterval,
 		client: &http.Client{
 			Timeout: 10 * time.Second,
-			// Block redirects to prevent redirect-based SSRF bypass
+			// Logs go to the endpoint the administrator set, on any network,
+			// internal ones too: never where a redirect points.
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return fmt.Errorf("log HTTP forwarder does not follow redirects")
 			},
 			Transport: &http.Transport{
-				DialContext: ssrfBlockingDialer(),
+				DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 			},
 		},
 		buffer:   make([]*LogEntry, 0, batchSize),
@@ -167,6 +127,12 @@ func (h *HTTPOutput) flushLocked() error {
 	}()
 
 	return nil
+}
+
+// Probe sends one entry now and gives the endpoint's answer, as a batch
+// written in the background never does.
+func (h *HTTPOutput) Probe(entry *LogEntry) error {
+	return h.sendBatch([]*LogEntry{entry})
 }
 
 // sendBatch sends a batch of log entries to the HTTP endpoint

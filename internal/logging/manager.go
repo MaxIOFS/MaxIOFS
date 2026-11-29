@@ -336,6 +336,11 @@ func (m *Manager) TestTargetConfig(cfg *TargetConfig) error {
 		},
 	}
 
+	// An output that writes in the background is asked now, so the test is
+	// the endpoint's answer.
+	if probe, ok := output.(interface{ Probe(*LogEntry) error }); ok {
+		return probe.Probe(testEntry)
+	}
 	return output.Write(testEntry)
 }
 

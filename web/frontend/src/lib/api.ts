@@ -1624,18 +1624,7 @@ export class APIClient {
   static async getTenants(): Promise<Tenant[]> {
     const response = await apiClient.get<APIResponse<Tenant[]>>('/tenants');
 
-    // Handle double-wrapped response: response.data.data might be { success: true, data: [...] }
-    let tenants: any;
-    if (response.data.data && typeof response.data.data === 'object' && 'data' in response.data.data) {
-      // Double wrapped: { success: true, data: { success: true, data: [...] } }
-      tenants = response.data.data.data;
-    } else if (Array.isArray(response.data.data)) {
-      // Correct format: { success: true, data: [...] }
-      tenants = response.data.data;
-    } else {
-      // Fallback
-      tenants = response.data || [];
-    }
+    const tenants: any[] = response.data.data || [];
 
     // Transform snake_case to camelCase
     const transformedTenants = Array.isArray(tenants) ? tenants.map((tenant: any) => ({
