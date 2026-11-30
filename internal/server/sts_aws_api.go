@@ -393,12 +393,22 @@ func (s *Server) issueSTSForFederatedSubject(
 	return session, true
 }
 
-// afterSTSXMLIssue performs the post-issuance side effects every action shares.
+// afterSTSXMLIssue records a session issued on the AWS STS surface.
 func (s *Server) afterSTSXMLIssue(r *http.Request, user *auth.User, session *auth.STSSession, action, providerID string) {
+	s.recordSTSIssue(r, user, session, map[string]interface{}{
+		"method":      "aws-sts",
+		"sts_action":  action,
+		"provider_id": providerID,
+	})
+}
+
+// recordSTSIssue makes a session just issued known to the cluster, and audits
+// it with what issued it.
+func (s *Server) recordSTSIssue(r *http.Request, user *auth.User, session *auth.STSSession, details map[string]interface{}) {
 	if s.stsSessionSyncMgr != nil {
 		s.stsSessionSyncMgr.TriggerSync(r.Context())
 	}
-
+	details["expires_at"] = session.ExpiresAt
 	s.logAuditEvent(r.Context(), &audit.AuditEvent{
 		TenantID:     user.TenantID,
 		UserID:       user.ID,
@@ -411,12 +421,7 @@ func (s *Server) afterSTSXMLIssue(r *http.Request, user *auth.User, session *aut
 		Status:       audit.StatusSuccess,
 		IPAddress:    getClientIP(r, s.proxyTrust()),
 		UserAgent:    r.Header.Get("User-Agent"),
-		Details: map[string]interface{}{
-			"method":      "aws-sts",
-			"sts_action":  action,
-			"provider_id": providerID,
-			"expires_at":  session.ExpiresAt,
-		},
+		Details:      details,
 	})
 }
 
@@ -446,22 +451,26 @@ func (s *Server) auditSTSXMLDenial(r *http.Request, action, subject, reason stri
 		Warn("STS XML request denied")
 }
 
-// writeSTSIssuanceError maps the shared issuance errors to STS error codes.
+// writeSTSIssuanceError answers a refusal to issue a session on AWS STS.
 func (s *Server) writeSTSIssuanceError(w http.ResponseWriter, err error) {
+	status, code, message := stsIssuanceRefusal(err)
+	writeSTSError(w, status, code, message)
+}
+
+// stsIssuanceRefusal is how a refusal of IssueSTSSession is answered, on AWS
+// STS and on the console's JSON endpoints alike.
+func stsIssuanceRefusal(err error) (status int, code, message string) {
 	switch {
 	case errors.Is(err, auth.ErrSTSInvalidPolicy):
-		writeSTSError(w, http.StatusBadRequest, "MalformedPolicyDocument", err.Error())
+		return http.StatusBadRequest, "MalformedPolicyDocument", err.Error()
 	case errors.Is(err, auth.ErrSTSInvalidDuration):
-		writeSTSError(w, http.StatusBadRequest, "ValidationError",
-			"DurationSeconds must be between 900 and the configured maximum.")
+		return http.StatusBadRequest, "ValidationError", "DurationSeconds must be between 900 and the configured maximum."
 	case errors.Is(err, auth.ErrSTSTooManySessions):
-		writeSTSError(w, http.StatusTooManyRequests, "Throttling",
-			"Too many active sessions. Revoke unused sessions before issuing new ones.")
+		return http.StatusTooManyRequests, "Throttling", "Too many active sessions. Revoke unused sessions before issuing new ones."
 	case errors.Is(err, auth.ErrUserInactive):
-		writeSTSError(w, http.StatusForbidden, "AccessDenied", "Access denied.")
-	default:
-		writeSTSError(w, http.StatusInternalServerError, "InternalFailure", err.Error())
+		return http.StatusForbidden, "AccessDenied", "Access denied."
 	}
+	return http.StatusInternalServerError, "InternalFailure", err.Error()
 }
 
 // stsResolveOAuthProviderID returns the OAuth provider a web-identity request

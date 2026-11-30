@@ -370,3 +370,48 @@ func TestSTSXML_AssumeRoleRefusedByTrustPolicy(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Equal(t, "AccessDenied", stsErrorCodeOf(t, rec.Body.String()))
 }
+
+// A managed policy's versions go through IAM: a version is added, read, made
+// the default, and the one it replaced deleted.
+func TestIAMXML_PolicyVersionLifecycle(t *testing.T) {
+	admin := iamAdmin("admin-versions")
+	policyName := "TestVersionedPolicy"
+	policyARN := auth.IAMPolicyARN(policyName)
+	first := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["*"]}]}`
+	second := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["*"]}]}`
+	t.Cleanup(func() { postIAMForm(t, url.Values{"Action": {"DeletePolicy"}, "PolicyArn": {policyARN}}, admin) })
+	call := func(form url.Values) string {
+		t.Helper()
+		form.Set("PolicyArn", policyARN)
+		rec := postIAMForm(t, form, admin)
+		require.Equal(t, http.StatusOK, rec.Code, "%s: %s", form.Get("Action"), rec.Body.String())
+		return rec.Body.String()
+	}
+
+	require.Equal(t, http.StatusOK, postIAMForm(t, url.Values{
+		"Action": {"CreatePolicy"}, "PolicyName": {policyName}, "PolicyDocument": {first}}, admin).Code)
+	assert.Contains(t, call(url.Values{"Action": {"CreatePolicyVersion"}, "PolicyDocument": {second}}), "<VersionId>v2</VersionId>")
+	got := call(url.Values{"Action": {"GetPolicyVersion"}, "VersionId": {"v2"}})
+	assert.Contains(t, got, "<GetPolicyVersionResponse")
+	assert.Contains(t, got, "ListBucket")
+	assert.Contains(t, got, "<IsDefaultVersion>false</IsDefaultVersion>")
+	call(url.Values{"Action": {"SetDefaultPolicyVersion"}, "VersionId": {"v2"}})
+	assert.Contains(t, call(url.Values{"Action": {"DeletePolicyVersion"}, "VersionId": {"v1"}}), "<DeletePolicyVersionResponse")
+	listed := call(url.Values{"Action": {"ListPolicyVersions"}})
+	assert.Contains(t, listed, "<VersionId>v2</VersionId>")
+	assert.NotContains(t, listed, "<VersionId>v1</VersionId>")
+	assert.Contains(t, call(url.Values{"Action": {"GetPolicy"}}), "<DefaultVersionId>v2</DefaultVersionId>")
+}
+
+// SOSAPI advertises IAM and STS to Veeam at the public API URL, and only while
+// the IAM API is on.
+func TestSOSAPIAdvertisesIAMOnlyWhileItIsOn(t *testing.T) {
+	s := newClusterTestNode(t)
+	s.config.PublicAPIURL = "https://s3.example.test"
+	require.NoError(t, s.settingsManager.Set("security.iam_api_enabled", "false"))
+	assert.Empty(t, s.iamSTSEndpointForSOSAPI())
+	require.NoError(t, s.settingsManager.Set("security.iam_api_enabled", "true"))
+	assert.Equal(t, "https://s3.example.test", s.iamSTSEndpointForSOSAPI())
+	s.config.PublicAPIURL = ""
+	assert.Empty(t, s.iamSTSEndpointForSOSAPI(), "no public URL to advertise")
+}

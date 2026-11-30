@@ -262,43 +262,11 @@ func (s *Server) completeSTSFederation(
 
 	session, err := s.authManager.IssueSTSSession(r.Context(), user.ID, req.DurationSeconds, req.sessionPolicyDocument())
 	if err != nil {
-		switch {
-		case errors.Is(err, auth.ErrSTSInvalidPolicy):
-			s.writeError(w, err.Error(), http.StatusBadRequest)
-		case errors.Is(err, auth.ErrSTSInvalidDuration):
-			s.writeError(w, "Session duration must be between 15 minutes and the configured maximum", http.StatusBadRequest)
-		case errors.Is(err, auth.ErrSTSTooManySessions):
-			s.writeError(w, "Too many active sessions. Revoke unused sessions before issuing new ones.", http.StatusTooManyRequests)
-		case errors.Is(err, auth.ErrUserInactive):
-			s.writeError(w, "Access denied", http.StatusForbidden)
-		default:
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-		}
+		status, _, message := stsIssuanceRefusal(err)
+		s.writeError(w, message, status)
 		return
 	}
-
-	if s.stsSessionSyncMgr != nil {
-		s.stsSessionSyncMgr.TriggerSync(r.Context())
-	}
-
-	s.logAuditEvent(r.Context(), &audit.AuditEvent{
-		TenantID:     user.TenantID,
-		UserID:       user.ID,
-		Username:     user.Username,
-		EventType:    audit.EventTypeSTSFederationExchange,
-		ResourceType: audit.ResourceTypeSTSSession,
-		ResourceID:   session.TempAccessKeyID,
-		ResourceName: session.TempAccessKeyID,
-		Action:       audit.ActionCreate,
-		Status:       audit.StatusSuccess,
-		IPAddress:    getClientIP(r, s.proxyTrust()),
-		UserAgent:    r.Header.Get("User-Agent"),
-		Details: map[string]interface{}{
-			"method":      method,
-			"provider_id": providerID,
-			"expires_at":  session.ExpiresAt,
-		},
-	})
+	s.recordSTSIssue(r, user, session, map[string]interface{}{"method": method, "provider_id": providerID})
 
 	logrus.WithFields(logrus.Fields{
 		"user_id":     user.ID,

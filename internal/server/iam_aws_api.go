@@ -17,27 +17,84 @@ import (
 
 const iamXMLNamespace = "https://iam.amazonaws.com/doc/2010-05-08/"
 
-// iamActions is the set of Action values routed to the IAM handler. It exists
-// so the shared POST / dispatcher can tell an IAM call from an STS one without
-// depending on the Version parameter, which clients do not always send.
-var iamActions = map[string]bool{
-	"CreateUser": true, "DeleteUser": true, "GetUser": true, "ListUsers": true,
-	"CreateAccessKey": true, "DeleteAccessKey": true, "ListAccessKeys": true,
-	"CreatePolicy": true, "DeletePolicy": true, "GetPolicy": true, "ListPolicies": true,
-	"CreatePolicyVersion": true, "DeletePolicyVersion": true, "GetPolicyVersion": true,
-	"ListPolicyVersions": true, "SetDefaultPolicyVersion": true,
-	"PutUserPolicy": true, "GetUserPolicy": true, "DeleteUserPolicy": true, "ListUserPolicies": true,
-	"AttachUserPolicy": true, "DetachUserPolicy": true, "ListAttachedUserPolicies": true,
-	"PutRolePolicy": true, "GetRolePolicy": true, "DeleteRolePolicy": true, "ListRolePolicies": true,
-	"AttachRolePolicy": true, "DetachRolePolicy": true, "ListAttachedRolePolicies": true,
-	"PutGroupPolicy": true, "GetGroupPolicy": true, "DeleteGroupPolicy": true, "ListGroupPolicies": true,
-	"AttachGroupPolicy": true, "DetachGroupPolicy": true, "ListAttachedGroupPolicies": true,
-	"CreateRole": true, "DeleteRole": true, "GetRole": true, "ListRoles": true,
-	"UpdateAssumeRolePolicy": true,
+// iamHandler serves one IAM action for its caller.
+type iamHandler func(s *Server, w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User, action string)
+
+func byCaller(f func(*Server, http.ResponseWriter, *http.Request, auth.IAMManager, *auth.User)) iamHandler {
+	return func(s *Server, w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User, _ string) {
+		f(s, w, r, im, caller)
+	}
+}
+
+func byAction(f func(*Server, http.ResponseWriter, *http.Request, auth.IAMManager, string)) iamHandler {
+	return func(s *Server, w http.ResponseWriter, r *http.Request, im auth.IAMManager, _ *auth.User, action string) {
+		f(s, w, r, im, action)
+	}
+}
+
+func attaching(attach bool) iamHandler {
+	return func(s *Server, w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User, action string) {
+		s.iamAttachPolicy(w, r, im, caller, action, attach)
+	}
+}
+
+// iamHandlers are the IAM actions and what serves each. The shared POST /
+// dispatcher tells an IAM call from an STS one by them, not by the Version
+// parameter, which clients do not always send.
+var iamHandlers = map[string]iamHandler{
+	// Identities
+	"CreateUser": byCaller((*Server).iamCreateUser),
+	"DeleteUser": byCaller((*Server).iamDeleteUser),
+	"GetUser":    byCaller((*Server).iamGetUser),
+	"ListUsers":  byCaller((*Server).iamListUsers),
+
+	// Credentials
+	"CreateAccessKey": byCaller((*Server).iamCreateAccessKey),
+	"DeleteAccessKey": func(s *Server, w http.ResponseWriter, r *http.Request, _ auth.IAMManager, caller *auth.User, _ string) {
+		s.iamDeleteAccessKey(w, r, caller)
+	},
+	"ListAccessKeys": byCaller((*Server).iamListAccessKeys),
+
+	// Managed policies
+	"CreatePolicy": byCaller((*Server).iamCreatePolicy),
+	"DeletePolicy": byCaller((*Server).iamDeletePolicy),
+	"GetPolicy":    byCaller((*Server).iamGetPolicy),
+	"ListPolicies": byCaller((*Server).iamListPolicies),
+
+	// Policy versions
+	"CreatePolicyVersion":     byCaller((*Server).iamCreatePolicyVersion),
+	"GetPolicyVersion":        byCaller((*Server).iamGetPolicyVersion),
+	"ListPolicyVersions":      byCaller((*Server).iamListPolicyVersions),
+	"DeletePolicyVersion":     byCaller((*Server).iamDeletePolicyVersion),
+	"SetDefaultPolicyVersion": byCaller((*Server).iamSetDefaultPolicyVersion),
+
+	// Inline policies, one implementation for each kind of target
+	"PutUserPolicy": byAction((*Server).iamPutInlinePolicy), "PutRolePolicy": byAction((*Server).iamPutInlinePolicy),
+	"PutGroupPolicy": byAction((*Server).iamPutInlinePolicy),
+	"GetUserPolicy":  byAction((*Server).iamGetInlinePolicy), "GetRolePolicy": byAction((*Server).iamGetInlinePolicy),
+	"GetGroupPolicy":   byAction((*Server).iamGetInlinePolicy),
+	"DeleteUserPolicy": byAction((*Server).iamDeleteInlinePolicy), "DeleteRolePolicy": byAction((*Server).iamDeleteInlinePolicy),
+	"DeleteGroupPolicy": byAction((*Server).iamDeleteInlinePolicy),
+	"ListUserPolicies":  byAction((*Server).iamListInlinePolicies), "ListRolePolicies": byAction((*Server).iamListInlinePolicies),
+	"ListGroupPolicies": byAction((*Server).iamListInlinePolicies),
+
+	// Attachments, likewise
+	"AttachUserPolicy": attaching(true), "AttachRolePolicy": attaching(true), "AttachGroupPolicy": attaching(true),
+	"DetachUserPolicy": attaching(false), "DetachRolePolicy": attaching(false), "DetachGroupPolicy": attaching(false),
+	"ListAttachedUserPolicies":  byAction((*Server).iamListAttachedPolicies),
+	"ListAttachedRolePolicies":  byAction((*Server).iamListAttachedPolicies),
+	"ListAttachedGroupPolicies": byAction((*Server).iamListAttachedPolicies),
+
+	// Roles
+	"CreateRole":             byCaller((*Server).iamCreateRole),
+	"GetRole":                byCaller((*Server).iamGetRole),
+	"ListRoles":              byCaller((*Server).iamListRoles),
+	"DeleteRole":             byCaller((*Server).iamDeleteRole),
+	"UpdateAssumeRolePolicy": byCaller((*Server).iamUpdateAssumeRolePolicy),
 }
 
 // IsIAMAction reports whether an Action belongs to the IAM protocol.
-func IsIAMAction(action string) bool { return iamActions[action] }
+func IsIAMAction(action string) bool { return iamHandlers[action] != nil }
 
 // iamSTSEndpointForSOSAPI returns the URL to advertise to Veeam as both the IAM
 func (s *Server) iamSTSEndpointForSOSAPI() string {
@@ -51,11 +108,7 @@ func (s *Server) iamSTSEndpointForSOSAPI() string {
 		return ""
 	}
 
-	endpoint := strings.TrimRight(s.config.PublicAPIURL, "/")
-	if endpoint == "" {
-		return ""
-	}
-	return endpoint
+	return s.config.PublicAPIURL
 }
 
 // --- response documents ---
@@ -180,81 +233,13 @@ func (s *Server) handleAWSIAMRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	switch action {
-	// Identities
-	case "CreateUser":
-		s.iamCreateUser(w, r, iamManager, caller)
-	case "DeleteUser":
-		s.iamDeleteUser(w, r, iamManager, caller)
-	case "GetUser":
-		s.iamGetUser(w, r, iamManager, caller)
-	case "ListUsers":
-		s.iamListUsers(w, r, iamManager, caller)
-
-	// Credentials
-	case "CreateAccessKey":
-		s.iamCreateAccessKey(w, r, iamManager, caller)
-	case "DeleteAccessKey":
-		s.iamDeleteAccessKey(w, r, caller)
-	case "ListAccessKeys":
-		s.iamListAccessKeys(w, r, iamManager, caller)
-
-	// Managed policies
-	case "CreatePolicy":
-		s.iamCreatePolicy(w, r, iamManager, caller)
-	case "DeletePolicy":
-		s.iamDeletePolicy(w, r, iamManager, caller)
-	case "GetPolicy":
-		s.iamGetPolicy(w, r, iamManager, caller)
-	case "ListPolicies":
-		s.iamListPolicies(w, r, iamManager, caller)
-
-	// Policy versions
-	case "CreatePolicyVersion":
-		s.iamCreatePolicyVersion(w, r, iamManager, caller)
-	case "GetPolicyVersion":
-		s.iamGetPolicyVersion(w, r, iamManager, caller)
-	case "ListPolicyVersions":
-		s.iamListPolicyVersions(w, r, iamManager, caller)
-	case "DeletePolicyVersion":
-		s.iamDeletePolicyVersion(w, r, iamManager, caller)
-	case "SetDefaultPolicyVersion":
-		s.iamSetDefaultPolicyVersion(w, r, iamManager, caller)
-
-	// Inline policies, one implementation for each kind of target
-	case "PutUserPolicy", "PutRolePolicy", "PutGroupPolicy":
-		s.iamPutInlinePolicy(w, r, iamManager, action)
-	case "GetUserPolicy", "GetRolePolicy", "GetGroupPolicy":
-		s.iamGetInlinePolicy(w, r, iamManager, action)
-	case "DeleteUserPolicy", "DeleteRolePolicy", "DeleteGroupPolicy":
-		s.iamDeleteInlinePolicy(w, r, iamManager, action)
-	case "ListUserPolicies", "ListRolePolicies", "ListGroupPolicies":
-		s.iamListInlinePolicies(w, r, iamManager, action)
-
-	// Attachments, likewise
-	case "AttachUserPolicy", "AttachRolePolicy", "AttachGroupPolicy":
-		s.iamAttachPolicy(w, r, iamManager, caller, action, true)
-	case "DetachUserPolicy", "DetachRolePolicy", "DetachGroupPolicy":
-		s.iamAttachPolicy(w, r, iamManager, caller, action, false)
-	case "ListAttachedUserPolicies", "ListAttachedRolePolicies", "ListAttachedGroupPolicies":
-		s.iamListAttachedPolicies(w, r, iamManager, action)
-
-	// Roles
-	case "CreateRole":
-		s.iamCreateRole(w, r, iamManager, caller)
-	case "GetRole":
-		s.iamGetRole(w, r, iamManager, caller)
-	case "ListRoles":
-		s.iamListRoles(w, r, iamManager, caller)
-	case "DeleteRole":
-		s.iamDeleteRole(w, r, iamManager, caller)
-	case "UpdateAssumeRolePolicy":
-		s.iamUpdateAssumeRolePolicy(w, r, iamManager, caller)
-
-	default:
+	handler := iamHandlers[action]
+	if handler == nil {
 		writeIAMError(w, r, http.StatusBadRequest, "InvalidAction",
 			"The action "+action+" is not valid for this endpoint.")
+		return
 	}
+	handler(s, w, r, iamManager, caller, action)
 }
 
 // authorizeIAMCaller establishes who is making an IAM call and that they are
