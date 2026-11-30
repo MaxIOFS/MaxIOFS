@@ -117,8 +117,8 @@ func (s *Server) handleReconfigureLogging(w http.ResponseWriter, r *http.Request
 
 // ---- Logging Targets CRUD ----
 
-// maskedSecret stands for a secret the console is not shown.
-const maskedSecret = "••••••••"
+// mask stands for a secret the console is not shown.
+const mask = "••••••••"
 
 // loggingAdmin checks the caller is a global administrator and the targets are
 // available.
@@ -141,15 +141,15 @@ func (s *Server) loggingAdmin(w http.ResponseWriter, r *http.Request) (*auth.Use
 func maskSecrets(target *logging.TargetConfig) {
 	target.TLSKey = ""
 	if target.AuthToken != "" {
-		target.AuthToken = maskedSecret
+		target.AuthToken = mask
 	}
 }
 
 // withStoredSecrets gives a stored target's secrets back to a config the
 // console sends for it: a TLS key left empty or masked, an auth token masked.
 func withStoredSecrets(store *logging.TargetStore, cfg *logging.TargetConfig) {
-	keyKept := cfg.TLSKey == "" || cfg.TLSKey == maskedSecret
-	tokenKept := cfg.AuthToken == maskedSecret
+	keyKept := cfg.TLSKey == "" || cfg.TLSKey == mask
+	tokenKept := cfg.AuthToken == mask
 	if cfg.ID == "" || !keyKept && !tokenKept {
 		return
 	}
