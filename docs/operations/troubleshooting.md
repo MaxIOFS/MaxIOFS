@@ -5,8 +5,11 @@
 ```bash
 sudo journalctl -u maxiofs -n 200            # package or systemd install
 docker logs --tail 200 maxiofs               # Docker
-maxiofs --data-dir ./data --log-level debug  # foreground, verbose
+maxiofs --data-dir ./data                    # foreground
 ```
+
+For more detail, set the level to `debug` in **Settings > Logging**: it
+applies at once, on every node.
 
 The **Audit Logs** page shows refused sign-ins and requests, and the bell in
 the console shows alerts.

@@ -2112,7 +2112,7 @@ func (s *Server) handleGetServerConfig(w http.ResponseWriter, r *http.Request) {
 		server["s3ApiPort"] = s.config.Listen
 		server["consoleApiPort"] = s.config.ConsoleListen
 		server["dataDir"] = s.config.DataDir
-		server["logLevel"] = s.config.LogLevel
+		server["logLevel"] = logrus.GetLevel().String() // the console's, applied
 		storage["backend"] = s.config.Storage.Backend
 		storage["root"] = s.config.Storage.Root
 	}
@@ -5885,6 +5885,7 @@ func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.triggerSettingsSync(r.Context())
+	s.applyLoggingSettings(key)
 
 	// Log audit event
 	s.logAuditEvent(r.Context(), &audit.AuditEvent{
@@ -5918,6 +5919,20 @@ func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 // handleBulkUpdateSettings updates multiple settings at once
 // POST /api/v1/settings/bulk
 // Body: { "settings": { "key1": "value1", "key2": "value2" } }
+// applyLoggingSettings applies at once, on this node, a change of the log
+// settings: their level, format and the rest take no restart.
+func (s *Server) applyLoggingSettings(keys ...string) {
+	if s.loggingManager == nil {
+		return
+	}
+	for _, key := range keys {
+		if strings.HasPrefix(key, "logging.") {
+			s.loggingManager.Reconfigure()
+			return
+		}
+	}
+}
+
 func (s *Server) handleBulkUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// Verify user is authenticated
 	user, exists := auth.GetUserFromContext(r.Context())
@@ -5954,6 +5969,11 @@ func (s *Server) handleBulkUpdateSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.triggerSettingsSync(r.Context())
+	keys := make([]string, 0, len(req.Settings))
+	for key := range req.Settings {
+		keys = append(keys, key)
+	}
+	s.applyLoggingSettings(keys...)
 
 	// Log audit event
 	s.logAuditEvent(r.Context(), &audit.AuditEvent{

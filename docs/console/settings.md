@@ -58,7 +58,8 @@ must send to read `/metrics`. Without a token, `/metrics` answers `401`.
 
 ## Logging
 
-The server's log level and format, and where else to send logs:
+The server's log level and format, applied at once on every node, and where
+else to send logs:
 
 - **Syslog**: host, port, protocol and tag.
 - **HTTP**: a URL that receives logs in batches, with an optional token.

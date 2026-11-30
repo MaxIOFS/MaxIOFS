@@ -27,19 +27,20 @@ maxiofs --config /etc/maxiofs/config.yaml
 | `-d`, `--data-dir` | | Data directory |
 | `-l`, `--listen` | `:8080` | S3 API address |
 | `--console-listen` | `:8081` | Web console address |
-| `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 | `--tls-cert`, `--tls-key` | | Serve HTTPS with this certificate and key |
 | `-v`, `--version` | | Print the version and exit |
 
 Flags win over `MAXIOFS_*` environment variables, which win over the
 configuration file. The full list is in [Configuration](../reference/configuration.md).
+The log level is set in the console, **Settings > Logging**, and applies at
+once.
 
 ```bash
-# Listen only on localhost, with debug logs
-maxiofs --data-dir ./data --listen 127.0.0.1:8080 --console-listen 127.0.0.1:8081 --log-level debug
+# Listen only on localhost
+maxiofs --data-dir ./data --listen 127.0.0.1:8080 --console-listen 127.0.0.1:8081
 
 # The same with environment variables
-MAXIOFS_DATA_DIR=./data MAXIOFS_LOG_LEVEL=debug maxiofs
+MAXIOFS_DATA_DIR=./data MAXIOFS_LISTEN=127.0.0.1:8080 MAXIOFS_CONSOLE_LISTEN=127.0.0.1:8081 maxiofs
 ```
 
 ## recover

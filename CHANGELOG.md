@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A form upload without a policy or signature is taken where an upload without credentials is, as in AWS: a bucket policy allowing `s3:PutObject` to everyone, or a bucket ACL granting WRITE to everyone.
 
 ### Changed
+- The log level is set in the console only, **Settings > Logging**: `log_level` in `config.yaml` and `MAXIOFS_LOG_LEVEL` are gone, and `--log-level` is accepted and ignored.
 - A read without credentials (GET, HEAD) is decided by the object's own ACL, of the version read, or the bucket policy, as in AWS; READ on the bucket lists it. A key that does not exist answers `404` where the bucket can be listed, `403` elsewhere.
 - `CreateBucket` of a bucket the requester already owns answers `200` and resets its ACL to the one asked for, `private` if none, as AWS does in `us-east-1`; it answered `409 BucketAlreadyOwnedByYou`.
 - GET and HEAD give the object's checksum when asked with `x-amz-checksum-mode: ENABLED`, as AWS does.
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- A log setting changed in the console took effect only after a restart on the node it was changed on: it applies at once.
 - `GetBucketOwnershipControls` said `BucketOwnerEnforced` for a bucket without them, whose ACLs worked: it answers `404 OwnershipControlsNotFoundError`, as AWS does.
 - ACLs, object listings, versions and multipart uploads named a fixed owner `maxiofs`: they name the bucket's owner.
 - `GetBucketPolicy` gave the policy written anew: it gives it as it was put.

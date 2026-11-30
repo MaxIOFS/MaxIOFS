@@ -852,8 +852,8 @@ curl -X GET "http://localhost:8081/api/v1/cluster/health" \
 ### Debug Mode
 
 ```bash
-# Enable debug logging
-./maxiofs --data-dir /data/node1 --log-level debug
+# Debug logging: in the console, Settings > Logging, level "debug".
+# It applies at once, and reaches every node of the cluster.
 
 # Cluster-specific debug output:
 # [DEBUG] Cluster Manager: Initialized with node_id=...

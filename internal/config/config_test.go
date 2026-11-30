@@ -19,7 +19,6 @@ func TestSetDefaults(t *testing.T) {
 
 	assert.Equal(t, ":8080", v.GetString("listen"))
 	assert.Equal(t, ":8081", v.GetString("console_listen"))
-	assert.Equal(t, "info", v.GetString("log_level"))
 	assert.Equal(t, "http://localhost:8080", v.GetString("public_api_url"))
 	assert.Equal(t, "http://localhost:8081", v.GetString("public_console_url"))
 	assert.False(t, v.GetBool("enable_tls"))
@@ -62,13 +61,11 @@ func TestConfig_Struct(t *testing.T) {
 		Listen:        ":8080",
 		ConsoleListen: ":8081",
 		DataDir:       "/tmp/data",
-		LogLevel:      "info",
 	}
 
 	assert.Equal(t, ":8080", cfg.Listen)
 	assert.Equal(t, ":8081", cfg.ConsoleListen)
 	assert.Equal(t, "/tmp/data", cfg.DataDir)
-	assert.Equal(t, "info", cfg.LogLevel)
 }
 
 func TestStorageConfig_Struct(t *testing.T) {
@@ -435,7 +432,6 @@ func TestLoad_WithDefaults(t *testing.T) {
 	assert.Equal(t, ":8080", cfg.Listen)
 	assert.Equal(t, ":8081", cfg.ConsoleListen)
 	assert.Equal(t, tempDir, cfg.DataDir)
-	assert.Equal(t, "info", cfg.LogLevel)
 	assert.Equal(t, "filesystem", cfg.Storage.Backend)
 	assert.True(t, cfg.Auth.EnableAuth)
 	assert.True(t, cfg.Metrics.Enable)
@@ -484,7 +480,6 @@ func TestLoad_FromConfigFile(t *testing.T) {
 	assert.Equal(t, ":9091", cfg.ConsoleListen)
 	// Normalize paths for comparison (Windows uses \ but YAML may use /)
 	assert.Equal(t, filepath.Clean(tempDir), filepath.Clean(cfg.DataDir))
-	assert.Equal(t, "debug", cfg.LogLevel)
 	assert.Equal(t, 5, cfg.Metrics.Interval)
 }
 
@@ -584,7 +579,6 @@ func TestLoad_WithEnvironmentVariables(t *testing.T) {
 	// Check that environment variables were loaded
 	assert.Equal(t, tempDir, cfg.DataDir)
 	assert.Equal(t, ":9999", cfg.Listen)
-	assert.Equal(t, "debug", cfg.LogLevel)
 }
 
 func TestLoad_FlagOverridesEnvironment(t *testing.T) {

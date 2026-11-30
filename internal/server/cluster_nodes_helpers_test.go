@@ -31,7 +31,6 @@ func newClusterTestNodeWith(t *testing.T, tweak func(*config.Config)) *Server {
 		Listen:           "127.0.0.1:0",
 		ConsoleListen:    "127.0.0.1:0",
 		DataDir:          dir,
-		LogLevel:         "error",
 		PublicAPIURL:     "http://localhost:8080",
 		PublicConsoleURL: "http://localhost:8081",
 		Storage:          config.StorageConfig{Backend: "filesystem", Root: filepath.Join(dir, "storage")},

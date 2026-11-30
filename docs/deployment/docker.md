@@ -88,8 +88,6 @@ email:
   smtp_password: "your-password"
   from_address: "maxiofs@yourdomain.com"
   tls_mode: "starttls"   # none | starttls | ssl
-
-log_level: "info"   # debug | info | warn | error
 ```
 
 ### Accessing config.yaml
@@ -131,7 +129,6 @@ Any setting in `config.yaml` can be overridden with an environment variable:
 ```yaml
 environment:
   MAXIOFS_DATA_DIR: "/data"                        # must match the volume mount
-  MAXIOFS_LOG_LEVEL: "info"                        # log_level
   MAXIOFS_PUBLIC_API_URL: "https://s3.example.com" # public_api_url
   MAXIOFS_STORAGE_ROOT: "/data/objects"            # storage.root
 

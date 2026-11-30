@@ -20,7 +20,6 @@ type Config struct {
 	ClusterListen           string `mapstructure:"cluster_listen"`            // dedicated inter-node port, default :8082
 	ClusterAdvertiseAddress string `mapstructure:"cluster_advertise_address"` // external IP for cluster registration (useful in Docker/K8s)
 	DataDir                 string `mapstructure:"data_dir"`
-	LogLevel                string `mapstructure:"log_level"`
 
 	// Public URLs (for redirects, presigned URLs, etc.)
 	PublicAPIURL     string `mapstructure:"public_api_url"`     // e.g., https://s3.example.com or http://localhost:8080
@@ -155,7 +154,6 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("listen", ":8080")         // API server listen address
 	v.SetDefault("console_listen", ":8081") // Web console listen address
 	// NO default for data_dir - must be explicitly configured
-	v.SetDefault("log_level", "info")
 
 	v.SetDefault("public_api_url", "http://localhost:8080")
 	v.SetDefault("public_console_url", "http://localhost:8081")
@@ -204,7 +202,6 @@ func bindFlags(cmd *cobra.Command, v *viper.Viper) error {
 		"listen":         "listen",
 		"console-listen": "console_listen",
 		"data-dir":       "data_dir",
-		"log-level":      "log_level",
 		"tls-cert":       "cert_file",
 		"tls-key":        "key_file",
 	}

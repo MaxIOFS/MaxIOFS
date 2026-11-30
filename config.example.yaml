@@ -26,9 +26,6 @@ cluster_advertise_address: ""
 # container image uses /data.
 data_dir: "./data"
 
-# debug, info, warn, error
-log_level: "info"
-
 # The addresses clients reach this server at. They go into presigned URLs,
 # redirects and the endpoint advertised to Veeam, so a wrong value breaks those
 # and nothing else.

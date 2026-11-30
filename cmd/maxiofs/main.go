@@ -35,7 +35,10 @@ built in Go with an embedded React web interface.`,
 	rootCmd.PersistentFlags().StringP("data-dir", "d", "", "Data directory path")
 	rootCmd.PersistentFlags().StringP("listen", "l", ":8080", "API server listen address")
 	rootCmd.PersistentFlags().StringP("console-listen", "", ":8081", "Web console listen address")
-	rootCmd.PersistentFlags().StringP("log-level", "", "info", "Log level (debug, info, warn, error)")
+	// The log level is set in the console (Settings > Logging). The flag stays,
+	// so a service started with it still starts, and changes nothing.
+	rootCmd.PersistentFlags().StringP("log-level", "", "info", "Ignored: set the log level in the console, Settings > Logging")
+	_ = rootCmd.PersistentFlags().MarkDeprecated("log-level", "set the log level in the console, Settings > Logging")
 	rootCmd.PersistentFlags().StringP("tls-cert", "", "", "TLS certificate file (enables TLS if provided with --tls-key)")
 	rootCmd.PersistentFlags().StringP("tls-key", "", "", "TLS private key file (enables TLS if provided with --tls-cert)")
 
@@ -72,7 +75,8 @@ func serve(parent context.Context, cmd *cobra.Command) error {
 	}
 
 	// Setup logging
-	setupLogging(cfg.LogLevel)
+	// Info until the console's log settings are loaded, a moment later.
+	setupLogging("info")
 
 	logrus.WithFields(logrus.Fields{
 		"version": version,

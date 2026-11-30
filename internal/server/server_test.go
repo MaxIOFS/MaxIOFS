@@ -49,7 +49,6 @@ func TestMain(m *testing.M) {
 		Listen:           "127.0.0.1:0",
 		ConsoleListen:    "127.0.0.1:0",
 		DataDir:          sharedTempDir,
-		LogLevel:         "error",
 		PublicAPIURL:     "http://localhost:8080",
 		PublicConsoleURL: "http://localhost:8081",
 		EnableTLS:        false,

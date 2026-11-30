@@ -35,7 +35,6 @@ listen: ":8080"                              # S3 API listen address
 console_listen: ":8081"                      # Web Console listen address
 cluster_listen: ":8082"                      # Cluster inter-node communication port (a cluster node keeps 8080, 8081 and 8082)
 data_dir: "/var/lib/maxiofs"                 # Data directory (REQUIRED)
-log_level: "info"                            # debug | info | warn | error
 public_api_url: "https://s3.example.com"     # Public S3 URL (for presigned URLs)
 public_console_url: "https://console.example.com"  # Public Console URL (for OAuth redirects)
 
@@ -124,7 +123,7 @@ the previous layout is migrated bucket by bucket on the first start of this rele
 | `--data-dir` | `-d` | — | Data directory (**required**) |
 | `--listen` | `-l` | `:8080` | S3 API listen address |
 | `--console-listen` | — | `:8081` | Web Console listen address |
-| `--log-level` | — | `info` | Log level (debug/info/warn/error) |
+| `--log-level` | — | — | Ignored: the log level is set in the console, **Settings > Logging** |
 | `--tls-cert` | — | — | TLS certificate path (must be paired with `--tls-key`) |
 | `--tls-key` | — | — | TLS private key path (must be paired with `--tls-cert`) |
 
@@ -141,7 +140,6 @@ All settings can be set via `MAXIOFS_` prefixed environment variables:
 - `MAXIOFS_LISTEN` — S3 API listen address
 - `MAXIOFS_CONSOLE_LISTEN` — Console listen address
 - `MAXIOFS_CLUSTER_LISTEN` — Cluster inter-node listen address (default: `:8082`)
-- `MAXIOFS_LOG_LEVEL` — Log level
 - `MAXIOFS_PUBLIC_API_URL` — Public S3 URL
 - `MAXIOFS_PUBLIC_CONSOLE_URL` — Public Console URL
 
@@ -339,7 +337,7 @@ The metadata engine uses **Pebble v2**. On-disk formats from older installations
 ### Development
 
 ```bash
-./maxiofs --data-dir ./data --log-level debug
+./maxiofs --data-dir ./data   # debug logs: Settings > Logging
 ```
 
 ### Production (Behind Reverse Proxy)
@@ -351,7 +349,6 @@ listen: 127.0.0.1:8080
 console_listen: 127.0.0.1:8081
 public_api_url: https://s3.example.com
 public_console_url: https://console.example.com
-log_level: info
 
 audit:
   retention_days: 180
