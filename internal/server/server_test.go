@@ -150,7 +150,6 @@ func TestServerNew(t *testing.T) {
 		assert.NotNil(t, server.metricsManager, "Metrics manager should be initialized")
 		assert.NotNil(t, server.settingsManager, "Settings manager should be initialized")
 		assert.NotNil(t, server.shareManager, "Share manager should be initialized")
-		assert.NotNil(t, server.notificationManager, "Notification manager should be initialized")
 		assert.NotNil(t, server.lifecycleWorker, "Lifecycle worker should be initialized")
 	})
 }
@@ -283,7 +282,6 @@ func TestServerComponentInitialization(t *testing.T) {
 		assert.NotNil(t, server.settingsManager, "Settings manager should be initialized")
 		assert.NotNil(t, server.loggingManager, "Logging manager should be initialized")
 		assert.NotNil(t, server.shareManager, "Share manager should be initialized")
-		assert.NotNil(t, server.notificationManager, "Notification manager should be initialized")
 		assert.NotNil(t, server.notificationHub, "Notification hub should be initialized")
 		assert.NotNil(t, server.lifecycleWorker, "Lifecycle worker should be initialized")
 		assert.NotNil(t, server.inventoryManager, "Inventory manager should be initialized")

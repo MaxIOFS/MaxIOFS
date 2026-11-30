@@ -596,6 +596,9 @@ only while the IAM surface is enabled and `PublicAPIURL` is configured.
 | GET | `/api/v1/buckets/{name}/replication/rules/{ruleId}/metrics` | Replication metrics for a rule |
 | POST | `/api/v1/buckets/{name}/replication/rules/{ruleId}/sync` | Trigger a manual sync |
 
+A rule's `destination_secret_key` is never answered. An update without it
+keeps the stored one.
+
 ### Objects
 
 | Method | Path | Description |

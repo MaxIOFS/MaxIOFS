@@ -454,6 +454,7 @@
     "accessKeyHint": "S3-Zugriffsschlüssel für das Ziel",
     "secretKeyLabel": "Geheimschlüssel",
     "secretKeyPlaceholder": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "secretKeyStored": "Gespeichert und nicht angezeigt. Leer lassen, um ihn zu behalten.",
     "secretKeyHint": "S3-Geheimschlüssel für das Ziel",
     "regionLabel": "Zielregion (Optional)",
     "regionPlaceholder": "us-east-1",

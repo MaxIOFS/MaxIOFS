@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -35,7 +34,7 @@ func notifSSRFBlockingClient() *http.Client {
 				if ip == nil {
 					continue
 				}
-				if notifIsBlockedIP(ip) {
+				if bucket.BlockedNotificationIP(ip) {
 					return nil, fmt.Errorf("webhook SSRF guard: address %q resolves to blocked IP %s", host, ipStr)
 				}
 			}
@@ -50,54 +49,6 @@ func notifSSRFBlockingClient() *http.Client {
 			return fmt.Errorf("webhook SSRF guard: redirects are not allowed")
 		},
 	}
-}
-
-// notifIsBlockedIP returns true for loopback, link-local, and private/internal addresses.
-func notifIsBlockedIP(ip net.IP) bool {
-	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"} {
-		_, network, err := net.ParseCIDR(cidr)
-		if err != nil {
-			continue
-		}
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
-}
-
-// validateNotificationEndpoint performs a static SSRF check on a webhook endpoint URL.
-// It validates the scheme and, if the host is a literal IP, checks it is not blocked.
-// DNS-based checks happen at delivery time via notifSSRFBlockingClient.
-func validateNotificationEndpoint(rawURL string) error {
-	if rawURL == "" {
-		return fmt.Errorf("endpoint URL is required")
-	}
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
-		return fmt.Errorf("endpoint URL must start with http:// or https://")
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid endpoint URL: %w", err)
-	}
-	host := parsed.Hostname()
-	if host == "" {
-		return fmt.Errorf("endpoint URL missing host")
-	}
-	for _, blocked := range []string{"localhost", "ip6-localhost", "ip6-loopback", "broadcasthost"} {
-		if strings.ToLower(host) == blocked {
-			return fmt.Errorf("endpoint URL target %q is not allowed", host)
-		}
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if notifIsBlockedIP(ip) {
-			return fmt.Errorf("endpoint URL resolves to a blocked IP address: %s", ip)
-		}
-	}
-	return nil
 }
 
 // s3EventRecord is the S3-compatible event payload sent to notification endpoints.
@@ -146,16 +97,6 @@ func (h *Handler) fireNotifications(ctx context.Context, bucketName, tenantID, o
 		return
 	}
 
-	// Collect all targets from all three target types.
-	var targets []bucket.NotificationTarget
-	targets = append(targets, cfg.TopicConfigurations...)
-	targets = append(targets, cfg.QueueConfigurations...)
-	targets = append(targets, cfg.LambdaConfigurations...)
-
-	if len(targets) == 0 {
-		return
-	}
-
 	record := s3EventRecord{
 		EventVersion: "2.1",
 		EventSource:  "aws:s3",
@@ -177,30 +118,22 @@ func (h *Handler) fireNotifications(ctx context.Context, bucketName, tenantID, o
 		},
 	}
 
-	payload := s3EventPayload{Records: []s3EventRecord{record}}
-	payloadJSON, err := json.Marshal(payload)
-	if err != nil {
-		logrus.WithError(err).Error("notifications: failed to marshal event payload")
-		return
+	client := h.notifHTTPClient
+	if client == nil {
+		client = notifSSRFBlockingClient()
 	}
-
-	for _, target := range targets {
-		if target.Endpoint == "" {
+	for _, target := range cfg.Targets() {
+		if target.Disabled || target.Endpoint == "" || !eventMatches(eventName, target.Events) || !keyMatches(objectKey, target.Filter) {
 			continue
 		}
-		if !eventMatches(eventName, target.Events) {
-			continue
-		}
-		if !keyMatches(objectKey, target.Filter) {
-			continue
-		}
+		// The event names the configuration it is sent for, as in AWS.
 		record.S3.ConfigurationID = target.ID
-		endpoint := target.Endpoint
-		client := h.notifHTTPClient
-		if client == nil {
-			client = notifSSRFBlockingClient()
+		payloadJSON, err := json.Marshal(s3EventPayload{Records: []s3EventRecord{record}})
+		if err != nil {
+			logrus.WithError(err).Error("notifications: failed to marshal event payload")
+			return
 		}
-		go deliverNotification(client, endpoint, payloadJSON)
+		go deliverNotification(client, target.Endpoint, payloadJSON, target.Headers)
 	}
 }
 
@@ -235,22 +168,47 @@ func keyMatches(key string, f *bucket.NotificationFilter) bool {
 	return true
 }
 
-// deliverNotification sends the event payload to a webhook URL via HTTP POST.
-// Uses an SSRF-blocking HTTP client that rejects private/internal addresses.
-// Failures are logged but not retried.
-func deliverNotification(client *http.Client, endpoint string, payload []byte) {
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
+// notificationRetryDelay is the wait before a webhook that failed is tried again.
+var notificationRetryDelay = 2 * time.Second
+
+// deliverNotification sends the event payload to a webhook URL via HTTP POST,
+// with the target's headers: three times in all while it fails, a moment
+// apart. The client refuses private and internal addresses.
+func deliverNotification(client *http.Client, endpoint string, payload []byte, headers map[string]string) {
+	const attempts = 3
+	var failure error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 {
+			time.Sleep(notificationRetryDelay)
+		}
+		if failure = postNotification(client, endpoint, payload, headers); failure == nil {
+			return
+		}
+		logrus.WithError(failure).WithFields(logrus.Fields{"endpoint": endpoint, "attempt": attempt}).
+			Warn("notifications: webhook delivery failed")
+	}
+	logrus.WithError(failure).WithField("endpoint", endpoint).Error("notifications: webhook not delivered")
+}
+
+// postNotification posts the payload once: nil when the webhook took it.
+func postNotification(client *http.Client, endpoint string, payload []byte, headers map[string]string) error {
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		logrus.WithError(err).WithField("endpoint", endpoint).Warn("notifications: webhook delivery failed")
-		return
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
 	}
 	resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		logrus.WithFields(logrus.Fields{
-			"endpoint": endpoint,
-			"status":   resp.StatusCode,
-		}).Warn("notifications: webhook returned error status")
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("webhook answered %d", resp.StatusCode)
 	}
+	return nil
 }
 
 // randomSequencer generates a random hex sequencer value (matches S3 format).

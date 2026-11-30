@@ -26,22 +26,7 @@ func (s *Server) handleReceiveTenantSync(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Parse tenant data from request body
-	var tenantData struct {
-		ID                      string            `json:"id"`
-		Name                    string            `json:"name"`
-		DisplayName             string            `json:"display_name"`
-		Description             string            `json:"description"`
-		Status                  string            `json:"status"`
-		MaxAccessKeys           int               `json:"max_access_keys"`
-		MaxStorageBytes         int64             `json:"max_storage_bytes"`
-		MaxBandwidthBytesPerSec int64             `json:"max_bandwidth_bytes_per_sec"`
-		CurrentStorageBytes     int64             `json:"current_storage_bytes"`
-		MaxBuckets              int               `json:"max_buckets"`
-		CurrentBuckets          int               `json:"current_buckets"`
-		Metadata                map[string]string `json:"metadata"`
-		CreatedAt               int64             `json:"created_at"`
-		UpdatedAt               int64             `json:"updated_at"`
-	}
+	var tenantData syncedTenant
 
 	if err := json.NewDecoder(r.Body).Decode(&tenantData); err != nil {
 		logrus.WithError(err).Error("Failed to decode tenant data")
@@ -89,8 +74,8 @@ func (s *Server) handleReceiveTenantSync(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// upsertTenant creates or updates a tenant in the local database
-func (s *Server) upsertTenant(ctx context.Context, tenant *struct {
+// syncedTenant is a tenant as another node sends it.
+type syncedTenant struct {
 	ID                      string            `json:"id"`
 	Name                    string            `json:"name"`
 	DisplayName             string            `json:"display_name"`
@@ -105,13 +90,17 @@ func (s *Server) upsertTenant(ctx context.Context, tenant *struct {
 	Metadata                map[string]string `json:"metadata"`
 	CreatedAt               int64             `json:"created_at"`
 	UpdatedAt               int64             `json:"updated_at"`
-}) error {
+}
+
+// upsertTenant stores a tenant another node sends: new here, or changed later
+// than this node's copy, on the sender's times. Usage is what this node
+// stores, never another's. A tenant named as one here under another ID is
+// refused: taking its ID would leave the buckets of one without a tenant.
+func (s *Server) upsertTenant(ctx context.Context, tenant *syncedTenant) error {
 	metadataJSON, err := json.Marshal(tenant.Metadata)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
 	}
-	// New here, or changed later than this node's copy: last writer wins, on
-	// the source's times. Usage is what this node stores, never another's.
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO tenants (
 			id, name, display_name, description, status,
@@ -135,29 +124,13 @@ func (s *Server) upsertTenant(ctx context.Context, tenant *struct {
 		tenant.MaxAccessKeys, tenant.MaxStorageBytes, tenant.MaxBandwidthBytesPerSec,
 		tenant.MaxBuckets, string(metadataJSON), tenant.CreatedAt, tenant.UpdatedAt,
 	)
-	if err == nil {
-		return nil
-	}
-	if !strings.Contains(err.Error(), "UNIQUE constraint failed: tenants.name") {
+	switch {
+	case err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: tenants.name"):
+		return fmt.Errorf("a tenant named %q exists here under another ID than %s: %w", tenant.Name, tenant.ID, err)
+	case err != nil:
 		return fmt.Errorf("failed to store tenant: %w", err)
 	}
-	// A tenant of the same name under another ID here takes the source's ID.
-	var conflictID string
-	if qErr := s.db.QueryRowContext(ctx, `SELECT id FROM tenants WHERE name = ?`, tenant.Name).Scan(&conflictID); qErr != nil || conflictID == tenant.ID {
-		return fmt.Errorf("failed to store tenant: %w", err)
-	}
-	logrus.WithFields(logrus.Fields{
-		"incoming_id": tenant.ID,
-		"existing_id": conflictID,
-		"name":        tenant.Name,
-	}).Warn("Tenant name conflict during sync: re-keying local tenant to canonical ID from primary node")
-	if _, err := s.db.ExecContext(ctx, `UPDATE users SET tenant_id = ? WHERE tenant_id = ?`, tenant.ID, conflictID); err != nil {
-		return fmt.Errorf("failed to re-key users for conflicting tenant %s: %w", conflictID, err)
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE tenants SET id = ? WHERE id = ?`, tenant.ID, conflictID); err != nil {
-		return fmt.Errorf("failed to re-key conflicting tenant %s: %w", conflictID, err)
-	}
-	return s.upsertTenant(ctx, tenant)
+	return nil
 }
 
 // handleReceiveUserSync handles incoming user synchronization requests from other nodes

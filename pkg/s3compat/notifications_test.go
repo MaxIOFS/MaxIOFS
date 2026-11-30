@@ -25,6 +25,7 @@ func plainHTTPClient() *http.Client {
 type webhookCapture struct {
 	mu       sync.Mutex
 	received []s3EventPayload
+	headers  []http.Header
 	server   *httptest.Server
 }
 
@@ -36,6 +37,7 @@ func newWebhookCapture() *webhookCapture {
 		if err := json.Unmarshal(body, &payload); err == nil {
 			wc.mu.Lock()
 			wc.received = append(wc.received, payload)
+			wc.headers = append(wc.headers, r.Header.Clone())
 			wc.mu.Unlock()
 		}
 		w.WriteHeader(http.StatusOK)

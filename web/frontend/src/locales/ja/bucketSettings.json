@@ -454,6 +454,7 @@
     "accessKeyHint": "宛先用のS3アクセスキー",
     "secretKeyLabel": "シークレットキー",
     "secretKeyPlaceholder": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "secretKeyStored": "保存済みで表示されません。保持するには空欄のままにしてください。",
     "secretKeyHint": "宛先用のS3シークレットキー",
     "regionLabel": "宛先リージョン（任意）",
     "regionPlaceholder": "us-east-1",

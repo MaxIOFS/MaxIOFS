@@ -454,6 +454,7 @@
     "accessKeyHint": "目标的 S3 访问密钥",
     "secretKeyLabel": "密钥",
     "secretKeyPlaceholder": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "secretKeyStored": "已保存，不会显示。留空即可保留。",
     "secretKeyHint": "目标的 S3 密钥",
     "regionLabel": "目标区域（可选）",
     "regionPlaceholder": "us-east-1",

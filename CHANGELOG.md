@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Before upgrading
+- Webhooks set in a bucket's notifications in the console were never sent: after upgrading they are. Check them, in the bucket's **Notifications**, before upgrading.
 - A bucket created after upgrading has its ACLs off (Object Ownership `BucketOwnerEnforced`), as AWS creates one: an ACL other than `private` or `bucket-owner-full-control` set on it or its objects is refused with `400 AccessControlListNotSupported`, and no ACL decides access to it. Where clients set ACLs, create the bucket with `x-amz-object-ownership: ObjectWriter`, or choose *ACLs enabled* in the console. Buckets that exist keep their ACLs.
 - A bucket whose ACL grants READ to everyone (`public-read`) no longer opens its objects to requests without credentials, as in AWS: it lists them. Where objects are downloaded without credentials, add the bucket policy rule *Everyone can download* (`s3:GetObject` to `"*"`), or give the objects a `public-read` ACL, before upgrading. Share links, presigned URLs and static websites are not affected.
 
@@ -31,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- A bucket's notifications set in the console were never sent, and S3 did not see them: they are the bucket's own configuration, which S3 reads and sends from, with each rule's state and headers. Those set before are moved to it at start.
+- The last notification rule of a bucket could not be removed in the console.
+- A notification event named no `configurationId`: it names the configuration it is sent for, as in AWS. A webhook that fails is tried three times, as documented.
+- A tenant synced from another node with the name of a tenant here under another ID took that tenant's place, and the buckets of the tenant here were left without one: it is refused, and the tenant here keeps its ID.
+- `PutBucketCors` dropped each rule's `ID`, and `GetBucketCors` answered none: a rule keeps its ID, as in AWS.
+- Switching a replication rule on or off in the console erased its destination secret key, so the rule replicated nothing after; editing a rule asked for the secret again. A rule keeps its secret unless a new one is typed, and an update without a destination or access key is refused.
 - A log setting changed in the console took effect only after a restart on the node it was changed on: it applies at once.
 - `GetBucketOwnershipControls` said `BucketOwnerEnforced` for a bucket without them, whose ACLs worked: it answers `404 OwnershipControlsNotFoundError`, as AWS does.
 - ACLs, object listings, versions and multipart uploads named a fixed owner `maxiofs`: they name the bucket's owner.

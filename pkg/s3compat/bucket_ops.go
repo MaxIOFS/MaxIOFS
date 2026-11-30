@@ -268,20 +268,6 @@ func (h *Handler) DeleteBucketLifecycle(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Bucket CORS XML structures
-type CORSConfiguration struct {
-	XMLName   xml.Name   `xml:"CORSConfiguration"`
-	CORSRules []CORSRule `xml:"CORSRule"`
-}
-
-type CORSRule struct {
-	AllowedOrigins []string `xml:"AllowedOrigin"`
-	AllowedMethods []string `xml:"AllowedMethod"`
-	AllowedHeaders []string `xml:"AllowedHeader,omitempty"`
-	ExposeHeaders  []string `xml:"ExposeHeader,omitempty"`
-	MaxAgeSeconds  int      `xml:"MaxAgeSeconds,omitempty"`
-}
-
 // GetBucketCORS retrieves the bucket CORS configuration
 func (h *Handler) GetBucketCORS(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -312,25 +298,7 @@ func (h *Handler) GetBucketCORS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Convert internal CORS config to XML structure
-	xmlConfig := CORSConfiguration{
-		CORSRules: make([]CORSRule, len(corsConfig.CORSRules)),
-	}
-
-	for i, rule := range corsConfig.CORSRules {
-		xmlRule := CORSRule{
-			AllowedOrigins: rule.AllowedOrigins,
-			AllowedMethods: rule.AllowedMethods,
-			AllowedHeaders: rule.AllowedHeaders,
-			ExposeHeaders:  rule.ExposeHeaders,
-		}
-		if rule.MaxAgeSeconds != nil {
-			xmlRule.MaxAgeSeconds = *rule.MaxAgeSeconds
-		}
-		xmlConfig.CORSRules[i] = xmlRule
-	}
-
-	h.writeXMLResponse(w, http.StatusOK, xmlConfig)
+	h.writeXMLResponse(w, http.StatusOK, bucket.CORSToXML(corsConfig))
 }
 
 // PutBucketCORS sets the bucket CORS configuration
@@ -345,46 +313,16 @@ func (h *Handler) PutBucketCORS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Parse the XML CORS configuration
-	var xmlConfig CORSConfiguration
+	var xmlConfig bucket.CORSConfigurationXML
 	if err := decodeS3ControlXML(w, r, &xmlConfig); err != nil {
 		h.writeError(w, "MalformedXML", "The XML is not well-formed", bucketName, r)
 		return
 	}
 	defer r.Body.Close()
-
-	// Validate CORS configuration
-	if len(xmlConfig.CORSRules) == 0 {
-		h.writeError(w, "InvalidRequest", "CORS configuration must contain at least one rule", bucketName, r)
+	corsConfig, err := bucket.CORSFromXML(&xmlConfig)
+	if err != nil {
+		h.writeError(w, "InvalidRequest", err.Error(), bucketName, r)
 		return
-	}
-
-	// Convert XML structure to internal CORS config
-	corsConfig := &bucket.CORSConfig{
-		CORSRules: make([]bucket.CORSRule, len(xmlConfig.CORSRules)),
-	}
-
-	for i, rule := range xmlConfig.CORSRules {
-		// Validate required fields
-		if len(rule.AllowedOrigins) == 0 {
-			h.writeError(w, "InvalidRequest", "Each CORS rule must have at least one AllowedOrigin", bucketName, r)
-			return
-		}
-		if len(rule.AllowedMethods) == 0 {
-			h.writeError(w, "InvalidRequest", "Each CORS rule must have at least one AllowedMethod", bucketName, r)
-			return
-		}
-
-		internalRule := bucket.CORSRule{
-			AllowedOrigins: rule.AllowedOrigins,
-			AllowedMethods: rule.AllowedMethods,
-			AllowedHeaders: rule.AllowedHeaders,
-			ExposeHeaders:  rule.ExposeHeaders,
-		}
-		if rule.MaxAgeSeconds > 0 {
-			maxAge := rule.MaxAgeSeconds
-			internalRule.MaxAgeSeconds = &maxAge
-		}
-		corsConfig.CORSRules[i] = internalRule
 	}
 
 	// Set the CORS configuration
@@ -759,106 +697,120 @@ func notifFilterToXML(f *bucket.NotificationFilter) *notifXMLFilter {
 
 // GetBucketNotification returns the stored notification configuration for a bucket.
 func (h *Handler) GetBucketNotification(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
+	bucketName := mux.Vars(r)["bucket"]
 	io.Copy(io.Discard, r.Body) //nolint:errcheck
-
 	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionGetBucketNotification) {
 		return
 	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-	cfg, err := h.bucketManager.GetNotification(r.Context(), tenantID, bucketName)
+	cfg, err := h.bucketManager.GetNotification(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
+	h.writeXMLResponse(w, http.StatusOK, notificationConfigToXML(cfg))
+}
 
+// notificationConfigToXML is the document of a configuration, every target
+// in its kind.
+func notificationConfigToXML(cfg *bucket.NotificationConfig) notificationConfigurationXML {
 	out := notificationConfigurationXML{}
-	if cfg != nil {
-		for _, t := range cfg.TopicConfigurations {
-			out.TopicConfigurations = append(out.TopicConfigurations, notifXMLTopic{
-				ID: t.ID, Topic: t.Endpoint, Events: t.Events, Filter: notifFilterToXML(t.Filter),
-			})
-		}
-		for _, t := range cfg.QueueConfigurations {
-			out.QueueConfigurations = append(out.QueueConfigurations, notifXMLQueue{
-				ID: t.ID, Queue: t.Endpoint, Events: t.Events, Filter: notifFilterToXML(t.Filter),
-			})
-		}
-		for _, t := range cfg.LambdaConfigurations {
-			out.LambdaConfigurations = append(out.LambdaConfigurations, notifXMLLambda{
-				ID: t.ID, CloudFunction: t.Endpoint, Events: t.Events, Filter: notifFilterToXML(t.Filter),
-			})
-		}
+	if cfg == nil {
+		return out
 	}
-	h.writeXMLResponse(w, http.StatusOK, out)
+	for _, t := range cfg.TopicConfigurations {
+		out.TopicConfigurations = append(out.TopicConfigurations, notifXMLTopic{
+			ID: t.ID, Topic: t.Endpoint, Events: t.Events, Filter: notifFilterToXML(t.Filter)})
+	}
+	for _, t := range cfg.QueueConfigurations {
+		out.QueueConfigurations = append(out.QueueConfigurations, notifXMLQueue{
+			ID: t.ID, Queue: t.Endpoint, Events: t.Events, Filter: notifFilterToXML(t.Filter)})
+	}
+	for _, t := range cfg.LambdaConfigurations {
+		out.LambdaConfigurations = append(out.LambdaConfigurations, notifXMLLambda{
+			ID: t.ID, CloudFunction: t.Endpoint, Events: t.Events, Filter: notifFilterToXML(t.Filter)})
+	}
+	return out
+}
+
+// writeBucketError answers a failure of a bucket's manager: a bucket that is
+// not there, or an internal error.
+func (h *Handler) writeBucketError(w http.ResponseWriter, r *http.Request, bucketName string, err error) {
+	if errors.Is(err, bucket.ErrBucketNotFound) {
+		h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
+		return
+	}
+	h.writeError(w, "InternalError", err.Error(), bucketName, r)
 }
 
 // PutBucketNotification stores the notification configuration for a bucket.
+// What the console set and S3 does not carry stays with each target's ID.
 func (h *Handler) PutBucketNotification(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
+	bucketName := mux.Vars(r)["bucket"]
 	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketNotification) {
 		return
 	}
-
 	body, err := readS3ControlBody(w, r)
 	if err != nil {
 		h.writeError(w, "MalformedXML", "Failed to read request body", bucketName, r)
 		return
 	}
-
 	var xmlCfg notificationConfigurationXML
 	if err := xml.Unmarshal(body, &xmlCfg); err != nil {
 		h.writeError(w, "MalformedXML", "Invalid notification configuration XML", bucketName, r)
 		return
 	}
-
-	cfg := &bucket.NotificationConfig{}
-	for _, t := range xmlCfg.TopicConfigurations {
-		if err := validateNotificationEndpoint(t.Topic); err != nil {
-			h.writeError(w, "InvalidArgument", "TopicConfiguration: "+err.Error(), bucketName, r)
-			return
-		}
-		cfg.TopicConfigurations = append(cfg.TopicConfigurations, bucket.NotificationTarget{
-			ID: t.ID, Endpoint: t.Topic, Events: t.Events, Filter: notifFilterFromXML(t.Filter),
-		})
-	}
-	for _, t := range xmlCfg.QueueConfigurations {
-		if err := validateNotificationEndpoint(t.Queue); err != nil {
-			h.writeError(w, "InvalidArgument", "QueueConfiguration: "+err.Error(), bucketName, r)
-			return
-		}
-		cfg.QueueConfigurations = append(cfg.QueueConfigurations, bucket.NotificationTarget{
-			ID: t.ID, Endpoint: t.Queue, Events: t.Events, Filter: notifFilterFromXML(t.Filter),
-		})
-	}
-	for _, t := range xmlCfg.LambdaConfigurations {
-		if err := validateNotificationEndpoint(t.CloudFunction); err != nil {
-			h.writeError(w, "InvalidArgument", "LambdaConfiguration: "+err.Error(), bucketName, r)
-			return
-		}
-		cfg.LambdaConfigurations = append(cfg.LambdaConfigurations, bucket.NotificationTarget{
-			ID: t.ID, Endpoint: t.CloudFunction, Events: t.Events, Filter: notifFilterFromXML(t.Filter),
-		})
-	}
-
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-	if err := h.bucketManager.SetNotification(r.Context(), tenantID, bucketName, cfg); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+	cfg, err := notificationConfigFromXML(&xmlCfg)
+	if err != nil {
+		h.writeError(w, "InvalidArgument", err.Error(), bucketName, r)
 		return
 	}
-
+	tenantID := h.resolveBucketTenantID(r, bucketName)
+	stored, err := h.bucketManager.GetNotification(r.Context(), tenantID, bucketName)
+	if err != nil {
+		h.writeBucketError(w, r, bucketName, err)
+		return
+	}
+	cfg.KeepSettingsOf(stored)
+	if err := h.bucketManager.SetNotification(r.Context(), tenantID, bucketName, cfg); err != nil {
+		h.writeBucketError(w, r, bucketName, err)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// notificationConfigFromXML is the configuration a document sets, every
+// endpoint one events may be sent to.
+func notificationConfigFromXML(doc *notificationConfigurationXML) (*bucket.NotificationConfig, error) {
+	cfg := &bucket.NotificationConfig{}
+	for _, t := range doc.TopicConfigurations {
+		target, err := notificationTargetOf("TopicConfiguration", t.ID, t.Topic, t.Events, t.Filter)
+		if err != nil {
+			return nil, err
+		}
+		cfg.TopicConfigurations = append(cfg.TopicConfigurations, target)
+	}
+	for _, t := range doc.QueueConfigurations {
+		target, err := notificationTargetOf("QueueConfiguration", t.ID, t.Queue, t.Events, t.Filter)
+		if err != nil {
+			return nil, err
+		}
+		cfg.QueueConfigurations = append(cfg.QueueConfigurations, target)
+	}
+	for _, t := range doc.LambdaConfigurations {
+		target, err := notificationTargetOf("LambdaConfiguration", t.ID, t.CloudFunction, t.Events, t.Filter)
+		if err != nil {
+			return nil, err
+		}
+		cfg.LambdaConfigurations = append(cfg.LambdaConfigurations, target)
+	}
+	return cfg, nil
+}
+
+func notificationTargetOf(kind, id, endpoint string, events []string, filter *notifXMLFilter) (bucket.NotificationTarget, error) {
+	if err := bucket.ValidateNotificationEndpoint(endpoint); err != nil {
+		return bucket.NotificationTarget{}, fmt.Errorf("%s: %w", kind, err)
+	}
+	return bucket.NotificationTarget{ID: id, Endpoint: endpoint, Events: events, Filter: notifFilterFromXML(filter)}, nil
 }
 
 // DeleteBucketNotification clears all notification configurations from a bucket.
@@ -911,126 +863,82 @@ type websiteConfiguration struct {
 	RoutingRules  []websiteRoutingRule  `xml:"RoutingRules>RoutingRule,omitempty"`
 }
 
-// GetBucketWebsite returns the static website configuration for the bucket.
+// GetBucketWebsite returns the static website configuration of the bucket.
 func (h *Handler) GetBucketWebsite(w http.ResponseWriter, r *http.Request) {
 	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
+	bucketName := mux.Vars(r)["bucket"]
 	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionGetBucketWebsite) {
 		return
 	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	logrus.WithFields(logrus.Fields{
-		"bucket": bucketName,
-		"tenant": tenantID,
-	}).Debug("S3 API: GetBucketWebsite")
-
-	websiteCfg, err := h.bucketManager.GetWebsite(r.Context(), tenantID, bucketName)
-	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		if err == bucket.ErrWebsiteNotFound {
-			h.writeError(w, "NoSuchWebsiteConfiguration",
-				"The specified bucket does not have a website configuration", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+	websiteCfg, err := h.bucketManager.GetWebsite(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName)
+	switch {
+	case errors.Is(err, bucket.ErrWebsiteNotFound):
+		h.writeError(w, "NoSuchWebsiteConfiguration", "The specified bucket does not have a website configuration", bucketName, r)
+		return
+	case err != nil:
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
-
-	resp := websiteConfiguration{
-		IndexDocument: &websiteIndexDocument{Suffix: websiteCfg.IndexDocument},
-	}
-	if websiteCfg.ErrorDocument != "" {
-		resp.ErrorDocument = &websiteErrorDocument{Key: websiteCfg.ErrorDocument}
-	}
-	for _, rr := range websiteCfg.RoutingRules {
-		rule := websiteRoutingRule{
-			Redirect: websiteRoutingRedirect{
-				HostName:             rr.Redirect.HostName,
-				HTTPRedirectCode:     rr.Redirect.HTTPRedirectCode,
-				Protocol:             rr.Redirect.Protocol,
-				ReplaceKeyPrefixWith: rr.Redirect.ReplaceKeyPrefixWith,
-				ReplaceKeyWith:       rr.Redirect.ReplaceKeyWith,
-			},
-		}
-		if rr.Condition.HTTPErrorCodeReturnedEquals != "" || rr.Condition.KeyPrefixEquals != "" {
-			rule.Condition = &websiteRoutingCondition{
-				HTTPErrorCodeReturnedEquals: rr.Condition.HTTPErrorCodeReturnedEquals,
-				KeyPrefixEquals:             rr.Condition.KeyPrefixEquals,
-			}
-		}
-		resp.RoutingRules = append(resp.RoutingRules, rule)
-	}
-
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(resp) //nolint:errcheck
+	xml.NewEncoder(w).Encode(websiteConfigToXML(websiteCfg)) //nolint:errcheck
 }
 
 // PutBucketWebsite stores a static website configuration for the bucket.
 func (h *Handler) PutBucketWebsite(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
+	bucketName := mux.Vars(r)["bucket"]
 	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketWebsite) {
 		return
 	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	logrus.WithFields(logrus.Fields{
-		"bucket": bucketName,
-		"tenant": tenantID,
-	}).Debug("S3 API: PutBucketWebsite")
-
 	var xmlCfg websiteConfiguration
 	if err := decodeS3ControlXML(w, r, &xmlCfg); err != nil {
 		h.writeError(w, "MalformedXML", "The XML you provided was not well-formed or did not validate against the published schema", bucketName, r)
 		return
 	}
-
 	if xmlCfg.IndexDocument == nil || xmlCfg.IndexDocument.Suffix == "" {
 		h.writeError(w, "InvalidArgument", "A non-empty IndexDocument Suffix is required for website configuration", bucketName, r)
 		return
 	}
-
-	websiteCfg := &bucket.WebsiteConfig{
-		IndexDocument: xmlCfg.IndexDocument.Suffix,
-	}
-	if xmlCfg.ErrorDocument != nil {
-		websiteCfg.ErrorDocument = xmlCfg.ErrorDocument.Key
-	}
-	for _, rr := range xmlCfg.RoutingRules {
-		rule := bucket.WebsiteRoutingRule{
-			Redirect: bucket.WebsiteRoutingRedirect{
-				HostName:             rr.Redirect.HostName,
-				HTTPRedirectCode:     rr.Redirect.HTTPRedirectCode,
-				Protocol:             rr.Redirect.Protocol,
-				ReplaceKeyPrefixWith: rr.Redirect.ReplaceKeyPrefixWith,
-				ReplaceKeyWith:       rr.Redirect.ReplaceKeyWith,
-			},
-		}
-		if rr.Condition != nil {
-			rule.Condition = bucket.WebsiteRoutingCondition{
-				HTTPErrorCodeReturnedEquals: rr.Condition.HTTPErrorCodeReturnedEquals,
-				KeyPrefixEquals:             rr.Condition.KeyPrefixEquals,
-			}
-		}
-		websiteCfg.RoutingRules = append(websiteCfg.RoutingRules, rule)
-	}
-
-	if err := h.bucketManager.SetWebsite(r.Context(), tenantID, bucketName, websiteCfg); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+	err := h.bucketManager.SetWebsite(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName, websiteConfigFromXML(&xmlCfg))
+	if err != nil {
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
-
 	w.WriteHeader(http.StatusOK)
+}
+
+// websiteConfigToXML is the document of a website configuration.
+func websiteConfigToXML(cfg *bucket.WebsiteConfig) websiteConfiguration {
+	doc := websiteConfiguration{IndexDocument: &websiteIndexDocument{Suffix: cfg.IndexDocument}}
+	if cfg.ErrorDocument != "" {
+		doc.ErrorDocument = &websiteErrorDocument{Key: cfg.ErrorDocument}
+	}
+	for _, rr := range cfg.RoutingRules {
+		rule := websiteRoutingRule{Redirect: websiteRoutingRedirect(rr.Redirect)}
+		if rr.Condition != (bucket.WebsiteRoutingCondition{}) {
+			condition := websiteRoutingCondition(rr.Condition)
+			rule.Condition = &condition
+		}
+		doc.RoutingRules = append(doc.RoutingRules, rule)
+	}
+	return doc
+}
+
+// websiteConfigFromXML is the configuration a document with an index
+// document sets.
+func websiteConfigFromXML(doc *websiteConfiguration) *bucket.WebsiteConfig {
+	cfg := &bucket.WebsiteConfig{IndexDocument: doc.IndexDocument.Suffix}
+	if doc.ErrorDocument != nil {
+		cfg.ErrorDocument = doc.ErrorDocument.Key
+	}
+	for _, rr := range doc.RoutingRules {
+		rule := bucket.WebsiteRoutingRule{Redirect: bucket.WebsiteRoutingRedirect(rr.Redirect)}
+		if rr.Condition != nil {
+			rule.Condition = bucket.WebsiteRoutingCondition(*rr.Condition)
+		}
+		cfg.RoutingRules = append(cfg.RoutingRules, rule)
+	}
+	return cfg
 }
 
 // DeleteBucketWebsite removes the static website configuration from the bucket.

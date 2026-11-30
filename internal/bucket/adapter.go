@@ -583,6 +583,8 @@ func toMetadataNotification(c *NotificationConfig) *metadata.NotificationMetadat
 				ID:       t.ID,
 				Endpoint: t.Endpoint,
 				Events:   t.Events,
+				Disabled: t.Disabled,
+				Headers:  t.Headers,
 			}
 			if t.Filter != nil {
 				m.Filter = &metadata.NotificationFilterMetadata{
@@ -613,6 +615,8 @@ func fromMetadataNotification(m *metadata.NotificationMetadata) *NotificationCon
 				ID:       t.ID,
 				Endpoint: t.Endpoint,
 				Events:   t.Events,
+				Disabled: t.Disabled,
+				Headers:  t.Headers,
 			}
 			if t.Filter != nil {
 				nt.Filter = &NotificationFilter{

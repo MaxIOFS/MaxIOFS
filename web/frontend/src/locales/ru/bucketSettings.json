@@ -454,6 +454,7 @@
     "accessKeyHint": "Ключ доступа S3 для назначения",
     "secretKeyLabel": "Секретный ключ",
     "secretKeyPlaceholder": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "secretKeyStored": "Сохранён и не отображается. Оставьте пустым, чтобы сохранить его.",
     "secretKeyHint": "Секретный ключ S3 для назначения",
     "regionLabel": "Регион назначения (необязательно)",
     "regionPlaceholder": "us-east-1",

@@ -34,15 +34,8 @@ func (s *Server) handleVerifyBucketIntegrity(w http.ResponseWriter, r *http.Requ
 
 	// Build the full bucket path used by the metadata store:
 	// tenant buckets are stored as "tenantID/bucketName".
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-	if queryTenantID != "" {
-		tenantID = queryTenantID
-	}
-	bucketPath := bucketName
-	if tenantID != "" {
-		bucketPath = tenantID + "/" + bucketName
-	}
+	tenantID := consoleBucketTenant(r, user)
+	bucketPath := buildBucketPath(tenantID, bucketName)
 
 	prefix := r.URL.Query().Get("prefix")
 	marker := r.URL.Query().Get("marker")
@@ -130,18 +123,7 @@ func (s *Server) handleGetIntegrityStatus(w http.ResponseWriter, r *http.Request
 	vars := mux.Vars(r)
 	bucketName := vars["bucket"]
 
-	// Global admins may target any tenant via query param.
-	// Tenant admins always see only their own tenant's bucket.
-	tenantID := user.TenantID
-	if isGlobalAdmin {
-		if q := r.URL.Query().Get("tenantId"); q != "" {
-			tenantID = q
-		}
-	}
-	bucketPath := bucketName
-	if tenantID != "" {
-		bucketPath = tenantID + "/" + bucketName
-	}
+	bucketPath := buildBucketPath(consoleBucketTenant(r, user), bucketName)
 
 	history, err := s.getIntegrityHistory(r.Context(), bucketPath)
 	if err != nil {
@@ -176,15 +158,8 @@ func (s *Server) handleSaveIntegrityStatus(w http.ResponseWriter, r *http.Reques
 	vars := mux.Vars(r)
 	bucketName := vars["bucket"]
 
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-	if queryTenantID != "" {
-		tenantID = queryTenantID
-	}
-	bucketPath := bucketName
-	if tenantID != "" {
-		bucketPath = tenantID + "/" + bucketName
-	}
+	tenantID := consoleBucketTenant(r, user)
+	bucketPath := buildBucketPath(tenantID, bucketName)
 
 	var report object.BucketIntegrityReport
 	if err := json.NewDecoder(r.Body).Decode(&report); err != nil {

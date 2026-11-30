@@ -202,6 +202,8 @@ type NotificationTargetMetadata struct {
 	Endpoint string                      `json:"endpoint"` // webhook URL (from Topic/Queue/Lambda ARN)
 	Events   []string                    `json:"events"`
 	Filter   *NotificationFilterMetadata `json:"filter,omitempty"`
+	Disabled bool                        `json:"disabled,omitempty"`
+	Headers  map[string]string           `json:"headers,omitempty"`
 }
 
 // NotificationFilterMetadata holds key-based filter rules.

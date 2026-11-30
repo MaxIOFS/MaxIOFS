@@ -178,6 +178,22 @@ func setupCompleteS3Environment(t *testing.T) *s3TestEnv {
 	router.HandleFunc("/{bucket}", handler.PutBucketCORS).Methods("PUT").Queries("cors", "")
 	router.HandleFunc("/{bucket}", handler.GetBucketCORS).Methods("GET").Queries("cors", "")
 	router.HandleFunc("/{bucket}", handler.DeleteBucketCORS).Methods("DELETE").Queries("cors", "")
+	for _, sub := range []struct {
+		query               string
+		get, put, deleteOne http.HandlerFunc
+	}{
+		{"notification", handler.GetBucketNotification, handler.PutBucketNotification, handler.DeleteBucketNotification},
+		{"website", handler.GetBucketWebsite, handler.PutBucketWebsite, handler.DeleteBucketWebsite},
+		{"publicAccessBlock", handler.GetPublicAccessBlock, handler.PutPublicAccessBlock, handler.DeletePublicAccessBlock},
+	} {
+		router.HandleFunc("/{bucket}", sub.get).Methods("GET").Queries(sub.query, "")
+		router.HandleFunc("/{bucket}", sub.put).Methods("PUT").Queries(sub.query, "")
+		router.HandleFunc("/{bucket}", sub.deleteOne).Methods("DELETE").Queries(sub.query, "")
+	}
+	router.HandleFunc("/{bucket}", handler.GetBucketInventoryConfiguration).Methods("GET").Queries("inventory", "", "id", "{id}")
+	router.HandleFunc("/{bucket}", handler.PutBucketInventoryConfiguration).Methods("PUT").Queries("inventory", "", "id", "{id}")
+	router.HandleFunc("/{bucket}", handler.DeleteBucketInventoryConfiguration).Methods("DELETE").Queries("inventory", "", "id", "{id}")
+	router.HandleFunc("/{bucket}", handler.ListBucketInventoryConfigurations).Methods("GET").Queries("inventory", "")
 
 	router.HandleFunc("/{bucket}", handler.PutBucketVersioning).Methods("PUT").Queries("versioning", "")
 	router.HandleFunc("/{bucket}", handler.GetBucketVersioning).Methods("GET").Queries("versioning", "")
@@ -943,6 +959,7 @@ func TestS3BucketCORS(t *testing.T) {
 
 	corsXML := `<CORSConfiguration>
 		<CORSRule>
+			<ID>web-app</ID>
 			<AllowedOrigin>https://example.com</AllowedOrigin>
 			<AllowedMethod>GET</AllowedMethod>
 			<AllowedMethod>PUT</AllowedMethod>
@@ -966,6 +983,7 @@ func TestS3BucketCORS(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code, "Should get bucket CORS")
 		assert.Contains(t, w.Body.String(), "https://example.com", "Should contain allowed origin")
 		assert.Contains(t, w.Body.String(), "MaxAgeSeconds", "Should contain max age")
+		assert.Contains(t, w.Body.String(), "<ID>web-app</ID>", "a rule keeps its ID, as in AWS")
 	})
 
 	t.Run("Delete bucket CORS", func(t *testing.T) {

@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/maxiofs/maxiofs/internal/auth"
+	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/maxiofs/maxiofs/internal/inventory"
 	"github.com/maxiofs/maxiofs/internal/metadata"
-	"github.com/maxiofs/maxiofs/internal/notifications"
 	"github.com/maxiofs/maxiofs/internal/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,8 +42,8 @@ func giveBucketState(t *testing.T, s *Server, bucketName string) {
 	_, err = s.db.Exec(`INSERT INTO bucket_permissions (id, bucket_name, bucket_tenant_id, user_id, permission_level, granted_by, granted_at)
 		VALUES (?, ?, '', NULL, 'read', 'admin', 1)`, "perm-"+bucketName, bucketName)
 	require.NoError(t, err)
-	require.NoError(t, s.notificationManager.PutConfiguration(ctx, &notifications.NotificationConfiguration{BucketName: bucketName,
-		Rules: []notifications.NotificationRule{{ID: "r", Enabled: true, WebhookURL: "https://hooks.example.com/x", Events: []notifications.EventType{"s3:ObjectCreated:*"}}}}))
+	require.NoError(t, s.bucketManager.SetNotification(ctx, "", bucketName, &bucket.NotificationConfig{
+		TopicConfigurations: []bucket.NotificationTarget{{ID: "r", Endpoint: "https://hooks.example.com/x", Events: []string{"s3:ObjectCreated:*"}}}}))
 	s.saveIntegrityResult(ctx, bucketName, &object.BucketIntegrityReport{Bucket: bucketName}, "manual")
 	require.NotEmpty(t, bucketState(t, s, bucketName))
 }
@@ -64,7 +64,7 @@ func bucketState(t *testing.T, s *Server, bucketName string) []string {
 			held = append(held, c.what)
 		}
 	}
-	if config, err := s.notificationManager.GetConfiguration(ctx, "", bucketName); err == nil && config != nil && len(config.Rules) > 0 {
+	if config, err := s.bucketManager.GetNotification(ctx, "", bucketName); err == nil && len(config.Targets()) > 0 {
 		held = append(held, "notification configuration")
 	}
 	if kv, ok := s.metadataStore.(metadata.RawKVStore); ok {
@@ -140,8 +140,8 @@ func TestTheStateOfDeletedBucketsIsDroppedAtStart(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{"kept-state", "orphan-state"} {
 		require.NoError(t, s.bucketManager.CreateBucket(ctx, "", name, "admin"))
-		require.NoError(t, s.notificationManager.PutConfiguration(ctx, &notifications.NotificationConfiguration{BucketName: name,
-			Rules: []notifications.NotificationRule{{ID: "r", Enabled: true, WebhookURL: "https://hooks.example.com/x", Events: []notifications.EventType{"s3:ObjectCreated:*"}}}}))
+		require.NoError(t, s.bucketManager.SetNotification(ctx, "", name, &bucket.NotificationConfig{
+			TopicConfigurations: []bucket.NotificationTarget{{ID: "r", Endpoint: "https://hooks.example.com/x", Events: []string{"s3:ObjectCreated:*"}}}}))
 		s.saveIntegrityResult(ctx, name, &object.BucketIntegrityReport{Bucket: name}, "manual")
 	}
 	require.NoError(t, s.metadataStore.DeleteBucket(ctx, "", "orphan-state"))
@@ -161,8 +161,8 @@ func TestHADeletedBucketTakesWhatItOwnedOnEveryNode(t *testing.T) {
 	require.NoError(t, p.a.bucketManager.CreateBucket(ctx, "", "everywhere", "admin"))
 	_, err := p.a.shareManager.CreateShare(ctx, "everywhere", "doc", "", "AKID", "secret", "admin", nil)
 	require.NoError(t, err)
-	require.NoError(t, p.b.notificationManager.PutConfiguration(ctx, &notifications.NotificationConfiguration{BucketName: "everywhere",
-		Rules: []notifications.NotificationRule{{ID: "r", Enabled: true, WebhookURL: "https://hooks.example.com/x", Events: []notifications.EventType{"s3:ObjectCreated:*"}}}}))
+	require.NoError(t, p.b.bucketManager.SetNotification(ctx, "", "everywhere", &bucket.NotificationConfig{
+		TopicConfigurations: []bucket.NotificationTarget{{ID: "r", Endpoint: "https://hooks.example.com/x", Events: []string{"s3:ObjectCreated:*"}}}}))
 	require.True(t, hasRow(t, p.b, `SELECT COUNT(*) FROM shares WHERE bucket_name = 'everywhere'`))
 	for _, on := range []*Server{p.a, p.b} {
 		_, err := on.db.Exec(`INSERT INTO bucket_permissions (id, bucket_name, bucket_tenant_id, user_id, permission_level, granted_by, granted_at)

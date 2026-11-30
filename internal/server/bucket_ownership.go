@@ -128,13 +128,8 @@ func (s *Server) dropBucketPermissions(ctx context.Context, tenantID, name strin
 }
 
 // dropBucketLocalState removes what this node alone keeps of a bucket it no
-// longer holds: its event notification configuration and its integrity scans.
+// longer holds: its integrity scans.
 func (s *Server) dropBucketLocalState(ctx context.Context, tenantID, name string) {
-	if s.notificationManager != nil {
-		if err := s.notificationManager.DeleteConfiguration(ctx, tenantID, name); err != nil {
-			logrus.WithError(err).WithField("bucket", name).Warn("Failed to delete the notification configuration of a bucket")
-		}
-	}
 	kv, ok := s.metadataStore.(metadata.RawKVStore)
 	if !ok {
 		return

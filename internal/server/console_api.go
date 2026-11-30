@@ -23,6 +23,7 @@ import (
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/maxiofs/maxiofs/internal/cluster"
+	"github.com/maxiofs/maxiofs/internal/metrics"
 	"github.com/maxiofs/maxiofs/internal/middleware"
 	"github.com/maxiofs/maxiofs/internal/notifications"
 	"github.com/maxiofs/maxiofs/internal/object"
@@ -1079,15 +1080,7 @@ func (s *Server) handleGetBucket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
@@ -1274,15 +1267,7 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	bucketPath := tenantID + "/" + bucketName
 	if tenantID == "" {
@@ -1452,15 +1437,7 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "User not authenticated", http.StatusUnauthorized)
 		return
 	}
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	bucketPath := tenantID + "/" + bucketName
 	if tenantID == "" {
@@ -1853,25 +1830,24 @@ func (s *Server) handleGetSystemMetrics(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, "User not found in context", http.StatusUnauthorized)
 		return
 	}
-
 	if currentUser.TenantID != "" {
 		s.writeError(w, "Forbidden: Tenant users cannot access global system metrics", http.StatusForbidden)
 		return
 	}
+	response, diskStats := s.systemMetricsResponse()
+	s.addClusterDisk(r.Context(), response, diskStats)
+	s.writeJSON(w, response)
+}
 
-	// Get system metrics
+// systemMetricsResponse is this node's metrics, in the camelCase the console
+// reads, and its disk as the system gives it. A metric not read is zero.
+func (s *Server) systemMetricsResponse() (map[string]interface{}, *metrics.DiskStats) {
 	cpuStats, _ := s.systemMetrics.GetCPUStats()
 	memStats, _ := s.systemMetrics.GetMemoryUsage()
 	diskStats, _ := s.systemMetrics.GetDiskUsage()
-
-	// Get Go runtime statistics
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 
-	// Calculate uptime
-	uptime := time.Since(s.startTime).Seconds()
-
-	// Return response in camelCase format expected by frontend
 	response := map[string]interface{}{
 		"cpuUsagePercent":    0.0,
 		"cpuCores":           0,
@@ -1886,14 +1862,12 @@ func (s *Server) handleGetSystemMetrics(w http.ResponseWriter, r *http.Request) 
 		"diskTotalBytes":     uint64(0),
 		"networkBytesIn":     uint64(0),
 		"networkBytesOut":    uint64(0),
-		"uptime":             uptime,                 // Server uptime in seconds
-		"goroutines":         runtime.NumGoroutine(), // Active goroutines
-		"heapAllocBytes":     m.HeapAlloc,            // Bytes allocated in heap
-		"gcRuns":             m.NumGC,                // Number of GC runs
+		"uptime":             time.Since(s.startTime).Seconds(),
+		"goroutines":         runtime.NumGoroutine(),
+		"heapAllocBytes":     m.HeapAlloc,
+		"gcRuns":             m.NumGC,
 		"timestamp":          time.Now().Unix(),
 	}
-
-	// Populate CPU stats if available
 	if cpuStats != nil {
 		response["cpuUsagePercent"] = cpuStats.UsagePercent
 		response["cpuCores"] = cpuStats.Cores
@@ -1901,53 +1875,46 @@ func (s *Server) handleGetSystemMetrics(w http.ResponseWriter, r *http.Request) 
 		response["cpuFrequencyMhz"] = cpuStats.FrequencyMHz
 		response["cpuModelName"] = cpuStats.ModelName
 	}
-
-	// Populate memory stats if available
 	if memStats != nil {
 		response["memoryUsagePercent"] = memStats.UsedPercent
 		response["memoryUsedBytes"] = memStats.UsedBytes
 		response["memoryTotalBytes"] = memStats.TotalBytes
 	}
-
-	// Populate disk stats if available
 	if diskStats != nil {
 		response["diskUsagePercent"] = diskStats.UsedPercent
 		response["diskUsedBytes"] = diskStats.UsedBytes
 		response["diskTotalBytes"] = diskStats.TotalBytes
 	}
+	return response, diskStats
+}
 
-	// In cluster mode, aggregate capacity across all nodes.
-	// The local node uses live OS disk stats; peer nodes use values stored from their last health check.
-	if s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
-		response["isClusterEnabled"] = true
-		localNodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
-		nodes, listErr := s.clusterManager.ListNodes(r.Context())
-		if listErr == nil && len(nodes) > 1 {
-			var clusterTotal, clusterUsed int64
-			// Local node: use real OS stats
-			if diskStats != nil {
-				clusterTotal += int64(diskStats.TotalBytes)
-				clusterUsed += int64(diskStats.UsedBytes)
-			}
-			// Peer nodes: use stored capacity from health checks
-			for _, n := range nodes {
-				if n.ID == localNodeID {
-					continue
-				}
-				if n.CapacityTotal > 0 {
-					clusterTotal += n.CapacityTotal
-					clusterUsed += n.CapacityUsed
-				}
-			}
-			if clusterTotal > 0 {
-				response["clusterDiskTotalBytes"] = clusterTotal
-				response["clusterDiskUsedBytes"] = clusterUsed
-				response["clusterNodeCount"] = len(nodes)
-			}
+// addClusterDisk adds, in a cluster, every node's disk to response: this
+// node's as the system gives it, the others' as they last reported it.
+func (s *Server) addClusterDisk(ctx context.Context, response map[string]interface{}, diskStats *metrics.DiskStats) {
+	if s.clusterManager == nil || !s.clusterManager.IsClusterEnabled() {
+		return
+	}
+	response["isClusterEnabled"] = true
+	localNodeID, _ := s.clusterManager.GetLocalNodeID(ctx)
+	nodes, err := s.clusterManager.ListNodes(ctx)
+	if err != nil || len(nodes) < 2 {
+		return
+	}
+	var total, used int64
+	if diskStats != nil {
+		total, used = int64(diskStats.TotalBytes), int64(diskStats.UsedBytes)
+	}
+	for _, n := range nodes {
+		if n.ID != localNodeID && n.CapacityTotal > 0 {
+			total += n.CapacityTotal
+			used += n.CapacityUsed
 		}
 	}
-
-	s.writeJSON(w, response)
+	if total > 0 {
+		response["clusterDiskTotalBytes"] = total
+		response["clusterDiskUsedBytes"] = used
+		response["clusterNodeCount"] = len(nodes)
+	}
 }
 
 func (s *Server) handleGetS3Metrics(w http.ResponseWriter, r *http.Request) {
@@ -3290,68 +3257,9 @@ func (s *Server) handleDeleteTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if force delete is requested
-	force := r.URL.Query().Get("force") == "true"
-
-	// Validate that tenant has no buckets before allowing deletion
-	buckets, err := s.bucketManager.ListBuckets(r.Context(), tenantID)
-	if err != nil {
-		s.writeError(w, fmt.Sprintf("Failed to check tenant buckets: %v", err), http.StatusInternalServerError)
+	if status, msg := s.emptyTenant(r.Context(), tenantID, r.URL.Query().Get("force") == "true", currentUser); status != 0 {
+		s.writeError(w, msg, status)
 		return
-	}
-
-	// If tenant has buckets
-	if len(buckets) > 0 {
-		// COMPLIANCE retention and legal holds bind a forced delete of the tenant
-		// as they bind one of the bucket: it deletes nothing while one is active.
-		if force {
-			for _, b := range buckets {
-				held, err := s.objectManager.HasActiveComplianceRetention(r.Context(), tenantID+"/"+b.Name)
-				if err != nil {
-					s.writeError(w, "Failed to check Object Lock retention status: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-				if held {
-					s.writeError(w, fmt.Sprintf("Cannot delete tenant: objects of bucket %s are protected by active COMPLIANCE retention or legal hold. "+
-						"Nothing was deleted. Wait until all retention periods expire before deleting this tenant.", b.Name), http.StatusConflict)
-					return
-				}
-			}
-		}
-		if force {
-			// Force delete all buckets associated with this tenant
-			logrus.WithFields(logrus.Fields{
-				"tenantID":    tenantID,
-				"bucketCount": len(buckets),
-				"user":        currentUser.Username,
-			}).Warn("Force deleting all tenant buckets before deleting tenant")
-
-			deletedBuckets := 0
-			for _, b := range buckets {
-				logrus.WithFields(logrus.Fields{
-					"tenant": tenantID,
-					"bucket": b.Name,
-				}).Info("Force deleting bucket as part of tenant deletion")
-
-				if err := s.bucketManager.ForceDeleteBucket(r.Context(), tenantID, b.Name); err != nil {
-					logrus.WithError(err).WithFields(logrus.Fields{
-						"tenant": tenantID,
-						"bucket": b.Name,
-					}).Error("Failed to force delete bucket during tenant deletion")
-					s.writeError(w, fmt.Sprintf("Failed to delete bucket %s: %v", b.Name, err), http.StatusInternalServerError)
-					return
-				}
-				deletedBuckets++
-			}
-
-			logrus.WithFields(logrus.Fields{
-				"tenantID":       tenantID,
-				"deletedBuckets": deletedBuckets,
-			}).Info("Successfully deleted all tenant buckets")
-		} else {
-			s.writeError(w, fmt.Sprintf("Cannot delete tenant: tenant has %d bucket(s). Please delete all buckets before deleting the tenant, or use force=true to delete all resources", len(buckets)), http.StatusConflict)
-			return
-		}
 	}
 
 	tenantChanged := s.changedAt(r.Context(), cluster.EntityTypeTenant, tenantID)
@@ -3392,6 +3300,48 @@ func (s *Server) handleDeleteTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// emptyTenant deletes a tenant's buckets before the tenant is: one with
+// buckets goes only when forced, and then not while COMPLIANCE retention or a
+// legal hold protects an object of any of them, which deletes nothing. The
+// status and message of a refusal; 0 when the tenant may go.
+func (s *Server) emptyTenant(ctx context.Context, tenantID string, force bool, user *auth.User) (int, string) {
+	buckets, err := s.bucketManager.ListBuckets(ctx, tenantID)
+	switch {
+	case err != nil:
+		return http.StatusInternalServerError, fmt.Sprintf("Failed to check tenant buckets: %v", err)
+	case len(buckets) == 0:
+		return 0, ""
+	case !force:
+		return http.StatusConflict, fmt.Sprintf("Cannot delete tenant: tenant has %d bucket(s). Please delete all buckets before deleting the tenant, or use force=true to delete all resources", len(buckets))
+	}
+	for _, b := range buckets {
+		held, err := s.objectManager.HasActiveComplianceRetention(ctx, buildBucketPath(tenantID, b.Name))
+		if err != nil {
+			return http.StatusInternalServerError, "Failed to check Object Lock retention status: " + err.Error()
+		}
+		if held {
+			return http.StatusConflict, fmt.Sprintf("Cannot delete tenant: objects of bucket %s are protected by active COMPLIANCE retention or legal hold. "+
+				"Nothing was deleted. Wait until all retention periods expire before deleting this tenant.", b.Name)
+		}
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"tenantID":    tenantID,
+		"bucketCount": len(buckets),
+		"user":        user.Username,
+	}).Warn("Force deleting all tenant buckets before deleting tenant")
+	for _, b := range buckets {
+		logrus.WithFields(logrus.Fields{"tenant": tenantID, "bucket": b.Name}).Info("Force deleting bucket as part of tenant deletion")
+		if err := s.bucketManager.ForceDeleteBucket(ctx, tenantID, b.Name); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{"tenant": tenantID, "bucket": b.Name}).
+				Error("Failed to force delete bucket during tenant deletion")
+			return http.StatusInternalServerError, fmt.Sprintf("Failed to delete bucket %s: %v", b.Name, err)
+		}
+	}
+	logrus.WithFields(logrus.Fields{"tenantID": tenantID, "deletedBuckets": len(buckets)}).Info("Successfully deleted all tenant buckets")
+	return 0, ""
 }
 
 func (s *Server) handleListTenantUsers(w http.ResponseWriter, r *http.Request) {
@@ -3821,12 +3771,7 @@ func (s *Server) handleListBucketShares(w http.ResponseWriter, r *http.Request) 
 
 	// Only global admins can override tenant via query param
 	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Get bucket info to determine tenant ID
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
@@ -3894,12 +3839,7 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
 
 	// Only global admins can override tenant via query param
 	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Get bucket info to determine tenant ID
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
@@ -4013,12 +3953,7 @@ func (s *Server) handleGeneratePresignedURL(w http.ResponseWriter, r *http.Reque
 	// Use first active access key
 	accessKey := accessKeys[0]
 
-	// Determine tenant ID for bucket path
-	tenantID := user.TenantID
-	queryTenantID := r.URL.Query().Get("tenantId")
-	if queryTenantID != "" && s.isGlobalAdmin(user) {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Get bucket info to verify it exists
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
@@ -4028,12 +3963,7 @@ func (s *Server) handleGeneratePresignedURL(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Verify object exists
-	var bucketPath string
-	if tenantID != "" {
-		bucketPath = tenantID + "/" + bucketName
-	} else {
-		bucketPath = bucketName
-	}
+	bucketPath := buildBucketPath(tenantID, bucketName)
 	if _, err := s.objectManager.GetObjectMetadata(r.Context(), bucketPath, objectKey); err != nil {
 		s.writeError(w, fmt.Sprintf("Object not found: %v", err), http.StatusNotFound)
 		return
@@ -4096,23 +4026,10 @@ func (s *Server) handleListObjectVersions(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Construct the full bucket path
-	var bucketPath string
-	if tenantID != "" {
-		bucketPath = tenantID + "/" + bucketName
-	} else {
-		bucketPath = bucketName
-	}
+	bucketPath := buildBucketPath(tenantID, bucketName)
 
 	// List all versions for this object
 	versions, err := s.objectManager.GetObjectVersions(r.Context(), bucketPath, objectKey)
@@ -4169,15 +4086,7 @@ func (s *Server) handleGetBucketLifecycle(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	lifecycle, err := s.bucketManager.GetLifecycle(r.Context(), tenantID, bucketName)
 	if err != nil {
@@ -4211,15 +4120,7 @@ func (s *Server) handlePutBucketLifecycle(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Read XML body
 	body, err := io.ReadAll(r.Body)
@@ -4284,15 +4185,7 @@ func (s *Server) handleDeleteBucketLifecycle(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	if err := s.bucketManager.SetLifecycle(r.Context(), tenantID, bucketName, nil); err != nil {
 		if err == bucket.ErrBucketNotFound {
@@ -4321,15 +4214,7 @@ func (s *Server) handleGetBucketTagging(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
@@ -4390,15 +4275,7 @@ func (s *Server) handlePutBucketTagging(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Read request body
 	body, err := io.ReadAll(r.Body)
@@ -4462,15 +4339,7 @@ func (s *Server) handleDeleteBucketTagging(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	if err := s.bucketManager.SetBucketTags(r.Context(), tenantID, bucketName, nil); err != nil {
 		if err == bucket.ErrBucketNotFound {
@@ -4486,97 +4355,36 @@ func (s *Server) handleDeleteBucketTagging(w http.ResponseWriter, r *http.Reques
 
 // Bucket CORS handlers
 func (s *Server) handleGetBucketCors(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
+	bucketName := mux.Vars(r)["bucket"]
 	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketCORS,
 		"You do not have permission to read this bucket") {
 		return
 	}
-
 	user, exists := auth.GetUserFromContext(r.Context())
 	if !exists {
 		s.writeError(w, "User not found in context", http.StatusUnauthorized)
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
-
-	corsConfig, err := s.bucketManager.GetCORS(r.Context(), tenantID, bucketName)
-	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		if err == bucket.ErrCORSNotFound {
-			// CORS not configured is a valid state, return empty XML
-			w.Header().Set("Content-Type", "application/xml")
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration/>`))
-			return
-		}
+	// A bucket without CORS answers a configuration without rules.
+	corsConfig, err := s.bucketManager.GetCORS(r.Context(), consoleBucketTenant(r, user), bucketName)
+	switch {
+	case errors.Is(err, bucket.ErrBucketNotFound):
+		s.writeError(w, "Bucket not found", http.StatusNotFound)
+		return
+	case errors.Is(err, bucket.ErrCORSNotFound):
+		corsConfig = nil
+	case err != nil:
 		s.writeError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	if corsConfig == nil || len(corsConfig.CORSRules) == 0 {
-		// CORS not configured is a valid state, return empty XML
-		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration/>`))
-		return
-	}
-
-	// Build XML response
-	type CORSRule struct {
-		XMLName        xml.Name `xml:"CORSRule"`
-		ID             string   `xml:"ID,omitempty"`
-		AllowedHeaders []string `xml:"AllowedHeader,omitempty"`
-		AllowedMethods []string `xml:"AllowedMethod"`
-		AllowedOrigins []string `xml:"AllowedOrigin"`
-		ExposeHeaders  []string `xml:"ExposeHeader,omitempty"`
-		MaxAgeSeconds  int      `xml:"MaxAgeSeconds,omitempty"`
-	}
-
-	type CORSConfiguration struct {
-		XMLName   xml.Name   `xml:"CORSConfiguration"`
-		CORSRules []CORSRule `xml:"CORSRule"`
-	}
-
-	response := CORSConfiguration{
-		CORSRules: make([]CORSRule, len(corsConfig.CORSRules)),
-	}
-
-	for i, rule := range corsConfig.CORSRules {
-		xmlRule := CORSRule{
-			ID:             rule.ID,
-			AllowedOrigins: rule.AllowedOrigins,
-			AllowedMethods: rule.AllowedMethods,
-			AllowedHeaders: rule.AllowedHeaders,
-			ExposeHeaders:  rule.ExposeHeaders,
-		}
-		if rule.MaxAgeSeconds != nil {
-			xmlRule.MaxAgeSeconds = *rule.MaxAgeSeconds
-		}
-		response.CORSRules[i] = xmlRule
-	}
-
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(response)
+	_ = xml.NewEncoder(w).Encode(bucket.CORSToXML(corsConfig))
 }
 
 func (s *Server) handlePutBucketCors(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
+	bucketName := mux.Vars(r)["bucket"]
 	user, exists := auth.GetUserFromContext(r.Context())
 	if !exists {
 		s.writeError(w, "User not found in context", http.StatusUnauthorized)
@@ -4587,91 +4395,24 @@ func (s *Server) handlePutBucketCors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
-
-	// Read request body
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		s.writeError(w, "Failed to read request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	// Parse XML
-	type CORSRule struct {
-		ID             string   `xml:"ID,omitempty"`
-		AllowedHeaders []string `xml:"AllowedHeader,omitempty"`
-		AllowedMethods []string `xml:"AllowedMethod"`
-		AllowedOrigins []string `xml:"AllowedOrigin"`
-		ExposeHeaders  []string `xml:"ExposeHeader,omitempty"`
-		MaxAgeSeconds  int      `xml:"MaxAgeSeconds,omitempty"`
-	}
-
-	type CORSConfiguration struct {
-		XMLName   xml.Name   `xml:"CORSConfiguration"`
-		CORSRules []CORSRule `xml:"CORSRule"`
-	}
-
-	var xmlConfig CORSConfiguration
-	if err := xml.Unmarshal(body, &xmlConfig); err != nil {
+	var doc bucket.CORSConfigurationXML
+	if err := xml.NewDecoder(r.Body).Decode(&doc); err != nil {
 		s.writeError(w, "Invalid XML format", http.StatusBadRequest)
 		return
 	}
-
-	// Validate CORS configuration
-	if len(xmlConfig.CORSRules) == 0 {
-		s.writeError(w, "CORS configuration must contain at least one rule", http.StatusBadRequest)
+	corsConfig, err := bucket.CORSFromXML(&doc)
+	if err != nil {
+		s.writeError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	// Convert to internal format
-	corsConfig := &bucket.CORSConfig{
-		CORSRules: make([]bucket.CORSRule, len(xmlConfig.CORSRules)),
-	}
-
-	for i, rule := range xmlConfig.CORSRules {
-		// Validate required fields
-		if len(rule.AllowedOrigins) == 0 {
-			s.writeError(w, "Each CORS rule must have at least one AllowedOrigin", http.StatusBadRequest)
-			return
-		}
-		if len(rule.AllowedMethods) == 0 {
-			s.writeError(w, "Each CORS rule must have at least one AllowedMethod", http.StatusBadRequest)
-			return
-		}
-
-		internalRule := bucket.CORSRule{
-			ID:             rule.ID,
-			AllowedOrigins: rule.AllowedOrigins,
-			AllowedMethods: rule.AllowedMethods,
-			AllowedHeaders: rule.AllowedHeaders,
-			ExposeHeaders:  rule.ExposeHeaders,
-		}
-		if rule.MaxAgeSeconds > 0 {
-			maxAge := rule.MaxAgeSeconds
-			internalRule.MaxAgeSeconds = &maxAge
-		}
-		corsConfig.CORSRules[i] = internalRule
-	}
-
-	// Set CORS configuration
-	if err := s.bucketManager.SetCORS(r.Context(), tenantID, bucketName, corsConfig); err != nil {
-		if err == bucket.ErrBucketNotFound {
+	if err := s.bucketManager.SetCORS(r.Context(), consoleBucketTenant(r, user), bucketName, corsConfig); err != nil {
+		if errors.Is(err, bucket.ErrBucketNotFound) {
 			s.writeError(w, "Bucket not found", http.StatusNotFound)
 			return
 		}
 		s.writeError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -4689,15 +4430,7 @@ func (s *Server) handleDeleteBucketCors(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	if err := s.bucketManager.DeleteCORS(r.Context(), tenantID, bucketName); err != nil {
 		if err == bucket.ErrBucketNotFound {
@@ -4726,15 +4459,7 @@ func (s *Server) handleGetBucketACL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	aclData, err := s.bucketManager.GetBucketACL(r.Context(), tenantID, bucketName)
 	if err != nil {
@@ -4764,15 +4489,7 @@ func (s *Server) handlePutBucketACL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Check for canned ACL header
 	cannedACL := r.Header.Get("x-amz-acl")
@@ -4867,12 +4584,7 @@ func (s *Server) handleGetObjectACL(w http.ResponseWriter, r *http.Request) {
 
 	tenantID := consoleBucketTenant(r, user)
 
-	var bucketPath string
-	if tenantID != "" {
-		bucketPath = tenantID + "/" + bucketName
-	} else {
-		bucketPath = bucketName
-	}
+	bucketPath := buildBucketPath(tenantID, bucketName)
 
 	aclData, err := s.objectManager.GetObjectACL(r.Context(), bucketPath, objectKey)
 	if err != nil {
@@ -4905,12 +4617,7 @@ func (s *Server) handlePutObjectACL(w http.ResponseWriter, r *http.Request) {
 	tenantID := consoleBucketTenant(r, user)
 
 	// Construct bucket path
-	var bucketPath string
-	if tenantID != "" {
-		bucketPath = tenantID + "/" + bucketName
-	} else {
-		bucketPath = bucketName
-	}
+	bucketPath := buildBucketPath(tenantID, bucketName)
 
 	// Check for canned ACL header
 	cannedACL := r.Header.Get("x-amz-acl")
@@ -4994,15 +4701,7 @@ func (s *Server) handleGetBucketPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	policy, err := s.bucketManager.GetBucketPolicy(r.Context(), tenantID, bucketName)
 	if err != nil {
@@ -5043,15 +4742,7 @@ func (s *Server) handlePutBucketPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Read the policy document from request body
 	body, err := io.ReadAll(r.Body)
@@ -5106,15 +4797,7 @@ func (s *Server) handleDeleteBucketPolicy(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Delete the policy by setting it to nil
 	if err := s.bucketManager.SetBucketPolicy(r.Context(), tenantID, bucketName, nil); err != nil {
@@ -5144,15 +4827,7 @@ func (s *Server) handleGetBucketVersioning(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins accessing other tenants' buckets)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, user)
 
 	// Get versioning configuration
 	versioningConfig, err := s.bucketManager.GetVersioning(r.Context(), tenantID, bucketName)
@@ -5256,12 +4931,7 @@ func (s *Server) handleGetObjectLegalHold(w http.ResponseWriter, r *http.Request
 	tenantID := consoleBucketTenant(r, user)
 
 	// Construct bucket path
-	var bucketPath string
-	if tenantID != "" {
-		bucketPath = tenantID + "/" + bucketName
-	} else {
-		bucketPath = bucketName
-	}
+	bucketPath := buildBucketPath(tenantID, bucketName)
 
 	// Get legal hold status
 	legalHold, err := s.objectManager.GetObjectLegalHold(r.Context(), bucketPath, objectKey)
@@ -6061,63 +5731,41 @@ You received this email because you requested a test from the System Settings pa
 	})
 }
 
-// handleGetBucketNotification retrieves the notification configuration for a bucket
+// handleGetBucketNotification gives a bucket's notifications as the console's
+// rules: its own configuration, which S3 reads and sends from.
 func (s *Server) handleGetBucketNotification(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
+	bucketName := mux.Vars(r)["bucket"]
 	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketNotification,
 		"You do not have permission to read this bucket") {
 		return
 	}
-
-	// Get user from context
-	user, ok := r.Context().Value("user").(*auth.User)
+	user, ok := auth.GetUserFromContext(r.Context())
 	if !ok {
 		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-
-	// Determine tenant context
-	tenantID := user.TenantID
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if isGlobalAdmin {
-		// Global admin can access tenant buckets
-		tenantID = r.URL.Query().Get("tenantId")
-	}
-
-	// Get notification configuration
-	config, err := s.notificationManager.GetConfiguration(r.Context(), tenantID, bucketName)
+	tenantID := consoleBucketTenant(r, user)
+	stored, err := s.bucketManager.GetNotification(r.Context(), tenantID, bucketName)
 	if err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{
-			"bucket":   bucketName,
-			"tenantId": tenantID,
-		}).Error("Failed to get notification configuration")
-		s.writeError(w, "Failed to get notification configuration", http.StatusInternalServerError)
+		s.writeBucketNotificationError(w, err)
 		return
 	}
-
-	if config == nil {
-		// No configuration set, return empty
-		s.writeJSON(w, map[string]interface{}{
-			"success": true,
-			"data":    nil,
-		})
+	rules := notifications.RulesOf(stored)
+	if len(rules) == 0 {
+		s.writeJSON(w, map[string]interface{}{"success": true, "data": nil})
 		return
 	}
-
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
-		"data":    config,
+		"data":    notifications.NotificationConfiguration{BucketName: bucketName, TenantID: tenantID, Rules: rules},
 	})
 }
 
-// handlePutBucketNotification creates or updates the notification configuration
+// handlePutBucketNotification sets a bucket's notifications from the console's
+// rules; none leaves the bucket without notifications.
 func (s *Server) handlePutBucketNotification(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	// Get user from context
-	user, ok := r.Context().Value("user").(*auth.User)
+	bucketName := mux.Vars(r)["bucket"]
+	user, ok := auth.GetUserFromContext(r.Context())
 	if !ok {
 		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
 		return
@@ -6126,52 +5774,49 @@ func (s *Server) handlePutBucketNotification(w http.ResponseWriter, r *http.Requ
 		"You do not have permission to configure this bucket") {
 		return
 	}
+	tenantID := consoleBucketTenant(r, user)
 
-	// Determine tenant context
-	tenantID := user.TenantID
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if isGlobalAdmin {
-		tenantID = r.URL.Query().Get("tenantId")
-	}
-
-	// Parse request body
-	var config notifications.NotificationConfiguration
-	if err := json.NewDecoder(r.Body).Decode(&config); err != nil {
+	var req notifications.NotificationConfiguration
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-
-	// Set bucket name and tenant ID
-	config.BucketName = bucketName
-	config.TenantID = tenantID
-	config.UpdatedBy = user.Username
-
-	// Store configuration
-	if err := s.notificationManager.PutConfiguration(r.Context(), &config); err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{
-			"bucket":   bucketName,
-			"tenantId": tenantID,
-		}).Error("Failed to put notification configuration")
+	stored, err := s.bucketManager.GetNotification(r.Context(), tenantID, bucketName)
+	if err != nil {
+		s.writeBucketNotificationError(w, err)
+		return
+	}
+	cfg, err := notifications.ConfigOf(req.Rules, stored)
+	if err != nil {
 		s.writeError(w, fmt.Sprintf("Failed to save notification configuration: %v", err), http.StatusBadRequest)
 		return
 	}
-
-	// Log audit event
+	if err := s.bucketManager.SetNotification(r.Context(), tenantID, bucketName, cfg); err != nil {
+		s.writeBucketNotificationError(w, err)
+		return
+	}
 	s.auditBucketSetting(r, user, tenantID, bucketName, "bucket_notification_configured", audit.ActionUpdate, nil)
-
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
 		"message": "Notification configuration saved successfully",
 	})
 }
 
-// handleDeleteBucketNotification deletes the notification configuration
-func (s *Server) handleDeleteBucketNotification(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
+// writeBucketNotificationError answers a failure to read or keep a bucket's
+// notifications.
+func (s *Server) writeBucketNotificationError(w http.ResponseWriter, err error) {
+	if errors.Is(err, bucket.ErrBucketNotFound) {
+		s.writeError(w, "Bucket not found", http.StatusNotFound)
+		return
+	}
+	logrus.WithError(err).Error("Failed to read or keep a bucket's notifications")
+	s.writeError(w, "Failed to keep the notification configuration", http.StatusInternalServerError)
+}
 
-	// Get user from context
-	user, ok := r.Context().Value("user").(*auth.User)
+// handleDeleteBucketNotification leaves a bucket without notifications.
+func (s *Server) handleDeleteBucketNotification(w http.ResponseWriter, r *http.Request) {
+	bucketName := mux.Vars(r)["bucket"]
+	user, ok := auth.GetUserFromContext(r.Context())
 	if !ok {
 		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
 		return
@@ -6180,27 +5825,12 @@ func (s *Server) handleDeleteBucketNotification(w http.ResponseWriter, r *http.R
 		"You do not have permission to configure this bucket") {
 		return
 	}
-
-	// Determine tenant context
-	tenantID := user.TenantID
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if isGlobalAdmin {
-		tenantID = r.URL.Query().Get("tenantId")
-	}
-
-	// Delete configuration
-	if err := s.notificationManager.DeleteConfiguration(r.Context(), tenantID, bucketName); err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{
-			"bucket":   bucketName,
-			"tenantId": tenantID,
-		}).Error("Failed to delete notification configuration")
-		s.writeError(w, "Failed to delete notification configuration", http.StatusInternalServerError)
+	tenantID := consoleBucketTenant(r, user)
+	if err := s.bucketManager.DeleteNotification(r.Context(), tenantID, bucketName); err != nil {
+		s.writeBucketNotificationError(w, err)
 		return
 	}
-
-	// Log audit event
 	s.auditBucketSetting(r, user, tenantID, bucketName, "bucket_notification_deleted", audit.ActionDelete, nil)
-
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
 		"message": "Notification configuration deleted successfully",

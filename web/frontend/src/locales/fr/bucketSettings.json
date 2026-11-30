@@ -454,6 +454,7 @@
     "accessKeyHint": "Clé d'accès S3 pour la destination",
     "secretKeyLabel": "Clé secrète",
     "secretKeyPlaceholder": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "secretKeyStored": "Enregistrée et non affichée. Laissez vide pour la conserver.",
     "secretKeyHint": "Clé secrète S3 pour la destination",
     "regionLabel": "Région de destination (facultatif)",
     "regionPlaceholder": "us-east-1",

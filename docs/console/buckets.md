@@ -128,7 +128,9 @@ retention ends.
 A rule sends an HTTP `POST` to your webhook each time an object is created
 or deleted, optionally only for a prefix or suffix. The body follows the AWS
 S3 event format. A failed delivery is retried up to 3 times, with a timeout
-of 10 seconds each.
+of 10 seconds each. A rule can be switched off, and can send headers of its
+own. The rules are the bucket's notification configuration: S3 clients read
+and set the same one.
 
 ### Replication
 

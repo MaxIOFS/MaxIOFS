@@ -314,26 +314,18 @@ func (h *Handler) ListBucketInventoryConfigurations(w http.ResponseWriter, r *ht
 	bucketName := vars["bucket"]
 
 	addS3CompatHeaders(w)
-
-	if h.inventoryManager == nil {
-		// Return empty list rather than error — bucket has no inventory configs
-		result := listInventoryConfigurationsResultXML{
-			Xmlns:       "http://s3.amazonaws.com/doc/2006-03-01/",
-			IsTruncated: false,
-		}
-		h.writeXMLResponse(w, http.StatusOK, result)
-		return
-	}
-
 	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionGetBucketInventory) {
 		return
 	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	configs, err := h.inventoryManager.ListConfigsByBucket(r.Context(), bucketName, tenantID)
-	if err != nil {
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
+	// A server without inventory has none to list.
+	var configs []*inventory.InventoryConfig
+	if h.inventoryManager != nil {
+		var err error
+		configs, err = h.inventoryManager.ListConfigsByBucket(r.Context(), bucketName, h.resolveBucketTenantID(r, bucketName))
+		if err != nil {
+			h.writeError(w, "InternalError", err.Error(), bucketName, r)
+			return
+		}
 	}
 
 	xmlConfigs := make([]inventoryConfigXML, 0, len(configs))

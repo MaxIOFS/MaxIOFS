@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,10 +18,7 @@ import (
 // PUT /api/v1/buckets/{bucket}/inventory
 func (s *Server) handlePutBucketInventory(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	// Get current user
+	bucketName := mux.Vars(r)["bucket"]
 	currentUser, ok := auth.GetUserFromContext(ctx)
 	if !ok {
 		s.writeError(w, "User not found in context", http.StatusUnauthorized)
@@ -30,139 +28,118 @@ func (s *Server) handlePutBucketInventory(w http.ResponseWriter, r *http.Request
 		"You do not have permission to configure this bucket") {
 		return
 	}
-
-	// Check if tenantId is provided in query params (for global admins)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := currentUser.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(ctx) && currentUser.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
-
-	// Verify bucket exists (this also checks access)
-	_, err := s.bucketManager.GetBucketInfo(ctx, tenantID, bucketName)
-	if err != nil {
+	tenantID := consoleBucketTenant(r, currentUser)
+	if _, err := s.bucketManager.GetBucketInfo(ctx, tenantID, bucketName); err != nil {
 		s.writeError(w, "Bucket not found or access denied", http.StatusNotFound)
 		return
 	}
 
-	// Parse request body
-	var req struct {
-		Enabled           bool     `json:"enabled"`
-		Frequency         string   `json:"frequency"` // "daily" or "weekly"
-		Format            string   `json:"format"`    // "csv" or "json"
-		DestinationBucket string   `json:"destination_bucket"`
-		DestinationPrefix string   `json:"destination_prefix,omitempty"`
-		IncludedFields    []string `json:"included_fields"`
-		ScheduleTime      string   `json:"schedule_time"` // HH:MM format
-	}
-
+	var req inventoryRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, fmt.Sprintf("Invalid request body: %v", err), http.StatusBadRequest)
 		return
 	}
-
-	// Validate request
-	if req.Frequency != "daily" && req.Frequency != "weekly" {
-		s.writeError(w, "Frequency must be 'daily' or 'weekly'", http.StatusBadRequest)
+	if msg := req.refusal(bucketName); msg != "" {
+		s.writeError(w, msg, http.StatusBadRequest)
 		return
 	}
-
-	if req.Format != "csv" && req.Format != "json" {
-		s.writeError(w, "Format must be 'csv' or 'json'", http.StatusBadRequest)
+	if status, msg := s.inventoryDestinationRefusal(r, currentUser, tenantID, &req); status != 0 {
+		s.writeError(w, msg, status)
 		return
 	}
-
-	if req.Enabled {
-		if req.DestinationBucket == "" {
-			s.writeError(w, "Destination bucket is required", http.StatusBadRequest)
-			return
-		}
-
-		// Check for circular reference
-		if req.DestinationBucket == bucketName {
-			s.writeError(w, "Circular reference: destination bucket cannot be the same as source bucket", http.StatusBadRequest)
-			return
-		}
-
-		// Validate destination bucket exists
-		_, err = s.bucketManager.GetBucketInfo(ctx, tenantID, req.DestinationBucket)
-		if err != nil {
-			s.writeError(w, "Destination bucket not found or access denied", http.StatusBadRequest)
-			return
-		}
-		// The reports are written where the caller may write.
-		if !s.userCanPerformConsoleS3Action(r, currentUser, tenantID, auth.ActionPutObject,
-			consoleObjectARN(req.DestinationBucket, req.DestinationPrefix)) {
-			s.writeError(w, "You do not have permission to write to the destination bucket", http.StatusForbidden)
-			return
-		}
+	config, err := s.saveInventory(ctx, bucketName, tenantID, &req)
+	if err != nil {
+		s.writeError(w, fmt.Sprintf("Failed to save inventory configuration: %v", err), http.StatusInternalServerError)
+		return
 	}
+	s.writeJSON(w, config)
+}
 
-	// Validate included fields
+// inventoryRequest is an inventory as the console asks for it.
+type inventoryRequest struct {
+	Enabled           bool     `json:"enabled"`
+	Frequency         string   `json:"frequency"` // "daily" or "weekly"
+	Format            string   `json:"format"`    // "csv" or "json"
+	DestinationBucket string   `json:"destination_bucket"`
+	DestinationPrefix string   `json:"destination_prefix,omitempty"`
+	IncludedFields    []string `json:"included_fields"`
+	ScheduleTime      string   `json:"schedule_time"` // HH:MM format
+}
+
+// refusal is what keeps the request from being an inventory of bucketName,
+// "" when nothing. It sets what the request leaves out: the default fields,
+// at midnight.
+func (req *inventoryRequest) refusal(bucketName string) string {
 	if len(req.IncludedFields) == 0 {
 		req.IncludedFields = inventory.DefaultIncludedFields()
-	} else if !inventory.ValidateIncludedFields(req.IncludedFields) {
-		s.writeError(w, "Invalid included fields", http.StatusBadRequest)
-		return
 	}
-
 	if req.ScheduleTime == "" {
 		req.ScheduleTime = "00:00"
 	}
-	if _, err := time.Parse("15:04", req.ScheduleTime); err != nil {
-		s.writeError(w, "schedule_time must be HH:MM", http.StatusBadRequest)
-		return
+	_, badTime := time.Parse("15:04", req.ScheduleTime)
+	switch {
+	case req.Frequency != "daily" && req.Frequency != "weekly":
+		return "Frequency must be 'daily' or 'weekly'"
+	case req.Format != "csv" && req.Format != "json":
+		return "Format must be 'csv' or 'json'"
+	case req.Enabled && req.DestinationBucket == "":
+		return "Destination bucket is required"
+	case req.Enabled && req.DestinationBucket == bucketName:
+		return "Circular reference: destination bucket cannot be the same as source bucket"
+	case !inventory.ValidateIncludedFields(req.IncludedFields):
+		return "Invalid included fields"
+	case badTime != nil:
+		return "schedule_time must be HH:MM"
 	}
+	return ""
+}
 
-	// Check if configuration already exists
-	existingConfig, err := s.inventoryManager.GetConfig(ctx, bucketName, tenantID)
-	if err == nil {
-		// Update existing configuration
-		existingConfig.Enabled = req.Enabled
-		existingConfig.Frequency = req.Frequency
-		existingConfig.Format = req.Format
-		existingConfig.DestinationBucket = req.DestinationBucket
-		existingConfig.DestinationPrefix = req.DestinationPrefix
-		existingConfig.IncludedFields = req.IncludedFields
-		existingConfig.ScheduleTime = req.ScheduleTime
-
-		if err := s.inventoryManager.UpdateConfig(ctx, existingConfig); err != nil {
-			s.writeError(w, fmt.Sprintf("Failed to update inventory configuration: %v", err), http.StatusInternalServerError)
-			return
-		}
-
-		s.writeJSON(w, existingConfig)
-		return
+// inventoryDestinationRefusal is why an enabled inventory may not write where
+// it asks, with its status: a destination that is not there, or one the
+// caller may not write to. 0 when nothing.
+func (s *Server) inventoryDestinationRefusal(r *http.Request, user *auth.User, tenantID string, req *inventoryRequest) (int, string) {
+	if !req.Enabled {
+		return 0, ""
 	}
-
-	// Create new configuration
-	config := &inventory.InventoryConfig{
-		BucketName:        bucketName,
-		TenantID:          tenantID,
-		Enabled:           req.Enabled,
-		Frequency:         req.Frequency,
-		Format:            req.Format,
-		DestinationBucket: req.DestinationBucket,
-		DestinationPrefix: req.DestinationPrefix,
-		IncludedFields:    req.IncludedFields,
-		ScheduleTime:      req.ScheduleTime,
+	if _, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, req.DestinationBucket); err != nil {
+		return http.StatusBadRequest, "Destination bucket not found or access denied"
 	}
+	if !s.userCanPerformConsoleS3Action(r, user, tenantID, auth.ActionPutObject,
+		consoleObjectARN(req.DestinationBucket, req.DestinationPrefix)) {
+		return http.StatusForbidden, "You do not have permission to write to the destination bucket"
+	}
+	return 0, ""
+}
 
+// applyTo gives config what the request sets.
+func (req *inventoryRequest) applyTo(config *inventory.InventoryConfig) {
+	config.Enabled = req.Enabled
+	config.Frequency = req.Frequency
+	config.Format = req.Format
+	config.DestinationBucket = req.DestinationBucket
+	config.DestinationPrefix = req.DestinationPrefix
+	config.IncludedFields = req.IncludedFields
+	config.ScheduleTime = req.ScheduleTime
+}
+
+// saveInventory keeps the inventory the request sets: the bucket's, changed,
+// or a new one.
+func (s *Server) saveInventory(ctx context.Context, bucketName, tenantID string, req *inventoryRequest) (*inventory.InventoryConfig, error) {
+	if config, err := s.inventoryManager.GetConfig(ctx, bucketName, tenantID); err == nil {
+		req.applyTo(config)
+		return config, s.inventoryManager.UpdateConfig(ctx, config)
+	}
+	config := &inventory.InventoryConfig{BucketName: bucketName, TenantID: tenantID}
+	req.applyTo(config)
 	if err := s.inventoryManager.CreateConfig(ctx, config); err != nil {
-		s.writeError(w, fmt.Sprintf("Failed to create inventory configuration: %v", err), http.StatusInternalServerError)
-		return
+		return nil, err
 	}
-
 	logrus.WithFields(logrus.Fields{
 		"bucket":    bucketName,
 		"tenant_id": tenantID,
 		"frequency": req.Frequency,
 	}).Info("Bucket inventory configuration created")
-
-	s.writeJSON(w, config)
+	return config, nil
 }
 
 // handleGetBucketInventory gets inventory configuration for a bucket
@@ -183,15 +160,7 @@ func (s *Server) handleGetBucketInventory(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := currentUser.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(ctx) && currentUser.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, currentUser)
 
 	// Verify bucket exists
 	_, err := s.bucketManager.GetBucketInfo(ctx, tenantID, bucketName)
@@ -228,15 +197,7 @@ func (s *Server) handleDeleteBucketInventory(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := currentUser.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(ctx) && currentUser.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, currentUser)
 
 	// Verify bucket exists
 	_, err := s.bucketManager.GetBucketInfo(ctx, tenantID, bucketName)
@@ -280,15 +241,7 @@ func (s *Server) handleListBucketInventoryReports(w http.ResponseWriter, r *http
 		return
 	}
 
-	// Check if tenantId is provided in query params (for global admins)
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := currentUser.TenantID
-
-	// Global admins can access buckets from any tenant
-	isGlobalAdmin := auth.IsAdminUser(ctx) && currentUser.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
+	tenantID := consoleBucketTenant(r, currentUser)
 
 	// Verify bucket exists
 	_, err := s.bucketManager.GetBucketInfo(ctx, tenantID, bucketName)

@@ -169,17 +169,7 @@ func (s *Server) handleCreateDownloadToken(w http.ResponseWriter, r *http.Reques
 
 	// Same resolution the download itself performs, so the token is minted for
 	// the object that will actually be served.
-	queryTenantID := r.URL.Query().Get("tenantId")
-	tenantID := user.TenantID
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if queryTenantID != "" && isGlobalAdmin {
-		tenantID = queryTenantID
-	}
-
-	bucketPath := tenantID + "/" + bucketName
-	if tenantID == "" {
-		bucketPath = bucketName
-	}
+	bucketPath := buildBucketPath(consoleBucketTenant(r, user), bucketName)
 
 	if _, err := s.objectManager.GetObjectMetadata(r.Context(), bucketPath, objectKey, versionID); err != nil {
 		s.writeError(w, "Object not found", http.StatusNotFound)
@@ -187,7 +177,7 @@ func (s *Server) handleCreateDownloadToken(w http.ResponseWriter, r *http.Reques
 	}
 
 	token, err := s.authManager.GenerateDownloadToken(r.Context(), user,
-		downloadResource(queryTenantID, bucketName, objectKey, versionID))
+		downloadResource(r.URL.Query().Get("tenantId"), bucketName, objectKey, versionID))
 	if err != nil {
 		logrus.WithError(err).Error("Failed to mint download token")
 		s.writeError(w, "Could not prepare the download", http.StatusInternalServerError)

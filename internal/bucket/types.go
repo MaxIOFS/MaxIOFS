@@ -199,6 +199,9 @@ type NotificationTarget struct {
 	Endpoint string              `json:"Endpoint"` // webhook URL (ARN treated as URL)
 	Events   []string            `json:"Events"`
 	Filter   *NotificationFilter `json:"Filter,omitempty"`
+	// Set in the console; S3 carries neither, and keeps them by ID.
+	Disabled bool              `json:"Disabled,omitempty"`
+	Headers  map[string]string `json:"Headers,omitempty"`
 }
 
 // NotificationFilter holds simple prefix/suffix key filters for notifications.

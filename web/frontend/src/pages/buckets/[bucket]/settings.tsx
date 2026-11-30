@@ -1295,7 +1295,7 @@ export default function BucketSettingsPage() {
       destination_endpoint: rule.destination_endpoint,
       destination_bucket: rule.destination_bucket,
       destination_access_key: rule.destination_access_key,
-      destination_secret_key: rule.destination_secret_key,
+      destination_secret_key: '',
       destination_region: rule.destination_region,
       prefix: rule.prefix,
       enabled: rule.enabled,
@@ -1318,7 +1318,8 @@ export default function BucketSettingsPage() {
       ModalManager.toast('error', t('replication.validationBucket'));
       return;
     }
-    if (!replicationRuleForm.destination_access_key || !replicationRuleForm.destination_secret_key) {
+    // An edited rule keeps its stored secret when none is typed.
+    if (!replicationRuleForm.destination_access_key || (!editingReplicationRule && !replicationRuleForm.destination_secret_key)) {
       ModalManager.toast('error', t('replication.validationCredentials'));
       return;
     }
@@ -1359,7 +1360,7 @@ export default function BucketSettingsPage() {
       destination_endpoint: rule.destination_endpoint,
       destination_bucket: rule.destination_bucket,
       destination_access_key: rule.destination_access_key,
-      destination_secret_key: rule.destination_secret_key,
+      destination_secret_key: '',
       destination_region: rule.destination_region,
       prefix: rule.prefix,
       enabled: !rule.enabled,
@@ -3703,7 +3704,7 @@ export default function BucketSettingsPage() {
 
             <div className="space-y-2">
               <label className="block text-sm font-medium text-foreground">
-                {t('replication.secretKeyLabel')} <span className="text-red-500">*</span>
+                {t('replication.secretKeyLabel')} {!editingReplicationRule && <span className="text-red-500">*</span>}
               </label>
               <input
                 type="password"
@@ -3711,7 +3712,7 @@ export default function BucketSettingsPage() {
                 onChange={(e) =>
                   setReplicationRuleForm({ ...replicationRuleForm, destination_secret_key: e.target.value })
                 }
-                placeholder={t('replication.secretKeyPlaceholder')}
+                placeholder={editingReplicationRule ? t('replication.secretKeyStored') : t('replication.secretKeyPlaceholder')}
                 className="w-full px-3 py-2 border border-gray-300 dark:border-gray-700 bg-card text-foreground rounded-md text-sm font-mono"
               />
               <p className="text-xs text-muted-foreground">

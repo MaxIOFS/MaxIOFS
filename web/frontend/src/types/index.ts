@@ -1075,7 +1075,7 @@ export interface ReplicationRule {
   destination_endpoint: string;           // S3 endpoint URL
   destination_bucket: string;
   destination_access_key: string;
-  destination_secret_key: string;
+  // Never answered: sent only to set it, and kept when an update sends none.
   destination_region?: string;
   prefix?: string;
   enabled: boolean;

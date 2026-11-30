@@ -1,10 +1,10 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/audit"
@@ -38,7 +38,6 @@ type ReplicationRuleResponse struct {
 	DestinationEndpoint  string                         `json:"destination_endpoint"`
 	DestinationBucket    string                         `json:"destination_bucket"`
 	DestinationAccessKey string                         `json:"destination_access_key"`
-	DestinationSecretKey string                         `json:"-"`
 	DestinationRegion    string                         `json:"destination_region,omitempty"`
 	Prefix               string                         `json:"prefix,omitempty"`
 	Enabled              bool                           `json:"enabled"`
@@ -52,6 +51,62 @@ type ReplicationRuleResponse struct {
 	UpdatedAt            string                         `json:"updated_at"`
 }
 
+// replicationRuleResponseOf is a rule as the console is answered it: never
+// its destination secret.
+func replicationRuleResponseOf(rule *replication.ReplicationRule) ReplicationRuleResponse {
+	return ReplicationRuleResponse{
+		ID:                   rule.ID,
+		TenantID:             rule.TenantID,
+		SourceBucket:         rule.SourceBucket,
+		DestinationEndpoint:  rule.DestinationEndpoint,
+		DestinationBucket:    rule.DestinationBucket,
+		DestinationAccessKey: rule.DestinationAccessKey,
+		DestinationRegion:    rule.DestinationRegion,
+		Prefix:               rule.Prefix,
+		Enabled:              rule.Enabled,
+		Priority:             rule.Priority,
+		Mode:                 rule.Mode,
+		ScheduleInterval:     rule.ScheduleInterval,
+		ConflictResolution:   rule.ConflictResolution,
+		ReplicateDeletes:     rule.ReplicateDeletes,
+		ReplicateMetadata:    rule.ReplicateMetadata,
+		CreatedAt:            rule.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:            rule.UpdatedAt.Format(time.RFC3339),
+	}
+}
+
+// refusal is what keeps the request from being a rule, "" when nothing: a
+// destination, its access key, and its secret unless the rule has one stored.
+func (req *ReplicationRuleRequest) refusal(secretStored bool) string {
+	switch {
+	case req.DestinationEndpoint == "" || req.DestinationBucket == "":
+		return "destination_endpoint and destination_bucket are required"
+	case req.DestinationAccessKey == "" || req.DestinationSecretKey == "" && !secretStored:
+		return "destination_access_key and destination_secret_key are required"
+	}
+	return ""
+}
+
+// applyTo gives rule what the request sets. A secret not sent is the one the
+// rule has: the console is never shown it, and sends none to keep it.
+func (req *ReplicationRuleRequest) applyTo(rule *replication.ReplicationRule) {
+	rule.DestinationEndpoint = req.DestinationEndpoint
+	rule.DestinationBucket = req.DestinationBucket
+	rule.DestinationAccessKey = req.DestinationAccessKey
+	if req.DestinationSecretKey != "" {
+		rule.DestinationSecretKey = req.DestinationSecretKey
+	}
+	rule.DestinationRegion = req.DestinationRegion
+	rule.Prefix = req.Prefix
+	rule.Enabled = req.Enabled
+	rule.Priority = req.Priority
+	rule.Mode = req.Mode
+	rule.ScheduleInterval = req.ScheduleInterval
+	rule.ConflictResolution = req.ConflictResolution
+	rule.ReplicateDeletes = req.ReplicateDeletes
+	rule.ReplicateMetadata = req.ReplicateMetadata
+}
+
 // ReplicationMetricsResponse represents the response for replication metrics
 type ReplicationMetricsResponse struct {
 	RuleID           string  `json:"rule_id"`
@@ -62,14 +117,6 @@ type ReplicationMetricsResponse struct {
 	BytesReplicated  int64   `json:"bytes_replicated"`
 	LastSuccess      *string `json:"last_success,omitempty"`
 	LastFailure      *string `json:"last_failure,omitempty"`
-}
-
-func replicationTenantIDFromRequest(ctx context.Context, r *http.Request, user *auth.User) string {
-	tenantID := user.TenantID
-	if queryTenantID := r.URL.Query().Get("tenantId"); queryTenantID != "" && auth.IsAdminUser(ctx) && user.TenantID == "" {
-		tenantID = queryTenantID
-	}
-	return tenantID
 }
 
 func (s *Server) handleCreateReplicationRule(w http.ResponseWriter, r *http.Request) {
@@ -88,7 +135,7 @@ func (s *Server) handleCreateReplicationRule(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	tenantID := replicationTenantIDFromRequest(ctx, r, user)
+	tenantID := consoleBucketTenant(r, user)
 
 	// Check if bucket exists
 	_, err := s.bucketManager.GetBucketInfo(ctx, tenantID, bucketName)
@@ -103,33 +150,12 @@ func (s *Server) handleCreateReplicationRule(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if req.DestinationEndpoint == "" || req.DestinationBucket == "" {
-		s.writeError(w, "destination_endpoint and destination_bucket are required", http.StatusBadRequest)
+	if msg := req.refusal(false); msg != "" {
+		s.writeError(w, msg, http.StatusBadRequest)
 		return
 	}
-
-	if req.DestinationAccessKey == "" || req.DestinationSecretKey == "" {
-		s.writeError(w, "destination_access_key and destination_secret_key are required", http.StatusBadRequest)
-		return
-	}
-
-	rule := &replication.ReplicationRule{
-		TenantID:             tenantID,
-		SourceBucket:         bucketName,
-		DestinationEndpoint:  req.DestinationEndpoint,
-		DestinationBucket:    req.DestinationBucket,
-		DestinationAccessKey: req.DestinationAccessKey,
-		DestinationSecretKey: req.DestinationSecretKey,
-		DestinationRegion:    req.DestinationRegion,
-		Prefix:               req.Prefix,
-		Enabled:              req.Enabled,
-		Priority:             req.Priority,
-		Mode:                 req.Mode,
-		ScheduleInterval:     req.ScheduleInterval,
-		ConflictResolution:   req.ConflictResolution,
-		ReplicateDeletes:     req.ReplicateDeletes,
-		ReplicateMetadata:    req.ReplicateMetadata,
-	}
+	rule := &replication.ReplicationRule{TenantID: tenantID, SourceBucket: bucketName}
+	req.applyTo(rule)
 
 	if err := s.replicationManager.CreateRule(ctx, rule); err != nil {
 		logrus.WithError(err).Error("Failed to create replication rule")
@@ -154,26 +180,7 @@ func (s *Server) handleCreateReplicationRule(w http.ResponseWriter, r *http.Requ
 		},
 	})
 
-	response := ReplicationRuleResponse{
-		ID:                   rule.ID,
-		TenantID:             rule.TenantID,
-		SourceBucket:         rule.SourceBucket,
-		DestinationEndpoint:  rule.DestinationEndpoint,
-		DestinationBucket:    rule.DestinationBucket,
-		DestinationAccessKey: rule.DestinationAccessKey,
-		DestinationSecretKey: rule.DestinationSecretKey,
-		DestinationRegion:    rule.DestinationRegion,
-		Prefix:               rule.Prefix,
-		Enabled:              rule.Enabled,
-		Priority:             rule.Priority,
-		Mode:                 rule.Mode,
-		ScheduleInterval:     rule.ScheduleInterval,
-		ConflictResolution:   rule.ConflictResolution,
-		ReplicateDeletes:     rule.ReplicateDeletes,
-		ReplicateMetadata:    rule.ReplicateMetadata,
-		CreatedAt:            rule.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-		UpdatedAt:            rule.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
-	}
+	response := replicationRuleResponseOf(rule)
 
 	s.writeCreated(w, response)
 }
@@ -196,7 +203,7 @@ func (s *Server) handleListReplicationRules(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	tenantID := replicationTenantIDFromRequest(ctx, r, user)
+	tenantID := consoleBucketTenant(r, user)
 
 	rules, err := s.replicationManager.ListRules(ctx, tenantID)
 	if err != nil {
@@ -208,26 +215,7 @@ func (s *Server) handleListReplicationRules(w http.ResponseWriter, r *http.Reque
 	var bucketRules []ReplicationRuleResponse
 	for _, rule := range rules {
 		if rule.SourceBucket == bucketName {
-			bucketRules = append(bucketRules, ReplicationRuleResponse{
-				ID:                   rule.ID,
-				TenantID:             rule.TenantID,
-				SourceBucket:         rule.SourceBucket,
-				DestinationEndpoint:  rule.DestinationEndpoint,
-				DestinationBucket:    rule.DestinationBucket,
-				DestinationAccessKey: rule.DestinationAccessKey,
-				DestinationSecretKey: rule.DestinationSecretKey,
-				DestinationRegion:    rule.DestinationRegion,
-				Prefix:               rule.Prefix,
-				Enabled:              rule.Enabled,
-				Priority:             rule.Priority,
-				Mode:                 rule.Mode,
-				ScheduleInterval:     rule.ScheduleInterval,
-				ConflictResolution:   rule.ConflictResolution,
-				ReplicateDeletes:     rule.ReplicateDeletes,
-				ReplicateMetadata:    rule.ReplicateMetadata,
-				CreatedAt:            rule.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-				UpdatedAt:            rule.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
-			})
+			bucketRules = append(bucketRules, replicationRuleResponseOf(rule))
 		}
 	}
 
@@ -247,7 +235,7 @@ func (s *Server) handleGetReplicationRule(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	tenantID := replicationTenantIDFromRequest(ctx, r, user)
+	tenantID := consoleBucketTenant(r, user)
 
 	rule, err := s.replicationManager.GetRule(ctx, ruleID)
 	if err != nil {
@@ -271,26 +259,7 @@ func (s *Server) handleGetReplicationRule(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	response := ReplicationRuleResponse{
-		ID:                   rule.ID,
-		TenantID:             rule.TenantID,
-		SourceBucket:         rule.SourceBucket,
-		DestinationEndpoint:  rule.DestinationEndpoint,
-		DestinationBucket:    rule.DestinationBucket,
-		DestinationAccessKey: rule.DestinationAccessKey,
-		DestinationSecretKey: rule.DestinationSecretKey,
-		DestinationRegion:    rule.DestinationRegion,
-		Prefix:               rule.Prefix,
-		Enabled:              rule.Enabled,
-		Priority:             rule.Priority,
-		Mode:                 rule.Mode,
-		ScheduleInterval:     rule.ScheduleInterval,
-		ConflictResolution:   rule.ConflictResolution,
-		ReplicateDeletes:     rule.ReplicateDeletes,
-		ReplicateMetadata:    rule.ReplicateMetadata,
-		CreatedAt:            rule.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-		UpdatedAt:            rule.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
-	}
+	response := replicationRuleResponseOf(rule)
 
 	s.writeJSON(w, response)
 }
@@ -306,7 +275,7 @@ func (s *Server) handleUpdateReplicationRule(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	tenantID := replicationTenantIDFromRequest(ctx, r, user)
+	tenantID := consoleBucketTenant(r, user)
 
 	existingRule, err := s.replicationManager.GetRule(ctx, ruleID)
 	if err != nil {
@@ -336,19 +305,11 @@ func (s *Server) handleUpdateReplicationRule(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	existingRule.DestinationEndpoint = req.DestinationEndpoint
-	existingRule.DestinationBucket = req.DestinationBucket
-	existingRule.DestinationAccessKey = req.DestinationAccessKey
-	existingRule.DestinationSecretKey = req.DestinationSecretKey
-	existingRule.DestinationRegion = req.DestinationRegion
-	existingRule.Prefix = req.Prefix
-	existingRule.Enabled = req.Enabled
-	existingRule.Priority = req.Priority
-	existingRule.Mode = req.Mode
-	existingRule.ScheduleInterval = req.ScheduleInterval
-	existingRule.ConflictResolution = req.ConflictResolution
-	existingRule.ReplicateDeletes = req.ReplicateDeletes
-	existingRule.ReplicateMetadata = req.ReplicateMetadata
+	if msg := req.refusal(existingRule.DestinationSecretKey != ""); msg != "" {
+		s.writeError(w, msg, http.StatusBadRequest)
+		return
+	}
+	req.applyTo(existingRule)
 
 	if err := s.replicationManager.UpdateRule(ctx, existingRule); err != nil {
 		logrus.WithError(err).Error("Failed to update replication rule")
@@ -372,26 +333,7 @@ func (s *Server) handleUpdateReplicationRule(w http.ResponseWriter, r *http.Requ
 		},
 	})
 
-	response := ReplicationRuleResponse{
-		ID:                   existingRule.ID,
-		TenantID:             existingRule.TenantID,
-		SourceBucket:         existingRule.SourceBucket,
-		DestinationEndpoint:  existingRule.DestinationEndpoint,
-		DestinationBucket:    existingRule.DestinationBucket,
-		DestinationAccessKey: existingRule.DestinationAccessKey,
-		DestinationSecretKey: existingRule.DestinationSecretKey,
-		DestinationRegion:    existingRule.DestinationRegion,
-		Prefix:               existingRule.Prefix,
-		Enabled:              existingRule.Enabled,
-		Priority:             existingRule.Priority,
-		Mode:                 existingRule.Mode,
-		ScheduleInterval:     existingRule.ScheduleInterval,
-		ConflictResolution:   existingRule.ConflictResolution,
-		ReplicateDeletes:     existingRule.ReplicateDeletes,
-		ReplicateMetadata:    existingRule.ReplicateMetadata,
-		CreatedAt:            existingRule.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-		UpdatedAt:            existingRule.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
-	}
+	response := replicationRuleResponseOf(existingRule)
 
 	s.writeJSON(w, response)
 }
@@ -407,7 +349,7 @@ func (s *Server) handleDeleteReplicationRule(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	tenantID := replicationTenantIDFromRequest(ctx, r, user)
+	tenantID := consoleBucketTenant(r, user)
 
 	existingRule, err := s.replicationManager.GetRule(ctx, ruleID)
 	if err != nil {
@@ -466,7 +408,7 @@ func (s *Server) handleGetReplicationMetrics(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	tenantID := replicationTenantIDFromRequest(ctx, r, user)
+	tenantID := consoleBucketTenant(r, user)
 
 	rule, err := s.replicationManager.GetRule(ctx, ruleID)
 	if err != nil {
@@ -531,7 +473,7 @@ func (s *Server) handleTriggerReplicationSync(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	tenantID := replicationTenantIDFromRequest(ctx, r, user)
+	tenantID := consoleBucketTenant(r, user)
 
 	// Get rule to verify tenant ownership
 	rule, err := s.replicationManager.GetRule(ctx, ruleID)
