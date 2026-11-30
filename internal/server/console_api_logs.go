@@ -136,19 +136,33 @@ func (s *Server) loggingAdmin(w http.ResponseWriter, r *http.Request) (*auth.Use
 	return user, store, true
 }
 
-// maskSecrets hides a target's secrets: its TLS key is never shown, its auth
-// token is masked.
+// maskSecrets hides a target's secrets: a TLS key and an auth token stored
+// are shown masked.
 func maskSecrets(target *logging.TargetConfig) {
-	target.TLSKey = ""
+	if target.TLSKey != "" {
+		target.TLSKey = mask
+	}
 	if target.AuthToken != "" {
 		target.AuthToken = mask
 	}
 }
 
+// targetRequest is a target config as the console sends it, and whether its
+// stored TLS key is to be removed.
+type targetRequest struct {
+	logging.TargetConfig
+	ClearTLSKey bool `json:"clear_tls_key"`
+}
+
 // withStoredSecrets gives a stored target's secrets back to a config the
-// console sends for it: a TLS key left empty or masked, an auth token masked.
-func withStoredSecrets(store *logging.TargetStore, cfg *logging.TargetConfig) {
-	keyKept := cfg.TLSKey == "" || cfg.TLSKey == mask
+// console sends for it: a TLS key left empty or masked, unless it is to be
+// removed, and an auth token masked.
+func withStoredSecrets(store *logging.TargetStore, req *targetRequest) {
+	cfg := &req.TargetConfig
+	if req.ClearTLSKey && cfg.TLSKey == mask {
+		cfg.TLSKey = ""
+	}
+	keyKept := !req.ClearTLSKey && (cfg.TLSKey == "" || cfg.TLSKey == mask)
 	tokenKept := cfg.AuthToken == mask
 	if cfg.ID == "" || !keyKept && !tokenKept {
 		return
@@ -166,13 +180,13 @@ func withStoredSecrets(store *logging.TargetStore, cfg *logging.TargetConfig) {
 }
 
 // decodeTarget reads a target config from the request.
-func (s *Server) decodeTarget(w http.ResponseWriter, r *http.Request) (*logging.TargetConfig, bool) {
-	var cfg logging.TargetConfig
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+func (s *Server) decodeTarget(w http.ResponseWriter, r *http.Request) (*targetRequest, bool) {
+	var req targetRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
 		return nil, false
 	}
-	return &cfg, true
+	return &req, true
 }
 
 // handleListLoggingTargets returns all logging targets
@@ -216,10 +230,11 @@ func (s *Server) handleCreateLoggingTarget(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	cfg, ok := s.decodeTarget(w, r)
+	req, ok := s.decodeTarget(w, r)
 	if !ok {
 		return
 	}
+	cfg := &req.TargetConfig
 	if err := store.Create(cfg); err != nil {
 		s.writeError(w, "Failed to create logging target: "+err.Error(), http.StatusBadRequest)
 		return
@@ -250,13 +265,14 @@ func (s *Server) handleUpdateLoggingTarget(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	cfg, ok := s.decodeTarget(w, r)
+	req, ok := s.decodeTarget(w, r)
 	if !ok {
 		return
 	}
 	id := mux.Vars(r)["id"]
-	cfg.ID = id
-	withStoredSecrets(store, cfg)
+	req.ID = id
+	withStoredSecrets(store, req)
+	cfg := &req.TargetConfig
 	if err := store.Update(cfg); err != nil {
 		s.writeError(w, "Failed to update logging target: "+err.Error(), http.StatusBadRequest)
 		return
@@ -330,11 +346,12 @@ func (s *Server) handleTestLoggingTargetConfig(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	cfg, ok := s.decodeTarget(w, r)
+	req, ok := s.decodeTarget(w, r)
 	if !ok {
 		return
 	}
-	withStoredSecrets(store, cfg)
+	withStoredSecrets(store, req)
+	cfg := &req.TargetConfig
 	if err := s.loggingManager.TestTargetConfig(cfg); err != nil {
 		logrus.WithError(err).WithField("target_type", cfg.Type).Error("Failed to test logging target config")
 		s.writeError(w, "Test failed: "+err.Error(), http.StatusInternalServerError)

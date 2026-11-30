@@ -1046,6 +1046,8 @@ export interface LoggingTarget {
   tls_enabled: boolean;
   tls_cert: string;
   tls_key: string;
+  // Sent on update: remove the stored TLS key.
+  clear_tls_key?: boolean;
   tls_ca: string;
   tls_skip_verify: boolean;
   filter_level: string;

@@ -65,7 +65,7 @@ func TestALoggingTargetKeepsItsSecrets(t *testing.T) {
 	require.Len(t, listed.Targets, 1)
 	shown := listed.Targets[0]
 	assert.Equal(t, "••••••••", shown.AuthToken, "masked")
-	assert.Empty(t, shown.TLSKey, "never shown")
+	assert.Equal(t, "••••••••", shown.TLSKey, "stored, never shown")
 	assert.Equal(t, shown, consoleData[target](t, call(root, s.handleGetLoggingTarget, made.ID, ""), http.StatusOK))
 
 	assert.Equal(t, http.StatusOK, call(root, s.handleTestLoggingTarget, made.ID, "").Code, "the stored target")
@@ -80,7 +80,7 @@ func TestALoggingTargetKeepsItsSecrets(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, call(root, s.handleTestLoggingTargetConfig, "", string(unsaved)).Code,
 		"a new target has no stored token to stand for")
 	assert.EqualValues(t, 1, refused.Load())
-	changedToken := &logging.TargetConfig{ID: made.ID, AuthToken: "other", TLSKey: "NEW"}
+	changedToken := &targetRequest{TargetConfig: logging.TargetConfig{ID: made.ID, AuthToken: "other", TLSKey: "NEW"}}
 	withStoredSecrets(s.loggingManager.GetTargetStore(), changedToken)
 	assert.Equal(t, "other", changedToken.AuthToken)
 	assert.Equal(t, "NEW", changedToken.TLSKey)
@@ -106,4 +106,66 @@ func TestALoggingTargetKeepsItsSecrets(t *testing.T) {
 	require.Equal(t, http.StatusOK, call(root, s.handleDeleteLoggingTarget, made.ID, "").Code)
 	assert.Equal(t, http.StatusNotFound, call(root, s.handleGetLoggingTarget, made.ID, "").Code)
 	assert.Equal(t, http.StatusNotFound, call(root, s.handleDeleteLoggingTarget, made.ID, "").Code)
+}
+
+// A client key stored is shown as stored, never its value, and stays when the
+// console sends it back masked or empty. It is removed only when the console
+// asks for it, also when it tests the target it edits.
+func TestAClientKeyIsRemovedOnlyWhenAsked(t *testing.T) {
+	s := newClusterTestNode(t)
+	root := consoleUserOf(t, s, "root", "", auth.RoleAdmin)
+	call := func(handler http.HandlerFunc, id string, body map[string]any) *httptest.ResponseRecorder {
+		t.Helper()
+		target := map[string]any{"name": "siem", "type": "syslog", "enabled": false, "protocol": "tcp+tls",
+			"host": "127.0.0.1", "port": 1, "tls_enabled": true, "tls_cert": "CERT", "format": "rfc5424", "filter_level": "info"}
+		for k, v := range body {
+			target[k] = v
+		}
+		raw, err := json.Marshal(target)
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		handler(rec, mux.SetURLVars(consoleRequestWith(root, string(raw)), map[string]string{"id": id}))
+		return rec
+	}
+	type target struct {
+		ID     string `json:"id"`
+		TLSKey string `json:"tls_key"`
+	}
+	made := consoleData[target](t, call(s.handleCreateLoggingTarget, "", map[string]any{"tls_key": "KEY"}), http.StatusCreated)
+	stored := func() string {
+		t.Helper()
+		got, err := s.loggingManager.GetTargetStore().Get(made.ID)
+		require.NoError(t, err)
+		return got.TLSKey
+	}
+	shown := func() string {
+		t.Helper()
+		return consoleData[target](t, call(s.handleGetLoggingTarget, made.ID, nil), http.StatusOK).TLSKey
+	}
+	update := func(body map[string]any) {
+		t.Helper()
+		rec := call(s.handleUpdateLoggingTarget, made.ID, body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	tested := func(body map[string]any) string {
+		t.Helper()
+		body["id"] = made.ID
+		return call(s.handleTestLoggingTargetConfig, "", body).Body.String()
+	}
+
+	assert.Equal(t, "••••••••", shown(), "stored, not its value")
+	update(map[string]any{"tls_key": "••••••••"})
+	assert.Equal(t, "KEY", stored(), "sent back masked")
+	update(map[string]any{"tls_key": ""})
+	assert.Equal(t, "KEY", stored(), "left empty")
+	assert.Contains(t, tested(map[string]any{"tls_key": "••••••••"}), "client certificate", "tested with the stored key")
+	assert.NotContains(t, tested(map[string]any{"tls_key": "••••••••", "clear_tls_key": true}), "client certificate",
+		"tested without the key it is to remove")
+	assert.Equal(t, "KEY", stored(), "a test removes nothing")
+
+	update(map[string]any{"tls_key": "••••••••", "clear_tls_key": true})
+	assert.Empty(t, stored(), "removed when asked")
+	assert.Empty(t, shown(), "none stored, none shown")
+	update(map[string]any{"tls_key": "NEW", "clear_tls_key": true})
+	assert.Equal(t, "NEW", stored(), "a new key sent with the removal is the new key")
 }

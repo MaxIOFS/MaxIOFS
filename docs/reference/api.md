@@ -684,6 +684,11 @@ session: it opens only the resource it was minted for.
 | DELETE | `/api/v1/logs/targets/{id}` | Delete a log target |
 | POST | `/api/v1/logs/targets/{id}/test` | Test a saved log target |
 
+A target's `tls_key` and `auth_token` are answered `••••••••` when stored.
+Sent back masked, they are kept. An empty `tls_key` keeps the key too; an
+empty `auth_token` removes the token. `"clear_tls_key": true` removes the key,
+on an update and on a test of an edited target.
+
 ### Identity Providers (IDP)
 
 A tenant administrator reaches its own tenant's providers and their mappings only: `403` for another's, `404` for a mapping of another provider.

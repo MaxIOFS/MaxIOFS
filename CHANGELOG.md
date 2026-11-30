@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GetBucketPolicyStatus` (`?policyStatus`): whether the bucket's policy makes it public, as AWS defines it.
 - `x-amz-expected-bucket-owner`: a request expecting another owner than the bucket's tenant or owning user is refused with `403`, as in AWS.
 - A form upload takes `${filename}` in its key, replaced by the name of the file sent, as in AWS.
+- The client key of a syslog target over TLS can be removed: **Remove key**, in the target's form, asks first and deletes it on save. The form shows when a key is stored.
 - A form upload without a policy or signature is taken where an upload without credentials is, as in AWS: a bucket policy allowing `s3:PutObject` to everyone, or a bucket ACL granting WRITE to everyone.
 
 ### Changed

@@ -61,7 +61,9 @@ must send to read `/metrics`. Without a token, `/metrics` answers `401`.
 The server's log level and format, applied at once on every node, and where
 else to send logs:
 
-- **Syslog**: host, port, protocol and tag.
+- **Syslog**: host, port, protocol and tag. Over TLS, a CA, and a client
+  certificate and key for mTLS. A key stored is not shown: **Remove key**
+  deletes it when the target is saved, and it cannot be recovered.
 - **HTTP**: a URL that receives logs in batches, with an optional token.
 - **Frontend logs**: errors of the console in users' browsers.
 

@@ -18,6 +18,9 @@ import { Modal, ConfirmModal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import type { LoggingTarget, LoggingTargetType } from '@/types';
 
+// What the server shows a stored secret as.
+const STORED_SECRET = '••••••••';
+
 const emptyTarget: Partial<LoggingTarget> = {
   name: '',
   type: 'syslog',
@@ -47,6 +50,9 @@ export default function LoggingTargets() {
   const [deleteTarget, setDeleteTarget] = useState<LoggingTarget | null>(null);
   const [testResult, setTestResult] = useState<{ id: string; success: boolean; message: string } | null>(null);
   const [formErrors, setFormErrors] = useState<string | null>(null);
+  // Whether the target edited has a client key stored, and the removal asked.
+  const [storedKey, setStoredKey] = useState(false);
+  const [confirmKeyRemoval, setConfirmKeyRemoval] = useState(false);
 
   // Fetch targets
   const { data, isLoading } = useQuery({
@@ -123,12 +129,14 @@ export default function LoggingTargets() {
 
   const handleOpenCreate = () => {
     setEditingTarget({ ...emptyTarget });
+    setStoredKey(false);
     setFormErrors(null);
     setShowModal(true);
   };
 
   const handleOpenEdit = (target: LoggingTarget) => {
     setEditingTarget({ ...target });
+    setStoredKey(target.tls_key === STORED_SECRET);
     setFormErrors(null);
     setShowModal(true);
   };
@@ -149,6 +157,15 @@ export default function LoggingTargets() {
 
   const updateField = <K extends keyof LoggingTarget>(field: K, value: LoggingTarget[K]) => {
     setEditingTarget(prev => prev ? { ...prev, [field]: value } : null);
+  };
+
+  // The stored key is removed when the target is saved; until then it can be kept.
+  const removeKey = () => {
+    setEditingTarget(prev => prev ? { ...prev, tls_key: '', clear_tls_key: true } : null);
+    setConfirmKeyRemoval(false);
+  };
+  const keepKey = () => {
+    setEditingTarget(prev => prev ? { ...prev, tls_key: STORED_SECRET, clear_tls_key: false } : null);
   };
 
   const isSaving = createMutation.isPending || updateMutation.isPending;
@@ -287,6 +304,7 @@ export default function LoggingTargets() {
         onClose={() => { setShowModal(false); setEditingTarget(null); setFormErrors(null); }}
         title={editingTarget?.id ? t('editLoggingTarget') : t('addLoggingTarget')}
         size="lg"
+        closeOnEscape={!confirmKeyRemoval}
       >
         {editingTarget && (
           <div className="space-y-5">
@@ -476,14 +494,35 @@ export default function LoggingTargets() {
                           />
                         </div>
                         <div>
-                          <label className="block text-xs font-medium text-foreground mb-1">{t('clientKey')}</label>
-                          <textarea
-                            value={editingTarget.tls_key ?? ''}
-                            onChange={e => updateField('tls_key', e.target.value)}
-                            placeholder="Optional: for mTLS"
-                            rows={2}
-                            className="w-full px-3 py-2 text-xs font-mono border border-border rounded-lg bg-card text-foreground focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                          />
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-xs font-medium text-foreground">{t('clientKey')}</label>
+                            {storedKey && !editingTarget.clear_tls_key && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmKeyRemoval(true)}
+                                className="inline-flex items-center gap-1 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                {t('removeClientKey')}
+                              </button>
+                            )}
+                          </div>
+                          {editingTarget.clear_tls_key ? (
+                            <div className="flex items-start justify-between gap-2 px-3 py-2 text-xs rounded-lg border border-red-200 dark:border-red-800/50 bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300">
+                              <span>{t('clientKeyRemovedOnSave')}</span>
+                              <button type="button" onClick={keepKey} className="font-medium underline shrink-0">
+                                {t('keepClientKey')}
+                              </button>
+                            </div>
+                          ) : (
+                            <textarea
+                              value={editingTarget.tls_key === STORED_SECRET ? '' : editingTarget.tls_key ?? ''}
+                              onChange={e => updateField('tls_key', e.target.value || (storedKey ? STORED_SECRET : ''))}
+                              placeholder={storedKey ? t('clientKeyStored') : 'Optional: for mTLS'}
+                              rows={2}
+                              className="w-full px-3 py-2 text-xs font-mono border border-border rounded-lg bg-card text-foreground focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                            />
+                          )}
                         </div>
                       </div>
                       <label className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -581,6 +620,18 @@ export default function LoggingTargets() {
           </div>
         )}
       </Modal>
+
+      {/* Client key removal */}
+      <ConfirmModal
+        isOpen={confirmKeyRemoval}
+        onClose={() => setConfirmKeyRemoval(false)}
+        onConfirm={removeKey}
+        title={t('removeClientKeyTitle')}
+        message={t('removeClientKeyMsg')}
+        confirmText={t('removeClientKey')}
+        cancelText={t('cancel')}
+        variant="danger"
+      />
 
       {/* Delete Confirm */}
       <ConfirmModal
