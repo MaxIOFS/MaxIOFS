@@ -151,21 +151,6 @@ func (p *Provider) ExchangeCode(ctx context.Context, code string) (*idp.External
 	return user, nil
 }
 
-// AuthenticateWithToken resolves the user an access token belongs to by calling
-func (p *Provider) AuthenticateWithToken(ctx context.Context, accessToken string) (*idp.ExternalUser, error) {
-	if accessToken == "" {
-		return nil, fmt.Errorf("access token is required")
-	}
-	ctx, cancel := context.WithTimeout(ctx, providerTimeout)
-	defer cancel()
-
-	client := p.oauthConfig.Client(ctx, &oauth2.Token{
-		AccessToken: accessToken,
-		TokenType:   "Bearer",
-	})
-	return p.fetchUserInfo(ctx, client)
-}
-
 // fetchUserInfo retrieves user information from the OAuth provider's userinfo endpoint
 func (p *Provider) fetchUserInfo(ctx context.Context, client *http.Client) (*idp.ExternalUser, error) {
 	if p.config.UserInfoURL == "" {
@@ -203,8 +188,12 @@ func (p *Provider) fetchUserInfo(ctx context.Context, client *http.Client) (*idp
 	if err := json.Unmarshal(body, &claims); err != nil {
 		return nil, fmt.Errorf("failed to parse userinfo response: %w", err)
 	}
+	return p.userOfClaims(claims)
+}
 
-	// Extract user fields from claims
+// userOfClaims is the user the provider's claims name, from its userinfo or
+// an ID token.
+func (p *Provider) userOfClaims(claims map[string]interface{}) (*idp.ExternalUser, error) {
 	claimEmail := p.config.ClaimEmail
 	if claimEmail == "" {
 		claimEmail = "email"

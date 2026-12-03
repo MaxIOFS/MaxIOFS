@@ -271,9 +271,12 @@ type AccessKey struct {
 
 // authManager implements the Manager interface
 type authManager struct {
-	config                    config.AuthConfig
-	jwtSecretMu               sync.RWMutex // protects config.JWTSecret for concurrent reads/writes
-	storageKey                atomic.Pointer[derivedKey]
+	config      config.AuthConfig
+	jwtSecretMu sync.RWMutex // protects config.JWTSecret for concurrent reads/writes
+	storageKey  atomic.Pointer[derivedKey]
+	// encryptionSecret is the server's encryption secret, which tokens are
+	// signed with a key of.
+	encryptionSecret          atomic.Pointer[func() string]
 	store                     *SQLiteStore
 	rateLimiter               *LoginRateLimiter
 	auditManager              *audit.Manager
@@ -424,6 +427,27 @@ func (am *authManager) SetJWTSecret(secret string) {
 	}
 }
 
+// SetEncryptionSecret gives the server's encryption secret, random and the
+// cluster's: tokens are signed with a key of it and of the JWT secret.
+func (am *authManager) SetEncryptionSecret(secret func() string) {
+	am.encryptionSecret.Store(&secret)
+}
+
+// signingKey is the key tokens are signed with. The JWT secret alone signs
+// none: every server that left jwt_secret empty shared it.
+func (am *authManager) signingKey() []byte {
+	am.jwtSecretMu.RLock()
+	jwtSecret := am.config.JWTSecret
+	am.jwtSecretMu.RUnlock()
+	secret := am.encryptionSecret.Load()
+	if secret == nil {
+		return []byte(jwtSecret)
+	}
+	mac := hmac.New(sha256.New, []byte((*secret)()))
+	mac.Write([]byte("maxiofs session tokens\x00" + jwtSecret))
+	return mac.Sum(nil)
+}
+
 // administratorWithoutAuth answers who the caller is when authentication is
 // turned off. It is a real row, not a made-up identity: everything downstream
 // reads the user back from the database — 2FA status, policies, keys — and a
@@ -543,16 +567,13 @@ func (am *authManager) parseToken(token string) (*JWTClaims, error) {
 		return nil, ErrInvalidToken
 	}
 
-	am.jwtSecretMu.RLock()
-	secret := am.config.JWTSecret
-	am.jwtSecretMu.RUnlock()
-
+	key := am.signingKey()
 	claims := &JWTClaims{}
 	if _, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (interface{}, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
-		return []byte(secret), nil
+		return key, nil
 	}); err != nil {
 		if errors.Is(err, jwt.ErrTokenExpired) {
 			return nil, ErrTokenExpired
@@ -618,10 +639,6 @@ func (am *authManager) generateSessionToken(user *User, tokenType string, ttlSec
 		return "", fmt.Errorf("user has no username")
 	}
 
-	am.jwtSecretMu.RLock()
-	secret := am.config.JWTSecret
-	am.jwtSecretMu.RUnlock()
-
 	now := time.Now()
 	claims := JWTClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
@@ -641,7 +658,7 @@ func (am *authManager) generateSessionToken(user *User, tokenType string, ttlSec
 	}
 
 	t := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return t.SignedString([]byte(secret))
+	return t.SignedString(am.signingKey())
 }
 
 // GenerateDownloadToken mints a token that fetches exactly one object.
@@ -657,10 +674,6 @@ func (am *authManager) GenerateDownloadToken(ctx context.Context, user *User, re
 	if accessKey == "" {
 		return "", fmt.Errorf("user has no username")
 	}
-
-	am.jwtSecretMu.RLock()
-	secret := am.config.JWTSecret
-	am.jwtSecretMu.RUnlock()
 
 	now := time.Now()
 	claims := JWTClaims{
@@ -681,7 +694,7 @@ func (am *authManager) GenerateDownloadToken(ctx context.Context, user *User, re
 	}
 
 	t := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return t.SignedString([]byte(secret))
+	return t.SignedString(am.signingKey())
 }
 
 // ValidateDownloadToken resolves the user a download token was minted for,

@@ -193,15 +193,16 @@ narrows it further:
 - Denials return `403 AccessDenied`; an expired session returns `403 ExpiredToken`.
 
 **Federation** (`/sts/ldap-identity`, `/sts/web-identity`) lets a headless client
-trade LDAP credentials or an OAuth access token for temporary credentials without
+trade LDAP credentials or an OpenID Connect ID token for temporary credentials without
 a console session:
 
 - **Disabled by default** (`security.sts_federation_enabled`). These endpoints
   accept credentials without a session, so enabling them is an explicit admin
   decision, not a side effect of configuring an identity provider.
-- Authentication is delegated: LDAP binds against the directory, and an OAuth
-  token is validated by the provider's own userinfo endpoint, so revoked and
-  expired tokens fail.
+- Authentication is delegated: LDAP binds against the directory, and an ID
+  token is checked against the provider's keys (its Issuer URL), its audience
+  (the provider's Client ID) and its expiry. A token issued for another
+  application, or an access token, is refused.
 - The caller still needs `keys:manage_own` and an active, unlocked account. Note
   it does **not** need `console:access` — the credentials grant S3 access only.
 - Rate-limited per IP on the console login budget, and every attempt (success or

@@ -480,8 +480,8 @@ func TestAnInactiveProviderSignsNobodyIn(t *testing.T) {
 		_, external := mgr.AuthenticateExternal(ctx, id, "user", "password")
 		_, authURL := mgr.GetOAuthAuthURL(ctx, id, "state", "")
 		_, callback := mgr.HandleOAuthCallback(ctx, id, "code")
-		_, token := mgr.AuthenticateWithAccessToken(ctx, id, "token")
-		return map[string]error{"password": external, "auth URL": authURL, "callback": callback, "access token": token}
+		_, token := mgr.AuthenticateWithIDToken(ctx, id, "token")
+		return map[string]error{"password": external, "auth URL": authURL, "callback": callback, "ID token": token}
 	}
 
 	for _, status := range []string{StatusInactive, StatusTesting, StatusActive} {

@@ -15,7 +15,7 @@ import (
 func providerAt(url string) *Provider {
 	return NewProvider(&idp.OAuth2Config{
 		ClientID: "client", ClientSecret: "secret", RedirectURI: "http://localhost/callback",
-		AuthURL: url + "/auth", TokenURL: url + "/token", UserInfoURL: url + "/userinfo",
+		AuthURL: url + "/auth", TokenURL: url + "/token", UserInfoURL: url + "/userinfo", Issuer: url,
 	})
 }
 
@@ -56,7 +56,7 @@ func TestAnUnansweringProviderIsUnavailableInTime(t *testing.T) {
 		started := time.Now()
 		_, err := p.ExchangeCode(ctx, "code")
 		assert.ErrorIs(t, err, idp.ErrUnavailable, name)
-		_, err = p.AuthenticateWithToken(ctx, "token")
+		_, err = p.AuthenticateWithIDToken(ctx, "token")
 		assert.ErrorIs(t, err, idp.ErrUnavailable, name)
 		assert.Less(t, time.Since(started), 5*time.Second, name)
 	}

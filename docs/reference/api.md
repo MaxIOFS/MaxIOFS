@@ -310,7 +310,7 @@ expire automatically, so applications never need to hold permanent keys.
 | GET | `/api/v1/sts/sessions` | List own active sessions (`?all=true` — global admin: everyone's) |
 | DELETE | `/api/v1/sts/sessions/{keyId}` | Revoke a session (own; global admins: any) |
 | POST | `/api/v1/sts/ldap-identity` | Exchange LDAP credentials for temporary credentials (no JWT) |
-| POST | `/api/v1/sts/web-identity` | Exchange an OAuth access token for temporary credentials (no JWT) |
+| POST | `/api/v1/sts/web-identity` | Exchange an OpenID Connect ID token for temporary credentials (no JWT) |
 
 **Request** (body optional — omit for the default duration):
 
@@ -379,8 +379,9 @@ Suspending or deleting the user invalidates every session of theirs immediately.
 
 The two endpoints below need **no console session**: they authenticate the caller
 against an identity provider directly, so an application holding LDAP credentials
-or an OAuth access token can obtain S3 credentials without anyone creating
-permanent keys for it.
+or an OpenID Connect ID token can obtain S3 credentials without anyone creating
+permanent keys for it. The ID token must be issued for the provider's Client ID,
+and the provider needs its Issuer URL set.
 
 They are **disabled by default**. Set `security.sts_federation_enabled` to `true`
 first (Settings → Security); until then they answer `403`.
@@ -391,7 +392,7 @@ POST /api/v1/sts/ldap-identity
   "durationSeconds": 3600, "sessionPolicy": { } }
 
 POST /api/v1/sts/web-identity
-{ "providerId": "idp-…", "token": "<OAuth access token>",
+{ "providerId": "idp-…", "token": "<OpenID Connect ID token>",
   "durationSeconds": 3600, "sessionPolicy": { } }
 ```
 

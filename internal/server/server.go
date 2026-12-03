@@ -254,6 +254,7 @@ func New(cfg *config.Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	authManager.(interface{ SetEncryptionSecret(func() string) }).SetEncryptionSecret(encSecret.Current)
 
 	objectManager := object.NewManager(storageBackend, metadataStore, cfg.Storage, object.WithKEKProvider(kekStore), object.WithDataDir(cfg.DataDir))
 

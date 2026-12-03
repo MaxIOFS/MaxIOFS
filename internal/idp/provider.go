@@ -103,9 +103,10 @@ type Provider interface {
 	ExchangeCode(ctx context.Context, code string) (*ExternalUser, error)
 }
 
-// TokenAuthenticator is implemented by providers that can identify a user from
-type TokenAuthenticator interface {
-	AuthenticateWithToken(ctx context.Context, accessToken string) (*ExternalUser, error)
+// IDTokenAuthenticator is implemented by providers that identify a user from
+// an ID token they issued for this client.
+type IDTokenAuthenticator interface {
+	AuthenticateWithIDToken(ctx context.Context, idToken string) (*ExternalUser, error)
 }
 
 // ProviderFactory creates a Provider from an IdentityProvider config

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/rand"
 	"fmt"
 	"net/url"
 	"os"
@@ -275,12 +276,13 @@ func validate(cfg *Config) error {
 	return nil
 }
 
+// generateRandomString is a random string of length letters and digits.
 func generateRandomString(length int) string {
-	// Simple random string generation for JWT secret
 	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	b := make([]byte, length)
+	_, _ = rand.Read(b) // never fails: it crashes the program instead
 	for i := range b {
-		b[i] = charset[i%len(charset)]
+		b[i] = charset[int(b[i])%len(charset)]
 	}
 	return string(b)
 }

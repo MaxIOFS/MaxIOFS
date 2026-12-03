@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- Web identity federation (`/sts/web-identity`, `AssumeRoleWithWebIdentity`) took any access token the provider's userinfo answered, one issued for another application too: it takes only an ID token issued for the provider's Client ID, checked against its keys, as AWS does. The provider needs its Issuer URL set.
+- With `jwt_secret` empty, the default, every server signed console sessions with the same secret, so anyone could forge an administrator's: they are signed with a key of the server's own random encryption secret. Sessions from before end; sign in again.
+- A tenant administrator's edit of an identity provider moved it out of its tenant, to global when the console sent it: a provider stays in its tenant, and only a global administrator moves it.
 - A multipart completion that failed after its keep-alive started gave an internal error's detail, such as a server path, in the body: it answers as every internal error does, and the detail stays in the log.
 - A form upload whose `success_action_redirect` was not an http or https URL answered `400` after the object was written: it is refused before anything is written.
 - `CopyObject` from a source version that is not there answered `NoSuchKey`: it answers `NoSuchVersion`, as AWS and `UploadPartCopy` do.

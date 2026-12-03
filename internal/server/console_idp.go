@@ -218,6 +218,11 @@ func (s *Server) handleUpdateIDP(w http.ResponseWriter, r *http.Request) {
 	updated.ID = providerID
 	updated.CreatedBy = existing.CreatedBy
 	updated.CreatedAt = existing.CreatedAt
+	// A tenant administrator's edit keeps the provider in its tenant; a global
+	// administrator's puts it where the body says.
+	if !s.isGlobalAdmin(user) {
+		updated.TenantID = existing.TenantID
+	}
 
 	if updated.Config.LDAP != nil && updated.Config.LDAP.BindPassword == "********" {
 		if existing.Config.LDAP != nil {

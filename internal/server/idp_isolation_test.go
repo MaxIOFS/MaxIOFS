@@ -26,12 +26,19 @@ func (n *ssoNode) through(provider string) *ssoNode {
 // gives the same user as n's, of tenant and with mappings (group to role); it
 // gives the provider's ID.
 func (n *ssoNode) addProvider(t *testing.T, tenant string, mappings map[string]string) string {
+	id, _ := n.addProviderOf(t, tenant, mappings)
+	return id
+}
+
+// addProviderOf is addProvider that gives the provider's issuer too.
+func (n *ssoNode) addProviderOf(t *testing.T, tenant string, mappings map[string]string) (string, *testIssuer) {
 	t.Helper()
 	ctx := context.Background()
 	if tenant != "" {
 		require.NoError(t, n.server.authManager.CreateTenant(ctx, &auth.Tenant{ID: tenant, Name: tenant, Status: "active"}))
 	}
-	u := startTestIssuer(t).server.URL
+	issuer := startTestIssuer(t)
+	u := issuer.server.URL
 	provider := &idp.IdentityProvider{Name: "Other", Type: idp.TypeOAuth2, Status: idp.StatusActive, TenantID: tenant,
 		Config: idp.ProviderConfig{OAuth2: &idp.OAuth2Config{Preset: "custom", ClientID: "maxiofs", ClientSecret: "secret",
 			AuthURL: u + "/auth", TokenURL: u + "/token", UserInfoURL: u + "/userinfo", RedirectURI: "http://localhost/callback",
@@ -40,7 +47,7 @@ func (n *ssoNode) addProvider(t *testing.T, tenant string, mappings map[string]s
 	for group, role := range mappings {
 		require.NoError(t, n.server.idpManager.CreateGroupMapping(ctx, &idp.GroupMapping{ProviderID: provider.ID, ExternalGroup: group, Role: role}))
 	}
-	return provider.ID
+	return provider.ID, issuer
 }
 
 // An email is one user's, signed in by that user's provider only: another
@@ -51,14 +58,15 @@ func TestAnEmailSignsInThroughItsOwnProviderOnly(t *testing.T) {
 	_, failure := n.signIn(t)
 	require.Empty(t, failure)
 
-	other := n.addProvider(t, "tenant-b", map[string]string{"admins": auth.RoleAdmin})
+	other, otherIssuer := n.addProviderOf(t, "tenant-b", map[string]string{"admins": auth.RoleAdmin})
 	tokens, failure := n.through(other).signIn(t)
 	assert.Nil(t, tokens)
 	assert.Equal(t, "email_conflict", failure)
 
-	_, err := n.server.resolveWebIdentity(ctx, httptest.NewRequest("POST", "/", nil), other, "at")
+	_, err := n.server.resolveWebIdentity(ctx, httptest.NewRequest("POST", "/", nil), other, otherIssuer.idToken(t, nil))
 	var denied *federationDenied
-	assert.ErrorAs(t, err, &denied)
+	require.ErrorAs(t, err, &denied)
+	assert.Equal(t, "email_conflict", denied.Error(), "refused for the email, not the token")
 
 	alice, err := n.server.authManager.GetUserByUsername(ctx, "alice@example.org")
 	require.NoError(t, err)
@@ -74,7 +82,7 @@ func TestAnUnverifiedEmailSignsNobodyIn(t *testing.T) {
 	_, failure := n.signIn(t)
 	assert.Equal(t, "email_not_verified", failure)
 
-	_, err := n.server.resolveWebIdentity(context.Background(), httptest.NewRequest("POST", "/", nil), n.provider, "at")
+	_, err := n.server.resolveWebIdentity(context.Background(), httptest.NewRequest("POST", "/", nil), n.provider, n.issuer.idToken(t, nil))
 	var denied *federationDenied
 	require.ErrorAs(t, err, &denied)
 	assert.Equal(t, "the identity provider did not verify the email", denied.Error(), "the audit's reason")
@@ -279,4 +287,53 @@ func TestASyncGivesUsersOfTheProvidersTenant(t *testing.T) {
 			assert.Error(t, err, "the email belongs to another user")
 		})
 	}
+}
+
+// An edit keeps a tenant's provider in its tenant: a tenant administrator's,
+// whatever tenant its body names or none, as the console sends it. A global
+// administrator moves a provider, as the console lets it.
+func TestAnEditedProviderStaysInItsTenant(t *testing.T) {
+	server := getSharedServer()
+	ctx := context.Background()
+	for _, tenant := range []string{"tenant-edit-a", "tenant-edit-b"} {
+		require.NoError(t, server.authManager.CreateTenant(ctx, &auth.Tenant{ID: tenant, Name: tenant, Status: "active"}))
+	}
+	provider := &idp.IdentityProvider{Name: "LDAP a", Type: idp.TypeLDAP, Status: idp.StatusActive, TenantID: "tenant-edit-a",
+		Config: idp.ProviderConfig{LDAP: &idp.LDAPConfig{Host: "127.0.0.1", Port: 1, BaseDN: "dc=example,dc=org", Security: "none"}}}
+	require.NoError(t, server.idpManager.CreateProvider(ctx, provider))
+	t.Cleanup(func() { _ = server.idpManager.DeleteProvider(ctx, provider.ID) })
+
+	edit := func(callerTenant string, body map[string]interface{}) int {
+		raw, err := json.Marshal(body)
+		require.NoError(t, err)
+		req := createAuthenticatedRequest("PUT", "/", strings.NewReader(string(raw)), callerTenant, "admin-"+callerTenant, true)
+		req = mux.SetURLVars(req, map[string]string{"id": provider.ID})
+		rr := httptest.NewRecorder()
+		server.handleUpdateIDP(rr, req)
+		return rr.Code
+	}
+	bodyNaming := func(tenant *string) map[string]interface{} {
+		body := map[string]interface{}{"name": "LDAP a, edited", "type": "ldap", "status": "active",
+			"config": map[string]interface{}{"ldap": map[string]interface{}{"host": "127.0.0.1", "port": 1, "base_dn": "dc=example,dc=org"}}}
+		if tenant != nil {
+			body["tenantId"] = *tenant
+		}
+		return body
+	}
+	tenantOf := func() string {
+		stored, err := server.idpManager.GetProvider(ctx, provider.ID)
+		require.NoError(t, err)
+		return stored.TenantID
+	}
+	global, other := "", "tenant-edit-b"
+
+	require.Equal(t, http.StatusOK, edit("tenant-edit-a", bodyNaming(nil)), "as the console sends it")
+	assert.Equal(t, "tenant-edit-a", tenantOf())
+	require.Equal(t, http.StatusOK, edit("tenant-edit-a", bodyNaming(&global)))
+	assert.Equal(t, "tenant-edit-a", tenantOf(), "not made global")
+	require.Equal(t, http.StatusOK, edit("tenant-edit-a", bodyNaming(&other)))
+	assert.Equal(t, "tenant-edit-a", tenantOf(), "not moved to another tenant")
+
+	require.Equal(t, http.StatusOK, edit("", bodyNaming(&other)))
+	assert.Equal(t, "tenant-edit-b", tenantOf(), "a global administrator moves it")
 }

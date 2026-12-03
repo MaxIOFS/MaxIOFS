@@ -94,13 +94,30 @@ func startTestIssuer(t *testing.T) *testIssuer {
 		}
 	})
 	routes.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
-		claims := map[string]any{"sub": "sub-alice", "email": "alice@example.org", "name": "Alice", "groups": f.groups}
-		if verified := f.emailVerified.Load(); verified != nil {
-			claims["email_verified"] = verified
-		}
-		reply(w, http.StatusOK, claims)
+		reply(w, http.StatusOK, f.userClaims())
 	})
 	return f
+}
+
+// userClaims are the claims the issuer gives of its user, in userinfo and in
+// an ID token.
+func (f *testIssuer) userClaims() map[string]any {
+	claims := map[string]any{"sub": "sub-alice", "email": "alice@example.org", "name": "Alice", "groups": f.groups}
+	if verified := f.emailVerified.Load(); verified != nil {
+		claims["email_verified"] = verified
+	}
+	return claims
+}
+
+// idToken is an ID token of the issuer's user for the client maxiofs, good
+// for an hour, with overrides over its claims.
+func (f *testIssuer) idToken(t *testing.T, overrides map[string]any) string {
+	claims := f.userClaims()
+	claims["exp"] = time.Now().Add(time.Hour).Unix()
+	for k, v := range overrides {
+		claims[k] = v
+	}
+	return f.sign(t, claims)
 }
 
 // refreshes counts the refreshes the issuer was asked for.

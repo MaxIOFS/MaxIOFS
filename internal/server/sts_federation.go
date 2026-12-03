@@ -113,13 +113,11 @@ func (s *Server) resolveLDAPIdentity(ctx context.Context, providerID, username, 
 	return user, nil
 }
 
-// resolveWebIdentity validates an OAuth access token against a provider and
-// returns the local user it maps to, provisioning through group mappings the
-// same way the browser callback does.
+// resolveWebIdentity validates an ID token the provider issued for this client
+// and returns the local user it maps to, provisioning through group mappings
+// the same way the browser callback does.
 func (s *Server) resolveWebIdentity(ctx context.Context, r *http.Request, providerID, token string) (*auth.User, error) {
-	// The provider's userinfo endpoint validates the token for us: expired,
-	// revoked and forged tokens are all rejected there.
-	externalUser, err := s.idpManager.AuthenticateWithAccessToken(ctx, providerID, token)
+	externalUser, err := s.idpManager.AuthenticateWithIDToken(ctx, providerID, token)
 	if errors.Is(err, idp.ErrUnavailable) {
 		return nil, err
 	}
@@ -130,7 +128,7 @@ func (s *Server) resolveWebIdentity(ctx context.Context, r *http.Request, provid
 		logrus.WithFields(logrus.Fields{
 			"provider_id": providerID,
 			"error":       err.Error(),
-		}).Warn("STS federation: access token rejected by provider")
+		}).Warn("STS federation: ID token refused")
 		return nil, &federationDenied{"token rejected by the identity provider"}
 	}
 	if externalUser.Email == "" {
@@ -157,8 +155,8 @@ func (s *Server) resolveWebIdentity(ctx context.Context, r *http.Request, provid
 	return user, nil
 }
 
-// handleSTSWebIdentity exchanges an OAuth access token for temporary S3
-// credentials. POST /api/v1/sts/web-identity
+// handleSTSWebIdentity exchanges an ID token of an OAuth provider for
+// temporary S3 credentials. POST /api/v1/sts/web-identity
 func (s *Server) handleSTSWebIdentity(w http.ResponseWriter, r *http.Request) {
 	req, ok := s.beginSTSFederation(w, r, "oauth")
 	if !ok {

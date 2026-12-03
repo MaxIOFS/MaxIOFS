@@ -68,6 +68,31 @@ func (p *Provider) idTokenGrant(ctx context.Context, token *oauth2.Token) (subje
 	return idToken.Subject, claims.Sid, nil
 }
 
+// AuthenticateWithIDToken resolves the user of an ID token the provider issued
+// for this client, checked against the issuer's keys, its audience and its
+// expiry, as AWS takes a web identity. An access token does not say which
+// client it was issued for, so none is taken.
+func (p *Provider) AuthenticateWithIDToken(ctx context.Context, raw string) (*idp.ExternalUser, error) {
+	provider, err := p.discovery()
+	if err != nil {
+		return nil, err
+	}
+	if provider == nil {
+		return nil, fmt.Errorf("the provider has no issuer: an ID token needs one to be checked")
+	}
+	ctx, cancel := context.WithTimeout(ctx, providerTimeout)
+	defer cancel()
+	idToken, err := provider.Verifier(&oidc.Config{ClientID: p.config.ClientID}).Verify(ctx, raw)
+	if err != nil {
+		return nil, fmt.Errorf("the ID token does not verify: %w", err)
+	}
+	var claims map[string]interface{}
+	if err := idToken.Claims(&claims); err != nil {
+		return nil, fmt.Errorf("failed to read the ID token's claims: %w", err)
+	}
+	return p.userOfClaims(claims)
+}
+
 // VerifyLogoutToken checks a back-channel logout token as the standard says:
 // signed by the issuer for this client, with the logout event, an ID not seen
 // before, recent, without a nonce, naming a subject or a session.

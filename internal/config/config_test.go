@@ -150,6 +150,10 @@ func TestGenerateRandomString(t *testing.T) {
 	result2 := generateRandomString(64)
 	assert.NotEmpty(t, result2)
 	assert.Len(t, result2, 64)
+
+	// It is random: no two servers share it, nor two calls.
+	assert.NotEqual(t, result, generateRandomString(32))
+	assert.NotEqual(t, "abcdefghijklmnopqrstuvwxyzABCDEF", result)
 }
 
 // Test validate() function

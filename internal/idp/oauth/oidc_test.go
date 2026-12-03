@@ -204,7 +204,8 @@ func TestAnUnverifiedEmailSignsNobodyIn(t *testing.T) {
 	for verified, refused := range map[any]bool{false: true, "false": true, true: false, "true": false} {
 		f.emailVerified.Store(&verified)
 		_, err := f.provider().ExchangeCode(ctx, "good")
-		_, viaToken := f.provider().AuthenticateWithToken(ctx, "at-1")
+		_, viaToken := f.provider().AuthenticateWithIDToken(ctx, f.sign(t, f.key, map[string]any{"aud": fakeClientID,
+			"sub": "sub-1", "email": "alice@example.org", "email_verified": verified, "exp": time.Now().Add(time.Hour).Unix()}))
 		if refused {
 			assert.ErrorIs(t, err, idp.ErrEmailNotVerified, "%v", verified)
 			assert.ErrorIs(t, viaToken, idp.ErrEmailNotVerified, "%v", verified)

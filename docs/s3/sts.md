@@ -94,8 +94,10 @@ ignored.
 
 ## Federation
 
-A script can trade LDAP credentials or an OAuth access token for temporary
-credentials, without a console session. It is **off by default**; turn on
+A script can trade LDAP credentials or an OpenID Connect ID token for
+temporary credentials, without a console session. The ID token must be issued
+for the provider's Client ID, and the provider needs its **Issuer URL** set:
+its keys check the token. An access token is refused. It is **off by default**; turn on
 `security.sts_federation_enabled` in **Settings → Security**.
 
 ```bash
@@ -104,10 +106,10 @@ curl -s -X POST https://console.example.com/api/v1/sts/ldap-identity \
   -H 'Content-Type: application/json' \
   -d '{"providerId":"<provider id>","username":"jdoe","password":"...","durationSeconds":3600}'
 
-# OAuth: an access token of a configured provider
+# OAuth: an ID token of a configured provider, issued for its Client ID
 curl -s -X POST https://console.example.com/api/v1/sts/web-identity \
   -H 'Content-Type: application/json' \
-  -d '{"providerId":"<provider id>","token":"<access token>","durationSeconds":3600}'
+  -d '{"providerId":"<provider id>","token":"<ID token>","durationSeconds":3600}'
 ```
 
 The provider ID is shown in **Users → Identity Providers**. An optional

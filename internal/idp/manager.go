@@ -349,21 +349,21 @@ func (m *Manager) VerifyLogoutToken(ctx context.Context, providerID, token strin
 	return verifier.VerifyLogoutToken(ctx, token)
 }
 
-// AuthenticateWithAccessToken resolves the external user an access token belongs
-// to. Only providers implementing TokenAuthenticator (OAuth2) support this;
-// anything else is an error rather than a silent success.
-func (m *Manager) AuthenticateWithAccessToken(ctx context.Context, providerID, accessToken string) (*ExternalUser, error) {
+// AuthenticateWithIDToken resolves the external user of an ID token the
+// provider issued for this client. Only OAuth2 providers take one; anything
+// else is an error rather than a silent success.
+func (m *Manager) AuthenticateWithIDToken(ctx context.Context, providerID, idToken string) (*ExternalUser, error) {
 	provider, err := m.signInProvider(providerID)
 	if err != nil {
 		return nil, err
 	}
 
-	authenticator, ok := provider.(TokenAuthenticator)
+	authenticator, ok := provider.(IDTokenAuthenticator)
 	if !ok {
 		return nil, fmt.Errorf("provider %s does not support token authentication", providerID)
 	}
 
-	return authenticator.AuthenticateWithToken(ctx, accessToken)
+	return authenticator.AuthenticateWithIDToken(ctx, idToken)
 }
 
 // CreateGroupMapping creates a new group mapping

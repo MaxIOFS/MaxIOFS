@@ -44,7 +44,7 @@ func TestSTSFederationFollowsTheProvidersGroups(t *testing.T) {
 		require.Empty(t, failure)
 		ctx := context.Background()
 		resolve := func() (*auth.User, error) {
-			return n.server.resolveWebIdentity(ctx, httptest.NewRequest("POST", "/", nil), n.provider, "at")
+			return n.server.resolveWebIdentity(ctx, httptest.NewRequest("POST", "/", nil), n.provider, n.issuer.idToken(t, nil))
 		}
 
 		user, err := resolve()
