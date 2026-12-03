@@ -689,16 +689,13 @@ type postPolicy struct {
 // It validates the POST policy signature and stores the uploaded object.
 // Compatible with both AWS Signature V4 (x-amz-*) and V2 (AWSAccessKeyId) forms.
 func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
+	bucketName := mux.Vars(r)["bucket"]
 	// The form carries the file and is read whole before it is checked: the
 	// tenant's bandwidth cap paces the body, as it paces a PUT's.
 	r.Body = struct {
 		io.Reader
 		io.Closer
 	}{bandwidth.ThrottleReader(r.Context(), r.Body, h.tenantBandwidthLimiter(r.Context(), r, bucketName)), r.Body}
-
 	form, err := h.readPostForm(r)
 	defer form.close()
 	if err != nil {
@@ -716,62 +713,22 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 	if keys := form.Value["key"]; len(keys) > 0 && form.fileName != "" {
 		keys[0] = strings.ReplaceAll(keys[0], "${filename}", form.fileName)
 	}
-
 	// A form without a policy or credentials is anonymous, as in AWS: the
 	// bucket's policy and ACL decide it as they decide a PUT without
 	// credentials.
 	anonymous := anonymousPostForm(form.Value)
-	var conditions []json.RawMessage
-	if !anonymous {
-		var ok bool
-		if r, conditions, ok = h.signedPostForm(w, r, bucketName, field); !ok {
-			return
-		}
+	r, minLen, maxLen, ok := h.postFormPolicy(w, r, bucketName, form, field, anonymous)
+	if !ok || !h.postFormFile(w, r, bucketName, form, minLen, maxLen) {
+		return
 	}
-
-	// Validate policy conditions against the form fields.
 	objectKey := field("key")
-	contentType := field("Content-Type")
-	fields := make(map[string]string, len(form.Value))
-	for name, values := range form.Value {
-		if len(values) > 0 {
-			fields[strings.ToLower(name)] = values[0]
-		}
-	}
-	minLen, maxLen := int64(0), int64(1<<63-1)
-	if !anonymous {
-		if minLen, maxLen, err = checkPostPolicy(conditions, bucketName, fields); err != nil {
-			h.writeError(w, "AccessDenied", "Invalid according to Policy: "+err.Error(), bucketName, r)
-			return
-		}
-	}
-
-	if form.file == nil {
-		h.writeError(w, "MalformedPOSTRequest", "Missing file field in multipart form", bucketName, r)
+	// Refused before anything is written: the caller is told the upload failed.
+	redirect := field("success_action_redirect")
+	if redirect != "" && !strings.HasPrefix(redirect, "http://") && !strings.HasPrefix(redirect, "https://") {
+		h.writeError(w, "InvalidArgument", "success_action_redirect must be an http or https URL", bucketName, r)
 		return
 	}
-
-	// Validate content length range.
-	fileSize := form.size
-	if fileSize < minLen || fileSize > maxLen {
-		h.writeError(w, "EntityTooSmall", fmt.Sprintf("File size %d is outside the allowed range [%d, %d]", fileSize, minLen, maxLen), bucketName, r)
-		return
-	}
-	src := form.file
-
-	// Build synthetic headers for PutObject (mirrors what an actual PUT request would carry).
-	syntheticHeaders := http.Header{}
-	if contentType != "" {
-		syntheticHeaders.Set("Content-Type", contentType)
-	}
-	syntheticHeaders.Set("Content-Length", strconv.FormatInt(fileSize, 10))
-	// Forward any x-amz-meta-* fields from the form.
-	for k, vs := range form.Value {
-		if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") && len(vs) > 0 {
-			syntheticHeaders.Set(k, vs[0])
-		}
-	}
-
+	headers := postFormHeaders(form, field("Content-Type"))
 	user, userExists := auth.GetUserFromContext(r.Context())
 	userExists = userExists && user != nil
 	if (!anonymous && !userExists) ||
@@ -779,25 +736,13 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
 		return
 	}
-
-	if h.writeHeadersRefused(w, r, objectKey, syntheticHeaders, true) {
+	if h.writeHeadersRefused(w, r, objectKey, headers, true) {
 		return
 	}
-	// The form's acl is the x-amz-acl of a PUT: held to the bucket's Object
-	// Ownership and Block Public Access, and set on the object.
-	cannedACL := field("acl")
-	if cannedACL != "" && !acl.IsValidCannedACL(cannedACL) {
-		h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, objectKey, r)
+	cannedACL, ok := h.postFormACL(w, r, bucketName, objectKey, field("acl"))
+	if !ok {
 		return
 	}
-	r.Header.Del("x-amz-acl")
-	if cannedACL != "" {
-		r.Header.Set("x-amz-acl", cannedACL)
-	}
-	if !h.requireACLHeaderAllowed(w, r, bucketName, objectKey) {
-		return
-	}
-
 	// SSE-C comes in form fields, read as the headers of a PUT are.
 	for name, values := range form.Value {
 		switch lower := strings.ToLower(name); lower {
@@ -811,11 +756,8 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	// Determine bucket path including tenant.
 	bucketPath := h.getBucketPath(r, bucketName)
-
-	result, err := h.objectManager.PutObject(object.WithWriteKey(r.Context(), customerKey), bucketPath, objectKey, src, syntheticHeaders)
+	result, err := h.objectManager.PutObject(object.WithWriteKey(r.Context(), customerKey), bucketPath, objectKey, form.file, headers)
 	if err != nil {
 		logrus.WithError(err).WithFields(logrus.Fields{"bucket": bucketName, "key": objectKey}).Error("POST presigned: PutObject failed")
 		h.writeObjectWriteError(w, r, err, bucketName, objectKey)
@@ -824,35 +766,96 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 	if cannedACL != "" {
 		h.applyObjectCannedACLHeader(r.Context(), bucketPath, objectKey, cannedACL)
 	}
+	h.answerPostForm(w, r, bucketName, objectKey, QuoteETag(result.ETag), redirect, field("success_action_status"))
+}
 
-	// Check for success_action_redirect.
-	if redirect := field("success_action_redirect"); redirect != "" {
-		if !strings.HasPrefix(redirect, "http://") && !strings.HasPrefix(redirect, "https://") {
-			h.writeError(w, "InvalidArgument", "success_action_redirect must be an http or https URL", bucketName, r)
-			return
+// postFormPolicy checks a signed form's signature and holds its fields to its
+// policy; an anonymous form has neither. It gives r as of the signer and the
+// sizes the policy allows; false when it answered the request.
+func (h *Handler) postFormPolicy(w http.ResponseWriter, r *http.Request, bucketName string, form *postForm,
+	field func(string) string, anonymous bool) (*http.Request, int64, int64, bool) {
+	if anonymous {
+		return r, 0, 1<<63 - 1, true
+	}
+	r, conditions, ok := h.signedPostForm(w, r, bucketName, field)
+	if !ok {
+		return r, 0, 0, false
+	}
+	fields := make(map[string]string, len(form.Value))
+	for name, values := range form.Value {
+		if len(values) > 0 {
+			fields[strings.ToLower(name)] = values[0]
 		}
+	}
+	minLen, maxLen, err := checkPostPolicy(conditions, bucketName, fields)
+	if err != nil {
+		h.writeError(w, "AccessDenied", "Invalid according to Policy: "+err.Error(), bucketName, r)
+		return r, 0, 0, false
+	}
+	return r, minLen, maxLen, true
+}
+
+// postFormFile checks the form has a file of a size its policy allows; it
+// answers the request when not.
+func (h *Handler) postFormFile(w http.ResponseWriter, r *http.Request, bucketName string, form *postForm, minLen, maxLen int64) bool {
+	if form.file == nil {
+		h.writeError(w, "MalformedPOSTRequest", "Missing file field in multipart form", bucketName, r)
+		return false
+	}
+	if form.size < minLen || form.size > maxLen {
+		h.writeError(w, "EntityTooSmall", fmt.Sprintf("File size %d is outside the allowed range [%d, %d]", form.size, minLen, maxLen), bucketName, r)
+		return false
+	}
+	return true
+}
+
+// postFormHeaders are the headers the form's object is written with, as a
+// PUT carries them: its content type and length, and its x-amz-meta-* fields.
+func postFormHeaders(form *postForm, contentType string) http.Header {
+	headers := http.Header{}
+	if contentType != "" {
+		headers.Set("Content-Type", contentType)
+	}
+	headers.Set("Content-Length", strconv.FormatInt(form.size, 10))
+	for k, vs := range form.Value {
+		if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") && len(vs) > 0 {
+			headers.Set(k, vs[0])
+		}
+	}
+	return headers
+}
+
+// postFormACL is the form's acl, the x-amz-acl of a PUT: held to the bucket's
+// Object Ownership and Block Public Access. It answers a refusal itself.
+func (h *Handler) postFormACL(w http.ResponseWriter, r *http.Request, bucketName, objectKey, cannedACL string) (string, bool) {
+	if cannedACL != "" && !acl.IsValidCannedACL(cannedACL) {
+		h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, objectKey, r)
+		return "", false
+	}
+	r.Header.Del("x-amz-acl")
+	if cannedACL != "" {
+		r.Header.Set("x-amz-acl", cannedACL)
+	}
+	return cannedACL, h.requireACLHeaderAllowed(w, r, bucketName, objectKey)
+}
+
+// answerPostForm answers a form written: a redirect when it asks for one,
+// else success_action_status, 200, 201 with the S3 document, or 204.
+func (h *Handler) answerPostForm(w http.ResponseWriter, r *http.Request, bucketName, objectKey, etag, redirect, status string) {
+	if redirect != "" {
 		sep := "?"
 		if strings.Contains(redirect, "?") {
 			sep = "&"
 		}
 		http.Redirect(w, r, fmt.Sprintf("%s%sbucket=%s&key=%s&etag=%s",
-			redirect, sep, url.QueryEscape(bucketName), url.QueryEscape(objectKey), url.QueryEscape(QuoteETag(result.ETag))), http.StatusSeeOther)
+			redirect, sep, url.QueryEscape(bucketName), url.QueryEscape(objectKey), url.QueryEscape(etag)), http.StatusSeeOther)
 		return
 	}
-
-	// success_action_status controls the response code (200, 201, or default 204).
-	statusCode := http.StatusNoContent
-	if sas := field("success_action_status"); sas != "" {
-		switch sas {
-		case "200":
-			statusCode = http.StatusOK
-		case "201":
-			statusCode = http.StatusCreated
-		}
-	}
-
-	if statusCode == http.StatusCreated {
-		// Return XML body per S3 spec for 201.
+	w.Header().Set("ETag", etag)
+	switch status {
+	case "200":
+		w.WriteHeader(http.StatusOK)
+	case "201":
 		type postResponse struct {
 			XMLName  xml.Name `xml:"PostResponse"`
 			Location string   `xml:"Location"`
@@ -860,18 +863,15 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 			Key      string   `xml:"Key"`
 			ETag     string   `xml:"ETag"`
 		}
-		w.Header().Set("ETag", QuoteETag(result.ETag))
 		h.writeXMLResponse(w, http.StatusCreated, postResponse{
 			Location: fmt.Sprintf("%s/%s/%s", h.publicAPIURL, bucketName, objectKey),
 			Bucket:   bucketName,
 			Key:      objectKey,
-			ETag:     QuoteETag(result.ETag),
+			ETag:     etag,
 		})
-		return
+	default:
+		w.WriteHeader(http.StatusNoContent)
 	}
-
-	w.Header().Set("ETag", QuoteETag(result.ETag))
-	w.WriteHeader(statusCode)
 }
 
 // postCredentialFields are the fields that make a form signed: a form with
@@ -893,99 +893,83 @@ func anonymousPostForm(fields map[string][]string) bool {
 // it answered the request.
 func (h *Handler) signedPostForm(w http.ResponseWriter, r *http.Request, bucketName string, field func(string) string) (*http.Request, []json.RawMessage, bool) {
 	isV4 := field("x-amz-algorithm") == "AWS4-HMAC-SHA256"
-	isV2 := !isV4 && field("AWSAccessKeyId") != ""
-	if !isV4 && !isV2 {
+	if !isV4 && field("AWSAccessKeyId") == "" {
 		h.writeError(w, "InvalidRequest", "Missing signature fields (x-amz-algorithm or AWSAccessKeyId)", bucketName, r)
 		return r, nil, false
 	}
-
 	policyB64 := field("policy")
-	if policyB64 == "" {
-		h.writeError(w, "InvalidPolicyDocument", "Missing policy field", bucketName, r)
-		return r, nil, false
+	policy, code, msg := readPostPolicy(policyB64)
+	if code == "" {
+		var accessKey string
+		if accessKey, code, msg = h.verifyPostSignature(r, field, isV4, policyB64); code == "" {
+			// Failing to resolve the signer must deny instead of falling through as anonymous.
+			signer, err := h.presignedSigner(r, accessKey, field("x-amz-security-token"))
+			if err == nil {
+				h.recordAuth("s3_post_policy", "")
+				return r.WithContext(context.WithValue(r.Context(), "user", signer)), policy.Conditions, true
+			}
+			h.recordAuth("s3_post_policy", "AccessDenied")
+			code, msg = "AccessDenied", "Access Denied"
+		}
 	}
+	h.writeError(w, code, msg, bucketName, r)
+	return r, nil, false
+}
 
-	// Decode and parse policy.
+// readPostPolicy is a form's policy, unexpired; else the S3 error and its
+// message. RFC 3339 takes an expiration with milliseconds too.
+func readPostPolicy(policyB64 string) (policy postPolicy, code, msg string) {
+	if policyB64 == "" {
+		return policy, "InvalidPolicyDocument", "Missing policy field"
+	}
 	policyJSON, err := base64.StdEncoding.DecodeString(policyB64)
 	if err != nil {
-		h.writeError(w, "InvalidPolicyDocument", "policy is not valid base64", bucketName, r)
-		return r, nil, false
+		return policy, "InvalidPolicyDocument", "policy is not valid base64"
 	}
-	var policy postPolicy
 	if err := json.Unmarshal(policyJSON, &policy); err != nil {
-		h.writeError(w, "InvalidPolicyDocument", "policy is not valid JSON: "+err.Error(), bucketName, r)
-		return r, nil, false
+		return policy, "InvalidPolicyDocument", "policy is not valid JSON: " + err.Error()
 	}
-
-	// Check policy expiration.
 	expiry, err := time.Parse(time.RFC3339, policy.Expiration)
-	if err != nil {
-		expiry, err = time.Parse("2006-01-02T15:04:05.000Z", policy.Expiration)
-	}
 	if err != nil || time.Now().UTC().After(expiry) {
-		h.writeError(w, "AccessDenied", "Policy has expired", bucketName, r)
-		return r, nil, false
+		return policy, "AccessDenied", "Policy has expired"
 	}
+	return policy, "", ""
+}
 
-	// Verify signature.
-	var accessKey, secretKey string
+// verifyPostSignature checks a form's signature over its policy, V4 or V2
+// (HMAC-SHA1), and gives the access key that signed it; else the S3 error
+// and its message.
+func (h *Handler) verifyPostSignature(r *http.Request, field func(string) string, isV4 bool, policyB64 string) (accessKey, code, msg string) {
+	var secretKey, expected, given string
+	var err error
 	if isV4 {
 		credential := field("x-amz-credential")
 		if credential == "" {
-			h.writeError(w, "InvalidRequest", "Missing x-amz-credential", bucketName, r)
-			return r, nil, false
+			return "", "InvalidRequest", "Missing x-amz-credential"
 		}
 		parts := strings.Split(credential, "/")
 		if len(parts) < 5 {
-			h.writeError(w, "InvalidRequest", "Malformed x-amz-credential", bucketName, r)
-			return r, nil, false
+			return "", "InvalidRequest", "Malformed x-amz-credential"
 		}
 		accessKey = parts[0]
-		dateStamp := parts[1]
-		region := parts[2]
-		service := parts[3]
-
-		secretKey, err = h.getSecretKeyForCredential(r.Context(), accessKey, field("x-amz-security-token"))
-		if err != nil {
-			h.recordAuth("s3_post_policy", "InvalidAccessKeyId")
-			h.writeError(w, "InvalidAccessKeyId", "The access key does not exist", bucketName, r)
-			return r, nil, false
-		}
-
-		expectedSig := h.calculateSignatureV4(policyB64, secretKey, dateStamp, region, service)
-		if !hmac.Equal([]byte(expectedSig), []byte(field("x-amz-signature"))) {
-			h.recordAuth("s3_post_policy", "SignatureDoesNotMatch")
-			h.writeError(w, "SignatureDoesNotMatch", "The request signature does not match", bucketName, r)
-			return r, nil, false
+		if secretKey, err = h.getSecretKeyForCredential(r.Context(), accessKey, field("x-amz-security-token")); err == nil {
+			expected, given = h.calculateSignatureV4(policyB64, secretKey, parts[1], parts[2], parts[3]), field("x-amz-signature")
 		}
 	} else {
-		// V2: HMAC-SHA256(secret, base64(policy))
 		accessKey = field("AWSAccessKeyId")
-		secretKey, err = h.getSecretKeyForAccessKey(r.Context(), accessKey)
-		if err != nil {
-			h.recordAuth("s3_post_policy", "InvalidAccessKeyId")
-			h.writeError(w, "InvalidAccessKeyId", "The access key does not exist", bucketName, r)
-			return r, nil, false
-		}
-		expectedSig := h.calculateSignatureV2(policyB64, secretKey)
-		if !hmac.Equal([]byte(expectedSig), []byte(field("signature"))) {
-			h.recordAuth("s3_post_policy", "SignatureDoesNotMatch")
-			h.writeError(w, "SignatureDoesNotMatch", "The request signature does not match", bucketName, r)
-			return r, nil, false
+		if secretKey, err = h.getSecretKeyForAccessKey(r.Context(), accessKey); err == nil {
+			expected, given = h.calculateSignatureV2(policyB64, secretKey), field("signature")
 		}
 	}
-
-	// Resolve the user from the access key and inject into context for permission checks.
-	// Failing to resolve must deny instead of falling through as anonymous.
-	signer, err := h.presignedSigner(r, accessKey, field("x-amz-security-token"))
 	if err != nil {
-		h.recordAuth("s3_post_policy", "AccessDenied")
-		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
-		return r, nil, false
+		h.recordAuth("s3_post_policy", "InvalidAccessKeyId")
+		return accessKey, "InvalidAccessKeyId", "The access key does not exist"
 	}
-	h.recordAuth("s3_post_policy", "")
-	r = r.WithContext(context.WithValue(r.Context(), "user", signer))
-	return r, policy.Conditions, true
+	if !hmac.Equal([]byte(expected), []byte(given)) {
+		h.recordAuth("s3_post_policy", "SignatureDoesNotMatch")
+		return accessKey, "SignatureDoesNotMatch", "The request signature does not match"
+	}
+	return accessKey, "", ""
 }
 
 // postForm is a POST form as S3 reads it, in its order: the fields before the

@@ -147,65 +147,8 @@ func (r *AwsChunkedReader) readNextChunk() error {
 
 	// If chunk size is 0, we've reached the end
 	if chunkSize == 0 {
-		if r.signing != nil {
-			if err := r.signing.VerifyChunk(signature, nil); err != nil {
-				return fmt.Errorf("the last chunk: %w", err)
-			}
-		}
-		// The trailers end the body. An empty line may part them from their
-		// signature, as minio-go writes them, so they are read to its end.
-		type trailer struct{ name, value string }
-		var trailers []trailer
-		trailerSignature := ""
-		for lines := 0; ; lines++ {
-			if lines > maxAwsChunkedTrailerLines {
-				return fmt.Errorf("%w: more than %d trailer lines", ErrInvalidAwsChunkedSize, maxAwsChunkedTrailerLines)
-			}
-			trailerLine, err := r.reader.ReadString('\n')
-			if err != nil && err != io.EOF {
-				return err
-			}
-
-			trailerLine = strings.TrimSpace(trailerLine)
-			if trailerLine == "" {
-				if err == io.EOF {
-					break
-				}
-				continue
-			}
-			if name, value, ok := strings.Cut(trailerLine, ":"); ok {
-				name, value = strings.ToLower(strings.TrimSpace(name)), strings.TrimSpace(value)
-				if name == "x-amz-trailer-signature" {
-					trailerSignature = value
-				} else {
-					trailers = append(trailers, trailer{name, value})
-				}
-			}
-
-			logrus.WithField("trailer", trailerLine).Debug("AWS chunked: read trailer")
-
-			// We've hit EOF or end of trailers
-			if err == io.EOF {
-				break
-			}
-		}
-		if r.signing != nil && len(trailers) > 0 {
-			var canonical strings.Builder
-			for _, t := range trailers {
-				canonical.WriteString(t.name + ":" + t.value + "\n")
-			}
-			if err := r.signing.VerifyTrailer(trailerSignature, []byte(canonical.String())); err != nil {
-				return fmt.Errorf("the trailers: %w", err)
-			}
-		}
-		for _, t := range trailers {
-			if r.trailers != nil && strings.HasPrefix(t.name, "x-amz-checksum-") {
-				r.trailers.Set(t.name, t.value)
-			}
-		}
-		return io.EOF
+		return r.readLastChunk(signature)
 	}
-
 	// Read chunk data
 	chunkData := make([]byte, chunkSize)
 	_, err = io.ReadFull(r.reader, chunkData)
@@ -233,6 +176,70 @@ func (r *AwsChunkedReader) readNextChunk() error {
 	}
 
 	return nil
+}
+
+// awsTrailer is a trailer of an aws-chunked body.
+type awsTrailer struct{ name, value string }
+
+// readLastChunk reads the end of the body: the last chunk, whose signature is
+// checked, then its trailers, whose own signature is checked. Of them the
+// x-amz-checksum-* ones are kept. It gives io.EOF when all holds.
+func (r *AwsChunkedReader) readLastChunk(signature string) error {
+	if r.signing != nil {
+		if err := r.signing.VerifyChunk(signature, nil); err != nil {
+			return fmt.Errorf("the last chunk: %w", err)
+		}
+	}
+	trailers, trailerSignature, err := r.readTrailers()
+	if err != nil {
+		return err
+	}
+	if r.signing != nil && len(trailers) > 0 {
+		var canonical strings.Builder
+		for _, t := range trailers {
+			canonical.WriteString(t.name + ":" + t.value + "\n")
+		}
+		if err := r.signing.VerifyTrailer(trailerSignature, []byte(canonical.String())); err != nil {
+			return fmt.Errorf("the trailers: %w", err)
+		}
+	}
+	for _, t := range trailers {
+		if r.trailers != nil && strings.HasPrefix(t.name, "x-amz-checksum-") {
+			r.trailers.Set(t.name, t.value)
+		}
+	}
+	return io.EOF
+}
+
+// readTrailers reads the trailers that end the body, and their signature. An
+// empty line may part them from their signature, as minio-go writes them, so
+// they are read to the body's end.
+func (r *AwsChunkedReader) readTrailers() ([]awsTrailer, string, error) {
+	var trailers []awsTrailer
+	signature := ""
+	for lines := 0; ; lines++ {
+		if lines > maxAwsChunkedTrailerLines {
+			return nil, "", fmt.Errorf("%w: more than %d trailer lines", ErrInvalidAwsChunkedSize, maxAwsChunkedTrailerLines)
+		}
+		line, err := r.reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return nil, "", err
+		}
+		if line = strings.TrimSpace(line); line != "" {
+			if name, value, ok := strings.Cut(line, ":"); ok {
+				name, value = strings.ToLower(strings.TrimSpace(name)), strings.TrimSpace(value)
+				if name == "x-amz-trailer-signature" {
+					signature = value
+				} else {
+					trailers = append(trailers, awsTrailer{name, value})
+				}
+			}
+			logrus.WithField("trailer", line).Debug("AWS chunked: read trailer")
+		}
+		if err == io.EOF {
+			return trailers, signature, nil
+		}
+	}
 }
 
 // Close implements io.Closer

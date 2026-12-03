@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -341,7 +342,7 @@ func (h *Handler) GetObjectAttributes(w http.ResponseWriter, r *http.Request) {
 	var err error
 	obj, err = h.objectManager.GetObjectMetadata(r.Context(), bucketPath, objectKey, versionID)
 	if err != nil {
-		if err == object.ErrObjectNotFound {
+		if errors.Is(err, object.ErrObjectNotFound) {
 			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
 			return
 		}
@@ -351,58 +352,7 @@ func (h *Handler) GetObjectAttributes(w http.ResponseWriter, r *http.Request) {
 	if h.writeCustomerKeyError(w, r, objectKey, object.CheckCustomerKey(obj, customerKey)) {
 		return
 	}
-
-	// Parse requested attributes (comma-separated)
-	requested := make(map[string]bool)
-	for _, attr := range strings.Split(r.Header.Get("x-amz-object-attributes"), ",") {
-		requested[strings.TrimSpace(attr)] = true
-	}
-
-	resp := getObjectAttributesResponse{}
-
-	if requested["ETag"] {
-		resp.ETag = obj.ETag
-	}
-	if requested["StorageClass"] {
-		resp.StorageClass = obj.StorageClass
-	}
-	if requested["ObjectSize"] {
-		size := obj.Size
-		resp.ObjectSize = &size
-	}
-	if requested["Checksum"] && obj.ChecksumAlgorithm != "" && obj.ChecksumValue != "" {
-		ck := &objectAttributesCksum{}
-		switch strings.ToUpper(obj.ChecksumAlgorithm) {
-		case "CRC32":
-			ck.ChecksumCRC32 = obj.ChecksumValue
-		case "CRC32C":
-			ck.ChecksumCRC32C = obj.ChecksumValue
-		case "SHA1":
-			ck.ChecksumSHA1 = obj.ChecksumValue
-		case "SHA256":
-			ck.ChecksumSHA256 = obj.ChecksumValue
-		case "CRC64NVME":
-			ck.ChecksumCRC64NVME = obj.ChecksumValue
-		}
-		resp.Checksum = ck
-	}
-	if requested["ObjectParts"] {
-		// Infer part count from multipart ETag format: <md5>-<N>
-		if idx := strings.LastIndex(obj.ETag, "-"); idx >= 0 {
-			partStr := obj.ETag[idx+1:]
-			partCount := 0
-			for _, ch := range partStr {
-				if ch < '0' || ch > '9' {
-					partCount = 0
-					break
-				}
-				partCount = partCount*10 + int(ch-'0')
-			}
-			if partCount > 0 {
-				resp.ObjectParts = &objectAttributesParts{TotalPartsCount: partCount}
-			}
-		}
-	}
+	resp := objectAttributesOf(obj, r.Header.Get("x-amz-object-attributes"))
 
 	w.Header().Set("Content-Type", "application/xml")
 	w.Header().Set("Last-Modified", obj.LastModified.UTC().Format(http.TimeFormat))
@@ -414,6 +364,66 @@ func (h *Handler) GetObjectAttributes(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	xml.NewEncoder(w).Encode(resp) //nolint:errcheck
+}
+
+// objectAttributesOf is the attributes of obj asked for, a comma-separated
+// list: ETag, StorageClass, ObjectSize, Checksum, ObjectParts.
+func objectAttributesOf(obj *object.Object, asked string) getObjectAttributesResponse {
+	requested := make(map[string]bool)
+	for _, attr := range strings.Split(asked, ",") {
+		requested[strings.TrimSpace(attr)] = true
+	}
+	resp := getObjectAttributesResponse{}
+	if requested["ETag"] {
+		resp.ETag = obj.ETag
+	}
+	if requested["StorageClass"] {
+		resp.StorageClass = obj.StorageClass
+	}
+	if requested["ObjectSize"] {
+		size := obj.Size
+		resp.ObjectSize = &size
+	}
+	if requested["Checksum"] {
+		resp.Checksum = checksumAttributeOf(obj)
+	}
+	if count := partsCountOf(obj.ETag); requested["ObjectParts"] && count > 0 {
+		resp.ObjectParts = &objectAttributesParts{TotalPartsCount: count}
+	}
+	return resp
+}
+
+// checksumAttributeOf is the checksum obj was written with, nil when none.
+func checksumAttributeOf(obj *object.Object) *objectAttributesCksum {
+	if obj.ChecksumAlgorithm == "" || obj.ChecksumValue == "" {
+		return nil
+	}
+	ck := &objectAttributesCksum{}
+	field := map[string]*string{
+		"CRC32":     &ck.ChecksumCRC32,
+		"CRC32C":    &ck.ChecksumCRC32C,
+		"SHA1":      &ck.ChecksumSHA1,
+		"SHA256":    &ck.ChecksumSHA256,
+		"CRC64NVME": &ck.ChecksumCRC64NVME,
+	}[strings.ToUpper(obj.ChecksumAlgorithm)]
+	if field != nil {
+		*field = obj.ChecksumValue
+	}
+	return ck
+}
+
+// partsCountOf is the number of parts of an object written in parts, from its
+// ETag, <md5>-<N>; 0 for one written whole.
+func partsCountOf(etag string) int {
+	idx := strings.LastIndex(etag, "-")
+	if idx < 0 {
+		return 0
+	}
+	count, err := strconv.Atoi(etag[idx+1:])
+	if err != nil || count < 0 {
+		return 0
+	}
+	return count
 }
 
 // GetObjectTagging retrieves the object tags
@@ -749,61 +759,22 @@ func (h *Handler) CopyObject(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	destBucket := vars["bucket"]
 	destKey := vars["object"]
-
-	// Parse source from x-amz-copy-source header
-	copySource := r.Header.Get("x-amz-copy-source")
-	if copySource == "" {
-		h.writeError(w, "InvalidArgument", "Copy source header is required", destKey, r)
+	sourceBucket, sourceKey, sourceVersionID, ok := h.copySourceOf(w, r, destBucket, destKey)
+	if !ok {
 		return
 	}
-
-	logrus.WithFields(logrus.Fields{
-		"source":      copySource,
-		"dest_bucket": destBucket,
-		"dest_key":    destKey,
-	}).Debug("S3 API: CopyObject - received request")
-
-	sourceBucket, sourceKey, copySourceVersionID, err := parseCopySourceHeader(copySource)
-	if err != nil {
-		logrus.WithFields(logrus.Fields{
-			"copySource": copySource,
-			"error":      err,
-		}).Error("CopyObject: invalid copy source")
-		h.writeError(w, "InvalidArgument", fmt.Sprintf("Invalid copy source format: %s", copySource), destKey, r)
-		return
-	}
-
-	if sourceBucket == "" || sourceKey == "" {
-		logrus.WithFields(logrus.Fields{
-			"sourceBucket": sourceBucket,
-			"sourceKey":    sourceKey,
-		}).Error("CopyObject: Empty bucket or key")
-		h.writeError(w, "InvalidArgument", "Invalid copy source: empty bucket or key", destKey, r)
-		return
-	}
-
 	user, userExists := auth.GetUserFromContext(r.Context())
 	destTenantID := h.resolveBucketTenantID(r, destBucket)
-
-	sourceReadAction := auth.ActionGetObject
-	if copySourceVersionID != "" {
-		sourceReadAction = auth.ActionGetObjectVersion
-	}
-	if !h.requireObjectS3ActionOnVersion(w, r, sourceBucket, sourceKey,
-		sourceReadAction, copySourceVersionID) {
+	if !h.requireCopySourceRead(w, r, sourceBucket, sourceKey, sourceVersionID) {
 		return
 	}
 	if !h.validateBucketWritePermission(r, user, userExists, destTenantID, destBucket, destKey) {
 		h.writeError(w, "AccessDenied", "Access Denied", destKey, r)
 		return
 	}
-	if !h.requireObjectLockHeaderActions(w, r, destBucket, destKey) {
+	if !h.requireObjectLockHeaderActions(w, r, destBucket, destKey) || !h.requireACLHeaderAllowed(w, r, destBucket, destKey) {
 		return
 	}
-	if !h.requireACLHeaderAllowed(w, r, destBucket, destKey) {
-		return
-	}
-
 	sourceCustomerKey, ok := h.customerKey(w, r, copySourceKeyHeaders, sourceKey)
 	if !ok {
 		return
@@ -812,45 +783,11 @@ func (h *Handler) CopyObject(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sourceBucketPath := h.getBucketPath(r, sourceBucket)
-	sourceCtx := object.WithReadKey(r.Context(), sourceCustomerKey)
-	// Get source object, requesting a specific version if indicated in the copy source.
-	var sourceObj *object.Object
-	var reader io.ReadCloser
-	if copySourceVersionID != "" {
-		var getErr error
-		sourceObj, reader, getErr = h.objectManager.GetObject(sourceCtx, sourceBucketPath, sourceKey, copySourceVersionID)
-		if getErr != nil {
-			if getErr == object.ErrObjectNotFound {
-				h.writeError(w, "NoSuchKey", "The specified source key does not exist", sourceKey, r)
-				return
-			}
-			if h.writeCustomerKeyError(w, r, sourceKey, getErr) || h.writeDataUnavailable(w, r, sourceKey, getErr) {
-				return
-			}
-			h.writeError(w, "InternalError", getErr.Error(), sourceKey, r)
-			return
-		}
-	} else {
-		var getErr error
-		sourceObj, reader, getErr = h.objectManager.GetObject(sourceCtx, sourceBucketPath, sourceKey)
-		if getErr != nil {
-			if getErr == object.ErrObjectNotFound {
-				h.writeError(w, "NoSuchKey", "The specified source key does not exist", sourceKey, r)
-				return
-			}
-			if h.writeCustomerKeyError(w, r, sourceKey, getErr) || h.writeDataUnavailable(w, r, sourceKey, getErr) {
-				return
-			}
-			h.writeError(w, "InternalError", getErr.Error(), sourceKey, r)
-			return
-		}
-	}
-	defer reader.Close()
-	if h.writeCustomerKeyError(w, r, sourceKey, object.CheckCustomerKey(sourceObj, sourceCustomerKey)) {
+	sourceObj, reader, ok := h.openCopySource(w, r, sourceBucket, sourceKey, sourceVersionID, sourceCustomerKey)
+	if !ok {
 		return
 	}
-
+	defer reader.Close()
 	logrus.WithFields(logrus.Fields{
 		"source_bucket": sourceBucket,
 		"source_key":    sourceKey,
@@ -860,71 +797,142 @@ func (h *Handler) CopyObject(w http.ResponseWriter, r *http.Request) {
 		"source_etag":   sourceObj.ETag,
 	}).Info("CopyObject: Starting copy operation")
 
-	if !h.validateCopySourceConditionals(w, r, sourceObj, sourceKey) {
+	directive, taggingDirective, replacementTags, ok := h.copyDirectives(w, r, destKey)
+	if !ok || h.writeHeadersRefused(w, r, destKey, r.Header, directive == "REPLACE") {
 		return
 	}
-
-	// Build destination metadata based on x-amz-metadata-directive (default: COPY).
-	directive := strings.ToUpper(r.Header.Get("x-amz-metadata-directive"))
-	if directive == "" {
-		directive = "COPY"
-	}
-	if directive != "COPY" && directive != "REPLACE" {
-		h.writeError(w, "InvalidArgument", "x-amz-metadata-directive must be COPY or REPLACE", destKey, r)
-		return
-	}
-
-	taggingDirective := strings.ToUpper(r.Header.Get("x-amz-tagging-directive"))
-	if taggingDirective == "" {
-		taggingDirective = "COPY"
-	}
-	if taggingDirective != "COPY" && taggingDirective != "REPLACE" {
-		h.writeError(w, "InvalidArgument", "x-amz-tagging-directive must be COPY or REPLACE", destKey, r)
-		return
-	}
-	replacementTags, err := parseS3TaggingHeader(r.Header.Get("x-amz-tagging"))
-	if err != nil {
-		h.writeError(w, "InvalidTag", err.Error(), destKey, r)
-		return
-	}
-	if h.writeHeadersRefused(w, r, destKey, r.Header, directive == "REPLACE") {
-		return
-	}
-	if sourceBucketPath == h.getBucketPath(r, destBucket) && sourceKey == destKey && copySourceVersionID == "" &&
+	sourceBucketPath, destBucketPath := h.getBucketPath(r, sourceBucket), h.getBucketPath(r, destBucket)
+	if sourceBucketPath == destBucketPath && sourceKey == destKey && sourceVersionID == "" &&
 		!copyChangesSomething(r, directive, taggingDirective) {
 		h.writeError(w, "InvalidRequest", "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.", destKey, r)
 		return
 	}
+	destObj, err := h.objectManager.PutObject(object.WithWriteKey(r.Context(), destCustomerKey), destBucketPath, destKey, reader,
+		copyHeaders(r, directive, sourceObj))
+	if err != nil {
+		if errors.Is(err, object.ErrBucketNotFound) {
+			h.writeError(w, "NoSuchBucket", "The destination bucket does not exist", destBucket, r)
+			return
+		}
+		h.writeObjectWriteError(w, r, err, destBucket, destKey)
+		return
+	}
+	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
+		h.applyObjectCannedACLHeader(r.Context(), destBucketPath, destKey, cannedACL)
+	}
+	if err := h.copyTagging(r, taggingDirective, replacementTags, sourceBucketPath, sourceKey, sourceVersionID, destBucketPath, destKey); err != nil {
+		h.writeError(w, "InternalError", err.Error(), destKey, r)
+		return
+	}
+	if destObj.VersionID != "" {
+		w.Header().Set("x-amz-version-id", destObj.VersionID)
+	}
+	if sourceObj.VersionID != "" {
+		w.Header().Set("x-amz-copy-source-version-id", sourceObj.VersionID)
+	}
+	setCustomerKeyHeaders(w.Header(), destCustomerKey)
+	type CopyObjectResult struct {
+		XMLName      xml.Name  `xml:"CopyObjectResult"`
+		LastModified time.Time `xml:"LastModified"`
+		ETag         string    `xml:"ETag"`
+	}
+	h.writeXMLResponse(w, http.StatusOK, CopyObjectResult{LastModified: destObj.LastModified, ETag: QuoteETag(destObj.ETag)})
+	h.fireNotifications(r.Context(), destBucket, destTenantID, destKey, "s3:ObjectCreated:Copy", destObj.ETag, destObj.Size)
+}
 
+// copySourceOf is the bucket, key and version x-amz-copy-source names; it
+// answers a missing or malformed one itself.
+func (h *Handler) copySourceOf(w http.ResponseWriter, r *http.Request, destBucket, destKey string) (bucketName, key, versionID string, ok bool) {
+	copySource := r.Header.Get("x-amz-copy-source")
+	if copySource == "" {
+		h.writeError(w, "InvalidArgument", "Copy source header is required", destKey, r)
+		return "", "", "", false
+	}
+	logrus.WithFields(logrus.Fields{
+		"source":      copySource,
+		"dest_bucket": destBucket,
+		"dest_key":    destKey,
+	}).Debug("S3 API: CopyObject - received request")
+	bucketName, key, versionID, err := parseCopySourceHeader(copySource)
+	if err != nil {
+		logrus.WithFields(logrus.Fields{
+			"copySource": copySource,
+			"error":      err,
+		}).Error("CopyObject: invalid copy source")
+		h.writeError(w, "InvalidArgument", fmt.Sprintf("Invalid copy source format: %s", copySource), destKey, r)
+		return "", "", "", false
+	}
+	if bucketName == "" || key == "" {
+		logrus.WithFields(logrus.Fields{
+			"sourceBucket": bucketName,
+			"sourceKey":    key,
+		}).Error("CopyObject: Empty bucket or key")
+		h.writeError(w, "InvalidArgument", "Invalid copy source: empty bucket or key", destKey, r)
+		return "", "", "", false
+	}
+	return bucketName, key, versionID, true
+}
+
+// copyDirectives are how a copy takes its source's metadata and tags, COPY
+// unless REPLACE is asked, and the tags it may replace them with; it answers
+// a refusal itself.
+func (h *Handler) copyDirectives(w http.ResponseWriter, r *http.Request, destKey string) (directive, taggingDirective string, tags *object.TagSet, ok bool) {
+	if directive = directiveOf(r.Header.Get("x-amz-metadata-directive")); directive == "" {
+		h.writeError(w, "InvalidArgument", "x-amz-metadata-directive must be COPY or REPLACE", destKey, r)
+		return "", "", nil, false
+	}
+	if taggingDirective = directiveOf(r.Header.Get("x-amz-tagging-directive")); taggingDirective == "" {
+		h.writeError(w, "InvalidArgument", "x-amz-tagging-directive must be COPY or REPLACE", destKey, r)
+		return "", "", nil, false
+	}
+	tags, err := parseS3TaggingHeader(r.Header.Get("x-amz-tagging"))
+	if err != nil {
+		h.writeError(w, "InvalidTag", err.Error(), destKey, r)
+		return "", "", nil, false
+	}
+	return directive, taggingDirective, tags, true
+}
+
+// directiveOf is a copy directive: COPY when none, "" when neither COPY nor
+// REPLACE.
+func directiveOf(value string) string {
+	switch value = strings.ToUpper(value); value {
+	case "":
+		return "COPY"
+	case "COPY", "REPLACE":
+		return value
+	}
+	return ""
+}
+
+// copyHeaders are the headers a copy is written with: the request's metadata
+// under REPLACE, the source's under COPY; its Object Lock and storage class
+// whatever the directive.
+func copyHeaders(r *http.Request, directive string, sourceObj *object.Object) http.Header {
 	headers := make(http.Header)
 	if directive == "REPLACE" {
-		// Caller is setting fresh metadata — use headers from the request.
 		ct := r.Header.Get("Content-Type")
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
 		headers.Set("Content-Type", ct)
 		for k, vals := range r.Header {
-			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "x-amz-meta-") {
+			if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") {
 				headers[k] = vals
 			}
 		}
-		// Preserve S3 system response headers from request if provided
-		for _, h := range object.StoredHeaders {
-			if v := r.Header.Get(h); v != "" {
-				headers.Set(h, v)
+		for _, name := range object.StoredHeaders {
+			if v := r.Header.Get(name); v != "" {
+				headers.Set(name, v)
 			}
 		}
 	} else {
-		// COPY — preserve source object metadata.
 		headers.Set("Content-Type", sourceObj.ContentType)
 		sourceObj.SetStoredHeaders(headers)
 		for k, v := range sourceObj.Metadata {
 			headers.Set("X-Amz-Meta-"+k, v)
 		}
 	}
-	// Object Lock headers apply to the copy whatever the metadata directive.
 	for _, name := range objectLockHeaders {
 		if v := r.Header.Get(name); v != "" {
 			headers.Set(name, v)
@@ -934,61 +942,24 @@ func (h *Handler) CopyObject(w http.ResponseWriter, r *http.Request) {
 	if sc := r.Header.Get("x-amz-storage-class"); sc != "" {
 		headers.Set("x-amz-storage-class", sc)
 	}
+	return headers
+}
 
-	destBucketPath := h.getBucketPath(r, destBucket)
-	destObj, err := h.objectManager.PutObject(object.WithWriteKey(r.Context(), destCustomerKey), destBucketPath, destKey, reader, headers)
-	if err != nil {
-		if err == object.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The destination bucket does not exist", destBucket, r)
-			return
+// copyTagging gives a copy its tags: its source's under COPY, the ones asked
+// for under REPLACE.
+func (h *Handler) copyTagging(r *http.Request, directive string, replacement *object.TagSet,
+	sourceBucketPath, sourceKey, sourceVersionID, destBucketPath, destKey string) error {
+	if directive == "REPLACE" {
+		if replacement == nil {
+			return nil
 		}
-		h.writeObjectWriteError(w, r, err, destBucket, destKey)
-		return
+		return h.objectManager.SetObjectTagging(r.Context(), destBucketPath, destKey, replacement)
 	}
-
-	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
-		h.applyObjectCannedACLHeader(r.Context(), destBucketPath, destKey, cannedACL)
+	sourceTags, err := h.objectManager.GetObjectTagging(r.Context(), sourceBucketPath, sourceKey, sourceVersionID)
+	if err != nil || sourceTags == nil || len(sourceTags.Tags) == 0 {
+		return nil
 	}
-
-	switch taggingDirective {
-	case "COPY":
-		if sourceTags, tagErr := h.objectManager.GetObjectTagging(r.Context(), sourceBucketPath, sourceKey, copySourceVersionID); tagErr == nil && sourceTags != nil && len(sourceTags.Tags) > 0 {
-			if setErr := h.objectManager.SetObjectTagging(r.Context(), destBucketPath, destKey, sourceTags); setErr != nil {
-				h.writeError(w, "InternalError", setErr.Error(), destKey, r)
-				return
-			}
-		}
-	case "REPLACE":
-		if replacementTags != nil {
-			if setErr := h.objectManager.SetObjectTagging(r.Context(), destBucketPath, destKey, replacementTags); setErr != nil {
-				h.writeError(w, "InternalError", setErr.Error(), destKey, r)
-				return
-			}
-		}
-	}
-
-	if destObj.VersionID != "" {
-		w.Header().Set("x-amz-version-id", destObj.VersionID)
-	}
-	if sourceObj.VersionID != "" {
-		w.Header().Set("x-amz-copy-source-version-id", sourceObj.VersionID)
-	}
-	setCustomerKeyHeaders(w.Header(), destCustomerKey)
-
-	type CopyObjectResult struct {
-		XMLName      xml.Name  `xml:"CopyObjectResult"`
-		LastModified time.Time `xml:"LastModified"`
-		ETag         string    `xml:"ETag"`
-	}
-
-	result := CopyObjectResult{
-		LastModified: destObj.LastModified,
-		ETag:         QuoteETag(destObj.ETag),
-	}
-
-	h.writeXMLResponse(w, http.StatusOK, result)
-
-	h.fireNotifications(r.Context(), destBucket, destTenantID, destKey, "s3:ObjectCreated:Copy", destObj.ETag, destObj.Size)
+	return h.objectManager.SetObjectTagging(r.Context(), destBucketPath, destKey, sourceTags)
 }
 
 // copyChangesSomething reports whether a copy of an object onto itself

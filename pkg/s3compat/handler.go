@@ -820,42 +820,14 @@ func (h *Handler) ListBuckets(w http.ResponseWriter, r *http.Request) {
 
 // Bucket operations
 func (h *Handler) CreateBucket(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
+	bucketName := mux.Vars(r)["bucket"]
 	addS3CompatHeaders(w)
-
 	userAgent := r.Header.Get("User-Agent")
 	isVeeam := isVeeamClient(userAgent)
-
 	if isVeeam && (strings.HasPrefix(bucketName, "veeamtest-") || strings.HasPrefix(bucketName, "veeam-test-bucket")) {
-		errorBody := `<?xml version="1.0" encoding="UTF-8"?>
-<Error>
-  <Code>MethodNotAllowed</Code>
-  <Message>Bucket creation not supported</Message>
-  <Resource>/` + html.EscapeString(bucketName) + `</Resource>
-  <RequestId>veeam-disable-autoprov</RequestId>
-</Error>`
-
-		w.Header().Set("Content-Type", "application/xml")
-		w.Header().Set("Content-Length", strconv.Itoa(len(errorBody)))
-		w.Header().Set("x-amz-request-id", "veeam-disable-autoprov")
-		w.Header().Set("x-amz-id-2", "localserver")
-		w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
-		w.Header().Set("Connection", "close")
-		w.Header().Set("Server", "S3Compatible")
-
-		w.WriteHeader(http.StatusMethodNotAllowed)
-
-		w.Write([]byte(errorBody))
-
-		logrus.WithFields(logrus.Fields{
-			"bucket":     bucketName,
-			"user_agent": userAgent,
-		}).Warn("Blocked Veeam test bucket — returned 405 with headers to disable auto-provisioning")
+		writeVeeamTestBucketRefusal(w, bucketName, userAgent)
 		return
 	}
-
 	logrus.WithFields(logrus.Fields{
 		"bucket":     bucketName,
 		"user_agent": userAgent,
@@ -876,109 +848,159 @@ func (h *Handler) CreateBucket(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, "AccessDenied", "Authentication required to create buckets", bucketName, r)
 		return
 	}
-
-	if !h.userCanPerformS3ActionInTenant(r.Context(), user, user.TenantID, auth.ActionCreateBucket, bucketARN(bucketName)) {
-		h.writeError(w, "AccessDenied", "You do not have permission to create buckets", bucketName, r)
+	ownership, createACL, ok := h.createBucketRequest(w, r, user, bucketName)
+	if !ok {
 		return
 	}
-	// A bucket created with Object Lock asks, as in AWS, the permissions of
-	// the Object Lock configuration and of the versioning it turns on.
-	if strings.EqualFold(r.Header.Get("x-amz-bucket-object-lock-enabled"), "true") {
-		for _, action := range []string{auth.ActionPutBucketObjectLockConfiguration, auth.ActionPutBucketVersioning} {
-			if !h.userCanPerformS3ActionInTenant(r.Context(), user, user.TenantID, action, bucketARN(bucketName)) {
-				h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
-				return
-			}
-		}
+	tenantID := user.TenantID
+	if !h.tenantHasRoomForABucket(w, r, tenantID, bucketName) {
+		return
 	}
-	// Object Ownership: BucketOwnerEnforced, its ACLs off, unless asked
-	// otherwise, as AWS creates a bucket. Asking asks its permission.
+	if err := h.bucketManager.CreateBucket(r.Context(), tenantID, bucketName, user.ID); err != nil {
+		h.writeCreateBucketError(w, r, user, bucketName, createACL, err)
+		return
+	}
+	if !h.settleNewBucket(w, r, tenantID, bucketName, ownership, createACL) {
+		return
+	}
+	// AWS S3 requires a Location header on successful bucket creation.
+	// Value is always "/{bucketName}" regardless of addressing style.
+	w.Header().Set("Location", "/"+bucketName)
+	w.WriteHeader(http.StatusOK)
+}
+
+// writeVeeamTestBucketRefusal refuses Veeam the test buckets it creates to
+// probe for auto-provisioning, with the headers that make it turn that off.
+func writeVeeamTestBucketRefusal(w http.ResponseWriter, bucketName, userAgent string) {
+	errorBody := `<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+  <Code>MethodNotAllowed</Code>
+  <Message>Bucket creation not supported</Message>
+  <Resource>/` + html.EscapeString(bucketName) + `</Resource>
+  <RequestId>veeam-disable-autoprov</RequestId>
+</Error>`
+	w.Header().Set("Content-Type", "application/xml")
+	w.Header().Set("Content-Length", strconv.Itoa(len(errorBody)))
+	w.Header().Set("x-amz-request-id", "veeam-disable-autoprov")
+	w.Header().Set("x-amz-id-2", "localserver")
+	w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Server", "S3Compatible")
+	w.WriteHeader(http.StatusMethodNotAllowed)
+	w.Write([]byte(errorBody)) //nolint:errcheck,gosec // G705: the name is escaped
+	logrus.WithFields(logrus.Fields{
+		"bucket":     bucketName,
+		"user_agent": userAgent,
+	}).Warn("Blocked Veeam test bucket — returned 405 with headers to disable auto-provisioning")
+}
+
+// createBucketRequest checks what a bucket is asked to be created with, as
+// AWS does: the permission to create it, and that of each setting asked,
+// Object Lock, an ownership, an ACL. It gives the ownership, BucketOwnerEnforced
+// unless asked otherwise, and the ACL; false when it answered the request.
+func (h *Handler) createBucketRequest(w http.ResponseWriter, r *http.Request, user *auth.User, bucketName string) (string, *acl.ACL, bool) {
+	allowed := func(action string) bool {
+		return h.userCanPerformS3ActionInTenant(r.Context(), user, user.TenantID, action, bucketARN(bucketName))
+	}
+	if !allowed(auth.ActionCreateBucket) {
+		h.writeError(w, "AccessDenied", "You do not have permission to create buckets", bucketName, r)
+		return "", nil, false
+	}
+	if strings.EqualFold(r.Header.Get("x-amz-bucket-object-lock-enabled"), "true") &&
+		(!allowed(auth.ActionPutBucketObjectLockConfiguration) || !allowed(auth.ActionPutBucketVersioning)) {
+		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
+		return "", nil, false
+	}
 	ownership := r.Header.Get("x-amz-object-ownership")
 	switch {
 	case ownership == "":
 		ownership = bucket.ObjectOwnershipBucketOwnerEnforced
 	case !bucket.ValidObjectOwnership(ownership):
 		h.writeError(w, "InvalidArgument", "Invalid x-amz-object-ownership header: "+ownership, bucketName, r)
-		return
-	case !h.userCanPerformS3ActionInTenant(r.Context(), user, user.TenantID, auth.ActionPutBucketOwnership, bucketARN(bucketName)):
+		return "", nil, false
+	case !allowed(auth.ActionPutBucketOwnership):
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
-		return
+		return "", nil, false
 	}
-	// An ACL to create the bucket with asks, as in AWS, s3:PutBucketAcl.
-	var createACL *acl.ACL
-	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
-		if createACL = cannedBucketACL(r, cannedACL); createACL == nil {
-			h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, bucketName, r)
-			return
-		}
-		if ownership == bucket.ObjectOwnershipBucketOwnerEnforced && !acl.OwnerOnlyCannedACL(cannedACL) {
-			h.writeError(w, "InvalidBucketAclWithObjectOwnership",
-				"Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting", bucketName, r)
-			return
-		}
-		if !h.userCanPerformS3ActionInTenant(r.Context(), user, user.TenantID, auth.ActionPutBucketAcl, bucketARN(bucketName)) {
-			h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
-			return
-		}
+	cannedACL := r.Header.Get("x-amz-acl")
+	if cannedACL == "" {
+		return ownership, nil, true
 	}
+	createACL := cannedBucketACL(r, cannedACL)
+	switch {
+	case createACL == nil:
+		h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, bucketName, r)
+	case ownership == bucket.ObjectOwnershipBucketOwnerEnforced && !acl.OwnerOnlyCannedACL(cannedACL):
+		h.writeError(w, "InvalidBucketAclWithObjectOwnership",
+			"Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting", bucketName, r)
+	case !allowed(auth.ActionPutBucketAcl):
+		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
+	default:
+		return ownership, createACL, true
+	}
+	return "", nil, false
+}
 
+// tenantHasRoomForABucket reports whether the tenant may have one bucket
+// more; it answers the request when not.
+func (h *Handler) tenantHasRoomForABucket(w http.ResponseWriter, r *http.Request, tenantID, bucketName string) bool {
+	if tenantID == "" {
+		return true
+	}
+	tenant, err := h.authManager.GetTenant(r.Context(), tenantID)
+	if err != nil {
+		logrus.WithError(err).WithField("tenantID", tenantID).Error("Failed to get tenant for quota check")
+		h.writeError(w, "InternalError", "Failed to verify tenant quota", bucketName, r)
+		return false
+	}
+	if tenant.MaxBuckets <= 0 {
+		return true
+	}
+	count, err := h.tenantBucketCount(r.Context(), tenantID)
+	if err != nil {
+		logrus.WithError(err).WithField("tenantID", tenantID).Error("Failed to count the tenant's buckets")
+		h.writeError(w, "InternalError", "Failed to verify tenant quota", bucketName, r)
+		return false
+	}
+	if count < int64(tenant.MaxBuckets) {
+		return true
+	}
+	logrus.WithFields(logrus.Fields{
+		"bucket":         bucketName,
+		"tenantID":       tenantID,
+		"currentBuckets": count,
+		"maxBuckets":     tenant.MaxBuckets,
+	}).Warn("Tenant bucket quota exceeded")
+	h.writeError(w, "QuotaExceeded",
+		fmt.Sprintf("Tenant bucket quota exceeded (%d/%d). Cannot create more buckets.", count, tenant.MaxBuckets), bucketName, r)
+	return false
+}
+
+// writeCreateBucketError answers a bucket that could not be created. One the
+// caller already owns is created again, as AWS does in us-east-1.
+func (h *Handler) writeCreateBucketError(w http.ResponseWriter, r *http.Request, user *auth.User, bucketName string, createACL *acl.ACL, err error) {
 	tenantID := user.TenantID
-
-	if tenantID != "" {
-		tenant, err := h.authManager.GetTenant(r.Context(), tenantID)
-		if err != nil {
-			logrus.WithError(err).WithField("tenantID", tenantID).Error("Failed to get tenant for quota check")
-			h.writeError(w, "InternalError", "Failed to verify tenant quota", bucketName, r)
+	switch {
+	case errors.Is(err, bucket.ErrBucketAlreadyExists):
+		// The bucket manager stores user.ID as OwnerID regardless of tenantID.
+		if existing, infoErr := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName); infoErr == nil && existing.OwnerID == user.ID {
+			h.recreateOwnBucket(w, r, tenantID, bucketName, createACL)
 			return
 		}
-
-		// Check if tenant has reached max buckets
-		if tenant.MaxBuckets > 0 {
-			count, err := h.tenantBucketCount(r.Context(), tenantID)
-			if err != nil {
-				logrus.WithError(err).WithField("tenantID", tenantID).Error("Failed to count the tenant's buckets")
-				h.writeError(w, "InternalError", "Failed to verify tenant quota", bucketName, r)
-				return
-			}
-			if count >= int64(tenant.MaxBuckets) {
-				logrus.WithFields(logrus.Fields{
-					"bucket":         bucketName,
-					"tenantID":       tenantID,
-					"currentBuckets": count,
-					"maxBuckets":     tenant.MaxBuckets,
-				}).Warn("Tenant bucket quota exceeded")
-				h.writeError(w, "QuotaExceeded",
-					fmt.Sprintf("Tenant bucket quota exceeded (%d/%d). Cannot create more buckets.",
-						count, tenant.MaxBuckets), bucketName, r)
-				return
-			}
-		}
-	}
-
-	if err := h.bucketManager.CreateBucket(r.Context(), tenantID, bucketName, user.ID); err != nil {
-		if err == bucket.ErrBucketAlreadyExists {
-			errorCode := "BucketAlreadyExists"
-			errorMsg := "The requested bucket name is not available"
-			if existingBucket, infoErr := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName); infoErr == nil {
-				// The bucket manager stores user.ID as OwnerID regardless of tenantID.
-				if existingBucket.OwnerID == user.ID {
-					h.recreateOwnBucket(w, r, tenantID, bucketName, createACL)
-					return
-				}
-			}
-			h.writeError(w, errorCode, errorMsg, bucketName, r)
-			return
-		}
-		if errors.Is(err, bucket.ErrInvalidBucketName) {
-			h.writeError(w, "InvalidBucketName", "The specified bucket is not valid: "+err.Error(), bucketName, r)
-			return
-		}
+		h.writeError(w, "BucketAlreadyExists", "The requested bucket name is not available", bucketName, r)
+	case errors.Is(err, bucket.ErrInvalidBucketName):
+		h.writeError(w, "InvalidBucketName", "The specified bucket is not valid: "+err.Error(), bucketName, r)
+	default:
 		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
 	}
+}
 
-	// AWS S3: if the request carries "x-amz-bucket-object-lock-enabled: true",
-	// Object Lock must be enabled at creation time (it cannot be enabled later).
+// settleNewBucket gives a bucket just created what it was asked with: Object
+// Lock, its ownership, its ACL. A bucket that cannot have them is removed, not
+// left behind; false when it answered the request.
+func (h *Handler) settleNewBucket(w http.ResponseWriter, r *http.Request, tenantID, bucketName, ownership string, createACL *acl.ACL) bool {
+	undo := func() { _ = h.bucketManager.DeleteBucket(r.Context(), tenantID, bucketName) }
+	// AWS S3: Object Lock asked with x-amz-bucket-object-lock-enabled is on from the start.
 	if strings.EqualFold(r.Header.Get("x-amz-bucket-object-lock-enabled"), "true") {
 		if err := h.bucketManager.SetObjectLockConfig(r.Context(), tenantID, bucketName, &bucket.ObjectLockConfig{
 			ObjectLockEnabled: true,
@@ -987,41 +1009,34 @@ func (h *Handler) CreateBucket(w http.ResponseWriter, r *http.Request) {
 				"bucket":   bucketName,
 				"tenantID": tenantID,
 			}).Error("CreateBucket: failed to enable Object Lock")
-			// Bucket was created; roll back by deleting it to avoid an inconsistent state.
-			_ = h.bucketManager.DeleteBucket(r.Context(), tenantID, bucketName)
+			undo()
 			h.writeError(w, "InternalError", "Failed to enable Object Lock on bucket", bucketName, r)
-			return
+			return false
 		}
 		logrus.WithFields(logrus.Fields{
 			"bucket":   bucketName,
 			"tenantID": tenantID,
 		}).Info("CreateBucket: Object Lock enabled via x-amz-bucket-object-lock-enabled header")
 	}
-
 	if err := h.bucketManager.SetOwnershipControls(r.Context(), tenantID, bucketName,
 		&bucket.OwnershipControlsConfig{ObjectOwnership: ownership}); err != nil {
-		_ = h.bucketManager.DeleteBucket(r.Context(), tenantID, bucketName)
+		undo()
 		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
+		return false
 	}
-
-	// The bucket is not left without the ACL it was asked with.
-	if createACL != nil {
-		if !h.requirePublicACLAllowed(w, r, bucketName, bucketName, createACL.IsPublic()) {
-			_ = h.bucketManager.DeleteBucket(r.Context(), tenantID, bucketName)
-			return
-		}
-		if err := h.bucketManager.SetBucketACL(r.Context(), tenantID, bucketName, createACL); err != nil {
-			_ = h.bucketManager.DeleteBucket(r.Context(), tenantID, bucketName)
-			h.writeError(w, "InternalError", err.Error(), bucketName, r)
-			return
-		}
+	if createACL == nil {
+		return true
 	}
-
-	// AWS S3 requires a Location header on successful bucket creation.
-	// Value is always "/{bucketName}" regardless of addressing style.
-	w.Header().Set("Location", "/"+bucketName)
-	w.WriteHeader(http.StatusOK)
+	if !h.requirePublicACLAllowed(w, r, bucketName, bucketName, createACL.IsPublic()) {
+		undo()
+		return false
+	}
+	if err := h.bucketManager.SetBucketACL(r.Context(), tenantID, bucketName, createACL); err != nil {
+		undo()
+		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		return false
+	}
+	return true
 }
 
 // recreateOwnBucket answers the creation of a bucket its requester already
@@ -1471,14 +1486,8 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 		"bucket":     bucketName,
 		"object":     objectKey,
 		"userExists": userExists,
-		"userID": func() string {
-			if user != nil {
-				return user.ID
-			} else {
-				return "nil"
-			}
-		}(),
-		"hasAuth": r.Header.Get("Authorization") != "",
+		"userID":     userIDOrNil(user),
+		"hasAuth":    r.Header.Get("Authorization") != "",
 	}).Debug("GetObject: User authentication status")
 
 	// Extract actual bucket tenant ID for permission checking. Global buckets
@@ -1491,14 +1500,8 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 	// without one, the bucket's public access decides.
 	var shareTenantID string
 	allowedByShare := false
-	if !userExists && h.shareManager != nil {
-		realBucket, realObject, tenantFromShare, err := h.validateShareAccess(r, bucketName, objectKey)
-		if err == nil {
-			shareTenantID = tenantFromShare
-			allowedByShare = true // shareTenantID is "" for a global bucket
-			bucketName = realBucket
-			objectKey = realObject
-		}
+	if !userExists {
+		bucketName, objectKey, shareTenantID, allowedByShare = h.sharedObject(r, bucketName, objectKey)
 	}
 
 	bucketPath := h.resolveBucketPath(r, bucketName, shareTenantID)
@@ -1527,21 +1530,7 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 	versionID := r.URL.Query().Get("versionId")
 	obj, reader, err := h.objectManager.GetObject(object.WithReadKey(r.Context(), customerKey), bucketPath, objectKey, versionID)
 	if err != nil {
-		if err == object.ErrObjectNotFound {
-			if h.handleVersionedObjectNotFound(w, r, bucketPath, objectKey, versionID) {
-				return
-			}
-			if h.bucketMissing(r.Context(), bucketPath) {
-				h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-				return
-			}
-			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
-			return
-		}
-		if h.writeCustomerKeyError(w, r, objectKey, err) || h.writeDataUnavailable(w, r, objectKey, err) || h.writeObjectNameError(w, r, objectKey, err) {
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), objectKey, r)
+		h.writeGetObjectError(w, r, bucketPath, bucketName, objectKey, versionID, err)
 		return
 	}
 	defer reader.Close()
@@ -1564,38 +1553,10 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rangeHeader := r.Header.Get("Range")
-	var rangeStart, rangeEnd int64
-	var isRangeRequest bool
-
-	if rangeHeader != "" {
-		var parseErr error
-		rangeStart, rangeEnd, parseErr = parseRangeHeader(rangeHeader, obj.Size)
-		if parseErr != nil {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", obj.Size))
-			h.writeError(w, "InvalidRange", parseErr.Error(), objectKey, r)
-			return
-		} else {
-			isRangeRequest = true
-		}
-
-		if isRangeRequest {
-			logrus.WithFields(logrus.Fields{
-				"bucket":     bucketName,
-				"object":     objectKey,
-				"rangeStart": rangeStart,
-				"rangeEnd":   rangeEnd,
-				"totalSize":  obj.Size,
-			}).Debug("GetObject: Range request detected")
-		}
-	} else if partsCount > 0 {
-		rangeStart, rangeEnd, isRangeRequest = partStart, partEnd, true
-	} else {
-		rangeStart = 0
-		rangeEnd = obj.Size - 1
-		isRangeRequest = false
+	rangeStart, rangeEnd, isRangeRequest, ok := h.readRange(w, r, obj, bucketName, objectKey, partStart, partEnd, partsCount)
+	if !ok {
+		return
 	}
-
 	h.setObjectHeaders(w, r, obj, isRangeRequest)
 	if partsCount > 0 {
 		w.Header().Set("x-amz-mp-parts-count", strconv.Itoa(partsCount))
@@ -1618,6 +1579,74 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// userIDOrNil is the ID of user, "nil" when there is none, for a log line.
+func userIDOrNil(user *auth.User) string {
+	if user == nil {
+		return "nil"
+	}
+	return user.ID
+}
+
+// sharedObject is the object an active share of bucketName/objectKey lets a
+// request without credentials read: its real bucket and key, and its tenant,
+// "" for a global bucket. ok is false when no share allows it.
+func (h *Handler) sharedObject(r *http.Request, bucketName, objectKey string) (string, string, string, bool) {
+	if h.shareManager == nil {
+		return bucketName, objectKey, "", false
+	}
+	realBucket, realObject, tenantID, err := h.validateShareAccess(r, bucketName, objectKey)
+	if err != nil {
+		return bucketName, objectKey, "", false
+	}
+	return realBucket, realObject, tenantID, true
+}
+
+// writeGetObjectError answers an object that could not be read: a version
+// or key that is not there, a bucket that is not, a customer key, data or
+// name refused, or an internal error.
+func (h *Handler) writeGetObjectError(w http.ResponseWriter, r *http.Request, bucketPath, bucketName, objectKey, versionID string, err error) {
+	switch {
+	case errors.Is(err, object.ErrObjectNotFound):
+		switch {
+		case h.handleVersionedObjectNotFound(w, r, bucketPath, objectKey, versionID):
+		case h.bucketMissing(r.Context(), bucketPath):
+			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
+		default:
+			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
+		}
+	case h.writeCustomerKeyError(w, r, objectKey, err) || h.writeDataUnavailable(w, r, objectKey, err) || h.writeObjectNameError(w, r, objectKey, err):
+	default:
+		h.writeError(w, "InternalError", err.Error(), objectKey, r)
+	}
+}
+
+// readRange is the range of obj a GET sends: the Range header's, the part
+// asked for, or all of it. It answers a range it cannot send itself.
+func (h *Handler) readRange(w http.ResponseWriter, r *http.Request, obj *object.Object, bucketName, objectKey string,
+	partStart, partEnd int64, partsCount int) (start, end int64, isRange, ok bool) {
+	rangeHeader := r.Header.Get("Range")
+	switch {
+	case rangeHeader != "":
+		start, end, err := parseRangeHeader(rangeHeader, obj.Size)
+		if err != nil {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", obj.Size))
+			h.writeError(w, "InvalidRange", err.Error(), objectKey, r)
+			return 0, 0, false, false
+		}
+		logrus.WithFields(logrus.Fields{
+			"bucket":     bucketName,
+			"object":     objectKey,
+			"rangeStart": start,
+			"rangeEnd":   end,
+			"totalSize":  obj.Size,
+		}).Debug("GetObject: Range request detected")
+		return start, end, true, true
+	case partsCount > 0:
+		return partStart, partEnd, true, true
+	}
+	return 0, obj.Size - 1, false, true
 }
 
 func (h *Handler) PutObject(w http.ResponseWriter, r *http.Request) {
@@ -2207,7 +2236,7 @@ func (h *Handler) PutObjectLockConfiguration(w http.ResponseWriter, r *http.Requ
 
 	bucketInfo, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err.Error() == "bucket not found" || err == bucket.ErrBucketNotFound {
+		if isBucketNotFound(err) {
 			logrus.Debug("PutObjectLockConfiguration - Bucket not found")
 			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
 			return
@@ -2223,59 +2252,21 @@ func (h *Handler) PutObjectLockConfiguration(w http.ResponseWriter, r *http.Requ
 	}
 	// Refused before anything changes: Object Lock is not turned on for a
 	// configuration that is not taken.
-	if newConfig.Rule != nil {
-		retention := newConfig.Rule.DefaultRetention
-		if retention == nil {
-			h.writeError(w, "MalformedXML",
-				"Object Lock Rule element must include DefaultRetention", bucketName, r)
-			return
+	if !objectLockRuleValid(newConfig) {
+		msg := "The XML you provided was not well-formed or did not validate against our published schema"
+		if newConfig.Rule.DefaultRetention == nil {
+			msg = "Object Lock Rule element must include DefaultRetention"
 		}
-		if err := bucket.ValidateDefaultRetention(retention.Mode, retention.Days, retention.Years); err != nil {
-			h.writeError(w, "MalformedXML",
-				"The XML you provided was not well-formed or did not validate against our published schema", bucketName, r)
-			return
-		}
+		h.writeError(w, "MalformedXML", msg, bucketName, r)
+		return
 	}
-
-	// Object Lock is turned on for a bucket that exists, as AWS allows: its
-	// versioning must be Enabled, and it is never turned off again.
 	if bucketInfo.ObjectLock == nil || !bucketInfo.ObjectLock.ObjectLockEnabled {
-		if newConfig.ObjectLockEnabled != "Enabled" {
-			h.writeError(w, "MalformedXML",
-				"The XML you provided was not well-formed or did not validate against our published schema", bucketName, r)
-			return
-		}
-		if bucketInfo.Versioning == nil || bucketInfo.Versioning.Status != "Enabled" {
-			h.writeError(w, "InvalidBucketState",
-				"Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration", bucketName, r)
-			return
-		}
-		if err := h.bucketManager.SetObjectLockConfig(r.Context(), tenantID, bucketName, &bucket.ObjectLockConfig{ObjectLockEnabled: true}); err != nil {
-			h.writeError(w, "InternalError", "Failed to enable Object Lock", bucketName, r)
-			return
-		}
-		logrus.WithField("bucket", bucketName).Info("PutObjectLockConfiguration - Object Lock enabled on an existing bucket")
-		if bucketInfo, err = h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName); err != nil {
-			h.writeError(w, "InternalError", "Failed to retrieve bucket info", bucketName, r)
+		if bucketInfo, ok = h.turnOnObjectLock(w, r, tenantID, bucketName, bucketInfo, newConfig); !ok {
 			return
 		}
 	}
+	applyObjectLockRule(bucketName, bucketInfo, newConfig)
 
-	if newConfig.Rule == nil {
-		bucketInfo.ObjectLock.Rule = nil
-		logrus.WithField("bucket", bucketName).Info("PutObjectLockConfiguration - Cleared default retention rule")
-	} else {
-		newMode := newConfig.Rule.DefaultRetention.Mode
-		newDays := calculateRetentionDays(newConfig.Rule.DefaultRetention.Years, newConfig.Rule.DefaultRetention.Days)
-		updateBucketRetentionConfig(bucketInfo, newConfig)
-		logrus.WithFields(logrus.Fields{
-			"bucket":  bucketName,
-			"newDays": newDays,
-			"mode":    newMode,
-		}).Info("PutObjectLockConfiguration - Updated default retention rule")
-	}
-
-	// Guardar cambios en el bucket
 	if err := h.bucketManager.UpdateBucket(r.Context(), tenantID, bucketName, bucketInfo); err != nil {
 		logrus.WithError(err).Error("PutObjectLockConfiguration - Failed to update bucket")
 		h.writeError(w, "InternalError", "Failed to update Object Lock configuration", bucketName, r)
@@ -2285,6 +2276,68 @@ func (h *Handler) PutObjectLockConfiguration(w http.ResponseWriter, r *http.Requ
 	logrus.WithField("bucket", bucketName).Info("PutObjectLockConfiguration - Configuration saved successfully")
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// isBucketNotFound reports whether err says a bucket is not there, as any of
+// the layers says it.
+func isBucketNotFound(err error) bool {
+	return errors.Is(err, bucket.ErrBucketNotFound) || errors.Is(err, metadata.ErrBucketNotFound) ||
+		errors.Is(err, object.ErrBucketNotFound)
+}
+
+// objectLockRuleValid reports whether a configuration's rule, if it has one,
+// is a default retention that is valid.
+func objectLockRuleValid(cfg *ObjectLockConfiguration) bool {
+	if cfg.Rule == nil {
+		return true
+	}
+	retention := cfg.Rule.DefaultRetention
+	return retention != nil && bucket.ValidateDefaultRetention(retention.Mode, retention.Days, retention.Years) == nil
+}
+
+// turnOnObjectLock turns Object Lock on for a bucket that exists, as AWS
+// allows: the configuration must enable it and the bucket's versioning be
+// Enabled; it is never turned off again. It answers a refusal itself, and
+// gives the bucket as it is after.
+func (h *Handler) turnOnObjectLock(w http.ResponseWriter, r *http.Request, tenantID, bucketName string,
+	bucketInfo *bucket.Bucket, cfg *ObjectLockConfiguration) (*bucket.Bucket, bool) {
+	if cfg.ObjectLockEnabled != "Enabled" {
+		h.writeError(w, "MalformedXML",
+			"The XML you provided was not well-formed or did not validate against our published schema", bucketName, r)
+		return nil, false
+	}
+	if bucketInfo.Versioning == nil || bucketInfo.Versioning.Status != "Enabled" {
+		h.writeError(w, "InvalidBucketState",
+			"Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration", bucketName, r)
+		return nil, false
+	}
+	if err := h.bucketManager.SetObjectLockConfig(r.Context(), tenantID, bucketName, &bucket.ObjectLockConfig{ObjectLockEnabled: true}); err != nil {
+		h.writeError(w, "InternalError", "Failed to enable Object Lock", bucketName, r)
+		return nil, false
+	}
+	logrus.WithField("bucket", bucketName).Info("PutObjectLockConfiguration - Object Lock enabled on an existing bucket")
+	updated, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
+	if err != nil {
+		h.writeError(w, "InternalError", "Failed to retrieve bucket info", bucketName, r)
+		return nil, false
+	}
+	return updated, true
+}
+
+// applyObjectLockRule gives the bucket the configuration's default retention,
+// or clears it when the configuration has no rule.
+func applyObjectLockRule(bucketName string, bucketInfo *bucket.Bucket, cfg *ObjectLockConfiguration) {
+	if cfg.Rule == nil {
+		bucketInfo.ObjectLock.Rule = nil
+		logrus.WithField("bucket", bucketName).Info("PutObjectLockConfiguration - Cleared default retention rule")
+		return
+	}
+	updateBucketRetentionConfig(bucketInfo, cfg)
+	logrus.WithFields(logrus.Fields{
+		"bucket":  bucketName,
+		"newDays": calculateRetentionDays(cfg.Rule.DefaultRetention.Years, cfg.Rule.DefaultRetention.Days),
+		"mode":    cfg.Rule.DefaultRetention.Mode,
+	}).Info("PutObjectLockConfiguration - Updated default retention rule")
 }
 
 // Utility methods
@@ -2358,59 +2411,99 @@ func (h *Handler) getBucketPath(r *http.Request, bucketName string) string {
 	return tenantID + "/" + bucketName // Tenant-scoped bucket path
 }
 
-func (h *Handler) writeError(w http.ResponseWriter, code, message, resource string, r *http.Request) {
-	w.Header().Set("Content-Type", "application/xml")
-
-	statusCode := http.StatusInternalServerError
-	switch code {
-	// 400 Bad Request (AWS S3 standard)
-	case "InvalidArgument", "InvalidBucketName", "InvalidRequest", "MalformedXML", "MalformedPolicy",
+// s3ErrorStatus is the HTTP status of each S3 error code, as AWS answers it;
+// another code is a 500.
+var s3ErrorStatus = statusesOf(map[int][]string{
+	http.StatusBadRequest: {
+		"XAmzContentSHA256Mismatch",
+		"InvalidArgument", "InvalidBucketName", "InvalidRequest", "MalformedXML", "MalformedPolicy",
 		"MalformedPOSTRequest", "InvalidPolicyDocument", "InvalidTag", "InvalidPart", "InvalidPartOrder",
 		"IllegalVersioningConfigurationException", "BadDigest", "EntityTooSmall", "EntityTooLarge",
-		"InvalidDigest", "InvalidStorageClass", "XAmzContentSHA256Mismatch", "KeyTooLongError", "MetadataTooLarge",
-		"InvalidEncryptionAlgorithmError", "InvalidTargetBucketForLogging", "InvalidCompressionFormat", "OverMaxRecordSize",
-		"AuthorizationQueryParametersError", "InvalidURI", "AccessControlListNotSupported", "InvalidBucketAclWithObjectOwnership":
-		statusCode = http.StatusBadRequest
-	// 401 Unauthorized
-	case "Unauthorized":
-		statusCode = http.StatusUnauthorized
-	// 403 Forbidden — AWS S3 returns 403 (not 401) for signature/credential errors
-	case "AccessDenied", "AccountProblem", "AllAccessDisabled", "QuotaExceeded",
-		"InvalidAccessKeyId", "SignatureDoesNotMatch", "RequestExpired":
-		statusCode = http.StatusForbidden
-	// 404 Not Found (AWS S3 standard)
-	case "NoSuchBucket", "NoSuchKey", "NoSuchUpload", "ObjectLockConfigurationNotFoundError",
-		"NoSuchBucketPolicy", "NoSuchObjectLockConfiguration", "NoSuchLifecycleConfiguration",
-		"NoSuchCORSConfiguration", "NoSuchWebsiteConfiguration",
-		"ServerSideEncryptionConfigurationNotFoundError", "NoSuchPublicAccessBlockConfiguration",
-		"NoSuchConfiguration", "ReplicationConfigurationNotFoundError", "NoSuchVersion", "OwnershipControlsNotFoundError":
-		statusCode = http.StatusNotFound
-	// 405 Method Not Allowed
-	case "MethodNotAllowed":
-		statusCode = http.StatusMethodNotAllowed
-	// 409 Conflict
-	case "BucketAlreadyExists", "BucketAlreadyOwnedByYou", "BucketNotEmpty", "OperationAborted", "InvalidBucketState", "RestoreAlreadyInProgress":
-		statusCode = http.StatusConflict
-	case "PreconditionFailed":
-		statusCode = http.StatusPreconditionFailed
-	case "InvalidRange", "InvalidPartNumber":
-		statusCode = http.StatusRequestedRangeNotSatisfiable
-	case "InternalError":
+		"InvalidDigest", "InvalidStorageClass", "KeyTooLongError", "MetadataTooLarge",
+		"InvalidEncryptionAlgorithmError", "InvalidTargetBucketForLogging", "InvalidCompressionFormat",
+		"OverMaxRecordSize", "AuthorizationQueryParametersError", "InvalidURI", "AccessControlListNotSupported",
+		"InvalidBucketAclWithObjectOwnership",
+	},
+	http.StatusUnauthorized: {
+		"Unauthorized",
+	},
+	http.StatusForbidden: {
+		"AccessDenied", "AccountProblem", "AllAccessDisabled", "QuotaExceeded", "InvalidAccessKeyId",
+		"SignatureDoesNotMatch", "RequestExpired",
+	},
+	http.StatusNotFound: {
+		"NoSuchBucket", "NoSuchKey", "NoSuchUpload", "ObjectLockConfigurationNotFoundError", "NoSuchBucketPolicy",
+		"NoSuchObjectLockConfiguration", "NoSuchLifecycleConfiguration", "NoSuchCORSConfiguration",
+		"NoSuchWebsiteConfiguration", "ServerSideEncryptionConfigurationNotFoundError",
+		"NoSuchPublicAccessBlockConfiguration", "NoSuchConfiguration", "ReplicationConfigurationNotFoundError",
+		"NoSuchVersion", "OwnershipControlsNotFoundError",
+	},
+	http.StatusMethodNotAllowed: {
+		"MethodNotAllowed",
+	},
+	http.StatusConflict: {
+		"BucketAlreadyExists", "BucketAlreadyOwnedByYou", "BucketNotEmpty", "OperationAborted",
+		"InvalidBucketState", "RestoreAlreadyInProgress",
+	},
+	http.StatusPreconditionFailed: {
+		"PreconditionFailed",
+	},
+	http.StatusRequestedRangeNotSatisfiable: {
+		"InvalidRange", "InvalidPartNumber",
+	},
+	http.StatusNotImplemented: {
+		"NotImplemented",
+	},
+	http.StatusServiceUnavailable: {
+		"ServiceUnavailable", "SlowDown",
+	},
+	http.StatusInsufficientStorage: {
+		"InsufficientStorage",
+	},
+})
+
+func statusesOf(groups map[int][]string) map[string]int {
+	statuses := map[string]int{}
+	for status, codes := range groups {
+		for _, code := range codes {
+			statuses[code] = status
+		}
+	}
+	return statuses
+}
+
+// errorKeyCodes are the errors about a key, errorBucketCodes those about a
+// bucket: AWS names it in Key or in BucketName.
+var (
+	errorKeyCodes    = codeSet("NoSuchKey", "NoSuchVersion", "NoSuchObjectLockConfiguration")
+	errorBucketCodes = codeSet("NoSuchBucket", "BucketAlreadyExists", "BucketNotEmpty", "NoSuchLifecycleConfiguration", "NoSuchCORSConfiguration", "NoSuchBucketPolicy", "NoSuchWebsiteConfiguration", "ServerSideEncryptionConfigurationNotFoundError", "NoSuchPublicAccessBlockConfiguration", "ReplicationConfigurationNotFoundError")
+)
+
+func codeSet(codes ...string) map[string]bool {
+	set := make(map[string]bool, len(codes))
+	for _, code := range codes {
+		set[code] = true
+	}
+	return set
+}
+
+// internalErrorMessage is what an internal error tells a client: nothing of
+// the server, whose detail stays in its log.
+const internalErrorMessage = "We encountered an internal error. Please try again."
+
+func (h *Handler) writeError(w http.ResponseWriter, code, message, resource string, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	statusCode, known := s3ErrorStatus[code]
+	if !known {
 		statusCode = http.StatusInternalServerError
+	}
+	if code == "InternalError" {
 		// Log the real error internally but never expose server internals to clients.
 		logrus.WithFields(logrus.Fields{
 			"resource": resource,
 			"detail":   message,
 		}).Error("InternalError: suppressing detail from S3 response")
-		message = "We encountered an internal error. Please try again."
-	// 501 Not Implemented
-	case "NotImplemented":
-		statusCode = http.StatusNotImplemented
-	// 503 Service Unavailable
-	case "ServiceUnavailable", "SlowDown":
-		statusCode = http.StatusServiceUnavailable
-	case "InsufficientStorage":
-		statusCode = http.StatusInsufficientStorage
+		message = internalErrorMessage
 	}
 	if r != nil {
 		auth.NoteError(r.Context(), code, message)
@@ -2419,98 +2512,99 @@ func (h *Handler) writeError(w http.ResponseWriter, code, message, resource stri
 	// Generate IDs for both headers and XML body BEFORE WriteHeader
 	requestID := generateRequestID()
 	hostID := generateAmzId2()
-
-	// Set headers BEFORE WriteHeader
 	w.Header().Set("X-Amz-Request-Id", requestID)
 	w.Header().Set("X-Amz-Id-2", hostID)
 	w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
-
 	w.WriteHeader(statusCode)
-
 	if r != nil && r.Method == http.MethodHead {
 		return
 	}
-
-	// Write XML declaration (S3-compatible format)
 	w.Write([]byte(xml.Header))
-
-	// Build error response with correct field based on error type
-	errorResponse := Error{
-		Code:      code,
-		Message:   message,
-		RequestId: requestID,
-		HostId:    hostID,
+	errorResponse := errorResponseOf(code, message, resource, r)
+	errorResponse.RequestId, errorResponse.HostId = requestID, hostID
+	if logrus.IsLevelEnabled(logrus.DebugLevel) {
+		xmlBytes, _ := xml.Marshal(errorResponse)
+		logrus.WithFields(logrus.Fields{
+			"code":       code,
+			"statusCode": statusCode,
+			"resource":   resource,
+			"xml":        string(xmlBytes),
+		}).Debug("writeError: Sending error response")
 	}
-
-	// Use correct field based on error type (AWS S3 compatibility)
-	switch code {
-	case "NoSuchKey", "NoSuchVersion", "ObjectNotInActiveTierError", "NoSuchObjectLockConfiguration":
-		errorResponse.Key = resource
-	case "NoSuchBucket", "BucketAlreadyExists", "BucketNotEmpty", "NoSuchLifecycleConfiguration",
-		"NoSuchCORSConfiguration", "NoSuchBucketPolicy", "NoSuchWebsiteConfiguration",
-		"ServerSideEncryptionConfigurationNotFoundError", "NoSuchPublicAccessBlockConfiguration",
-		"ReplicationConfigurationNotFoundError":
-		errorResponse.BucketName = resource
-
-	// Auth errors: AWS includes AWSAccessKeyId in the response body.
-	// Extract it from the request so SDK clients can correlate the failed key.
-	case "InvalidAccessKeyId", "SignatureDoesNotMatch":
-		if r != nil {
-			if ak := r.URL.Query().Get("AWSAccessKeyId"); ak != "" {
-				errorResponse.AWSAccessKeyId = ak
-			} else if cred := r.URL.Query().Get("X-Amz-Credential"); cred != "" {
-				if idx := strings.Index(cred, "/"); idx > 0 {
-					errorResponse.AWSAccessKeyId = cred[:idx]
-				}
-			} else if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "AWS ") {
-				if parts := strings.SplitN(auth[4:], ":", 2); len(parts) == 2 {
-					errorResponse.AWSAccessKeyId = parts[0]
-				}
-			}
-		}
-
-	// An expired presigned URL is AccessDenied with when it expired, as AWS
-	// answers it, so a client can tell a clock skew.
-	case "RequestExpired":
-		errorResponse.Code, errorResponse.Message = "AccessDenied", "Request has expired"
-		now := time.Now().UTC().Format(time.RFC3339)
-		errorResponse.ServerTime = now
-		if r != nil {
-			errorResponse.XAmzExpires = r.URL.Query().Get("X-Amz-Expires")
-		}
-		if r != nil {
-			// V2 presigned: Expires is a Unix timestamp
-			if exp := r.URL.Query().Get("Expires"); exp != "" {
-				if ts, err := strconv.ParseInt(exp, 10, 64); err == nil {
-					errorResponse.ExpiresDate = time.Unix(ts, 0).UTC().Format(time.RFC3339)
-				}
-			}
-			// V4 presigned: expiration = X-Amz-Date + X-Amz-Expires seconds
-			if amzDate := r.URL.Query().Get("X-Amz-Date"); amzDate != "" {
-				if expSecs := r.URL.Query().Get("X-Amz-Expires"); expSecs != "" {
-					if t, err := time.Parse("20060102T150405Z", amzDate); err == nil {
-						if secs, err := strconv.ParseInt(expSecs, 10, 64); err == nil {
-							errorResponse.ExpiresDate = t.Add(time.Duration(secs) * time.Second).UTC().Format(time.RFC3339)
-						}
-					}
-				}
-			}
-		}
-
-	default:
-		errorResponse.Resource = resource
-	}
-
-	// Debug: Log error XML for troubleshooting
-	xmlBytes, _ := xml.Marshal(errorResponse)
-	logrus.WithFields(logrus.Fields{
-		"code":       code,
-		"statusCode": statusCode,
-		"resource":   resource,
-		"xml":        string(xmlBytes),
-	}).Debug("writeError: Sending error response")
-
 	xml.NewEncoder(w).Encode(errorResponse)
+}
+
+// errorResponseOf is the body of an S3 error, naming what it is about as AWS
+// does: the key, the bucket, the access key of an auth error, or the
+// resource.
+func errorResponseOf(code, message, resource string, r *http.Request) Error {
+	resp := Error{Code: code, Message: message}
+	switch {
+	case errorKeyCodes[code]:
+		resp.Key = resource
+	case errorBucketCodes[code]:
+		resp.BucketName = resource
+	case code == "InvalidAccessKeyId" || code == "SignatureDoesNotMatch":
+		// SDK clients correlate the failed key with it.
+		resp.AWSAccessKeyId = accessKeyOfRequest(r)
+	case code == "RequestExpired":
+		expiredRequestDetails(&resp, r)
+	default:
+		resp.Resource = resource
+	}
+	return resp
+}
+
+// accessKeyOfRequest is the access key a request was signed with: a V2 or V4
+// presigned URL's, or a V2 Authorization header's.
+func accessKeyOfRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	q := r.URL.Query()
+	if ak := q.Get("AWSAccessKeyId"); ak != "" {
+		return ak
+	}
+	if cred := q.Get("X-Amz-Credential"); cred != "" {
+		if idx := strings.Index(cred, "/"); idx > 0 {
+			return cred[:idx]
+		}
+		return ""
+	}
+	if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "AWS ") {
+		if parts := strings.SplitN(authz[4:], ":", 2); len(parts) == 2 {
+			return parts[0]
+		}
+	}
+	return ""
+}
+
+// expiredRequestDetails make an expired presigned URL AccessDenied with when
+// it expired, as AWS answers it, so a client can tell a clock skew.
+func expiredRequestDetails(resp *Error, r *http.Request) {
+	resp.Code, resp.Message = "AccessDenied", "Request has expired"
+	resp.ServerTime = time.Now().UTC().Format(time.RFC3339)
+	if r == nil {
+		return
+	}
+	q := r.URL.Query()
+	resp.XAmzExpires = q.Get("X-Amz-Expires")
+	// V2 presigned: Expires is a Unix timestamp
+	if exp := q.Get("Expires"); exp != "" {
+		if ts, err := strconv.ParseInt(exp, 10, 64); err == nil {
+			resp.ExpiresDate = time.Unix(ts, 0).UTC().Format(time.RFC3339)
+		}
+	}
+	// V4 presigned: expiration = X-Amz-Date + X-Amz-Expires seconds
+	amzDate, expSecs := q.Get("X-Amz-Date"), q.Get("X-Amz-Expires")
+	if amzDate == "" || expSecs == "" {
+		return
+	}
+	t, dateErr := time.Parse("20060102T150405Z", amzDate)
+	secs, secsErr := strconv.ParseInt(expSecs, 10, 64)
+	if dateErr == nil && secsErr == nil {
+		resp.ExpiresDate = t.Add(time.Duration(secs) * time.Second).UTC().Format(time.RFC3339)
+	}
 }
 
 // parseRangeHeader parses HTTP Range header (e.g., "bytes=0-1023" or "bytes=1024-")

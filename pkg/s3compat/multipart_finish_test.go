@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -156,4 +157,31 @@ func TestCompleteMultipartUploadHonoursWriteConditions(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code, "If-Match on the current ETag")
 	w, _, _ = complete("/conditions/missing", map[string]string{"If-Match": etag})
 	refused(w, http.StatusNotFound, "NoSuchKey", "If-Match on a key without an object")
+}
+
+// brokenCompletion completes nothing: its store fails, naming where it is.
+type brokenCompletion struct{ object.Manager }
+
+func (brokenCompletion) CompleteMultipartUpload(context.Context, string, []object.Part) (*object.Object, error) {
+	time.Sleep(50 * time.Millisecond)
+	return nil, errors.New("open /srv/maxiofs/data/.uploads/part-7: input/output error")
+}
+
+// A completion that fails after it is kept alive answers its error in the
+// body, as AWS does; an internal one tells nothing of the server, as every
+// internal error answers.
+func TestALongCompletionThatFailsTellsNothingOfTheServer(t *testing.T) {
+	env := setupCompleteS3Environment(t)
+	defer env.cleanup()
+	former := completionKeepalive
+	completionKeepalive = 10 * time.Millisecond
+	defer func() { completionKeepalive = former }()
+	require.NoError(t, env.bucketManager.CreateBucket(t.Context(), env.tenantID, "broken", env.userID))
+	id, complete := env.startUploadInParts(t, "/broken/k", nil, []byte("data"))
+	env.handler.objectManager = brokenCompletion{env.handler.objectManager}
+
+	w := env.sendSigned("POST", "/broken/k?uploadId="+id, []byte(complete), nil)
+	require.Equal(t, http.StatusOK, w.Code, "answered before it ended")
+	assert.Contains(t, w.Body.String(), "<Code>InternalError</Code>")
+	assert.NotContains(t, w.Body.String(), "/srv/maxiofs", "the server's paths stay in its log")
 }

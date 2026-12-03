@@ -675,82 +675,24 @@ func (h *Handler) SelectObjectContent(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucketName := vars["bucket"]
 	objectKey := getObjectKey(r)
-
 	addS3CompatHeaders(w)
-
 	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionGetObject) {
 		return
 	}
-
-	bucketPath := h.resolveBucketPath(r, bucketName, "")
-
-	// ── Parse request ────────────────────────────────────────────────────────
-
 	var req selectObjectContentRequest
 	if err := decodeS3ControlXML(w, r, &req); err != nil {
 		h.writeError(w, "MalformedXML", "The XML you provided was not well-formed", bucketName, r)
 		return
 	}
-
-	if strings.ToUpper(req.ExpressionType) != "SQL" {
-		h.writeError(w, "InvalidRequest", "ExpressionType must be SQL", bucketName, r)
+	if refusal := selectRequestRefusal(&req); refusal != "" {
+		h.writeError(w, "InvalidRequest", refusal, bucketName, r)
 		return
 	}
-	if strings.TrimSpace(req.Expression) == "" {
-		h.writeError(w, "InvalidRequest", "Expression is required", bucketName, r)
-		return
-	}
-	if !selectCompressionSupported(req.InputSerialization.CompressionType) {
-		h.writeError(w, "InvalidRequest",
-			"CompressionType "+req.InputSerialization.CompressionType+" is not supported: it is NONE, GZIP or BZIP2", bucketName, r)
-		return
-	}
-	in := req.InputSerialization
-	if in.CSV == nil && in.JSON == nil && in.Parquet == nil {
-		h.writeError(w, "InvalidRequest", "InputSerialization must specify CSV, JSON or Parquet", bucketName, r)
-		return
-	}
-	// Parquet compresses its columns itself: the object as a whole is not.
-	if ct := strings.ToUpper(in.CompressionType); in.Parquet != nil && ct != "" && ct != "NONE" {
-		h.writeError(w, "InvalidRequest", "CompressionType must be NONE for Parquet input", bucketName, r)
-		return
-	}
-	if req.InputSerialization.JSON != nil {
-		jsonType := strings.ToUpper(req.InputSerialization.JSON.Type)
-		if jsonType != "" && jsonType != "LINES" {
-			h.writeError(w, "InvalidRequest", "JSON InputSerialization Type must be LINES", bucketName, r)
-			return
-		}
-	}
-	if req.OutputSerialization.CSV == nil && req.OutputSerialization.JSON == nil {
-		h.writeError(w, "InvalidRequest", "OutputSerialization must specify CSV or JSON", bucketName, r)
-		return
-	}
-
-	// ── Fetch object data ────────────────────────────────────────────────────
-
-	customerKey, ok := h.customerKey(w, r, objectKeyHeaders, objectKey)
+	reader, ok := h.openSelectObject(w, r, h.resolveBucketPath(r, bucketName, ""), objectKey)
 	if !ok {
 		return
 	}
-	selected, reader, err := h.objectManager.GetObject(object.WithReadKey(r.Context(), customerKey), bucketPath, objectKey)
-	if err != nil {
-		if err == object.ErrObjectNotFound {
-			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
-			return
-		}
-		if h.writeCustomerKeyError(w, r, objectKey, err) || h.writeDataUnavailable(w, r, objectKey, err) {
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), objectKey, r)
-		return
-	}
 	defer reader.Close()
-	if h.writeCustomerKeyError(w, r, objectKey, object.CheckCustomerKey(selected, customerKey)) {
-		return
-	}
-
-	// ── Load into in-memory SQLite ───────────────────────────────────────────
 
 	// The engine loads the object into a database before querying it, so that
 	// database is backed by a temporary file rather than by RAM: a large object
@@ -758,22 +700,13 @@ func (h *Handler) SelectObjectContent(w http.ResponseWriter, r *http.Request) {
 	// shares with every other request. It goes in the storage root, as an
 	// upload's temporary file does and named like one: the system's /tmp may be
 	// RAM, every walk of the root skips the name and a restart removes it.
-	scratch, scratchErr := os.CreateTemp(h.dataDir, "maxiofs-upload-select-*.db")
-	if scratchErr != nil {
+	db, scratchPath, err := openSelectDB(h.dataDir)
+	if err != nil {
 		h.writeError(w, "InternalError", "failed to initialise query engine", objectKey, r)
 		return
 	}
-	scratchPath := scratch.Name()
-	_ = scratch.Close()
 	defer os.Remove(scratchPath)
-
-	db, dbErr := sql.Open("sqlite", scratchPath+"?_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)")
-	if dbErr != nil {
-		h.writeError(w, "InternalError", "failed to initialise query engine", objectKey, r)
-		return
-	}
 	defer db.Close()
-	db.SetMaxOpenConns(1) // all operations must share one connection
 
 	source := &selectSource{r: reader}
 	input, err := selectInput(req.InputSerialization.CompressionType, source)
@@ -786,62 +719,22 @@ func (h *Handler) SelectObjectContent(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, "InternalError", err.Error(), objectKey, r)
 		return
 	}
-
 	// BytesScanned is what was read of the stored object, BytesProcessed what
 	// the query read once it was decompressed.
-	var bytesProcessed int64
-	switch {
-	case in.Parquet != nil:
-		bytesProcessed, err = h.loadParquetObject(db, input)
-	case in.CSV != nil:
-		_, bytesProcessed, err = loadCSV(db, input, in.CSV)
-	default:
-		_, bytesProcessed, err = loadJSONLines(db, input)
-	}
-
+	bytesProcessed, err := h.loadSelectInput(db, req.InputSerialization, input)
 	if err != nil {
 		logrus.WithFields(logrus.Fields{
 			"bucket": bucketName,
 			"key":    objectKey,
 		}).WithError(err).Warn("SelectObjectContent: failed to load data")
-		if errors.Is(err, errSelectRecordTooLarge) {
-			h.writeError(w, "OverMaxRecordSize",
-				"The character number in one record is more than our max threshold, maxCharsPerRecord: 1,048,576", objectKey, r)
-			return
-		}
-		if errors.Is(err, errSelectParquetCodec) {
-			h.writeError(w, "InvalidRequest", "A column is compressed with a codec S3 Select does not read: it reads uncompressed, Snappy, GZIP, ZSTD, Brotli and LZ4_RAW columns", objectKey, r)
-			return
-		}
-		if errors.Is(err, errSelectRowGroupTooLarge) {
-			h.writeError(w, "InvalidRequest", "A row group is larger than 512 MB uncompressed, the most S3 Select reads", objectKey, r)
-			return
-		}
-		if errors.Is(err, errSelectTooLarge) {
-			h.writeError(w, "InvalidRequest",
-				fmt.Sprintf("The object decompresses to more than %d bytes, the most S3 Select reads", maxSelectDecompressed), objectKey, r)
-			return
-		}
-		switch selectInputFailure(input) {
-		case errSelectCompression:
-			h.writeError(w, "InvalidCompressionFormat",
-				"The file is not in a supported compression format. Only GZIP and BZIP2 are supported.", objectKey, r)
-		case errSelectTooLarge:
-			h.writeError(w, "InvalidRequest",
-				fmt.Sprintf("The object decompresses to more than %d bytes, the most S3 Select reads", maxSelectDecompressed), objectKey, r)
-		default:
-			h.writeError(w, "InvalidRequest", "Failed to parse input: "+err.Error(), objectKey, r)
-		}
+		code, msg := selectLoadFailure(err, input)
+		h.writeError(w, code, msg, objectKey, r)
 		return
 	}
 
-	// ── Stream event-stream response ─────────────────────────────────────────
-
 	w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
 	w.WriteHeader(http.StatusOK)
-
 	flusher, _ := w.(http.Flusher)
-
 	bytesReturned, queryErr := streamSelectResults(r.Context(), w, db, req.Expression, req.OutputSerialization, flusher)
 	if queryErr != nil {
 		logrus.WithFields(logrus.Fields{
@@ -851,15 +744,118 @@ func (h *Handler) SelectObjectContent(w http.ResponseWriter, r *http.Request) {
 		}).WithError(queryErr).Warn("SelectObjectContent: query failed")
 		// Headers already sent; write an error event instead of changing status.
 		_ = writeSelectErrorEvent(w, "QueryFailed", queryErr.Error())
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return
+	} else {
+		_ = writeStatsEvent(w, source.n, bytesProcessed, bytesReturned)
+		_ = writeEndEvent(w)
 	}
-
-	_ = writeStatsEvent(w, source.n, bytesProcessed, bytesReturned)
-	_ = writeEndEvent(w)
 	if flusher != nil {
 		flusher.Flush()
 	}
+}
+
+// selectRequestRefusal is why S3 Select cannot run req, "" when it can: an
+// SQL expression over CSV, JSON lines or Parquet, NONE, GZIP or BZIP2 except
+// for Parquet, which compresses its columns itself, into CSV or JSON.
+func selectRequestRefusal(req *selectObjectContentRequest) string {
+	in := req.InputSerialization
+	compression := strings.ToUpper(in.CompressionType)
+	switch {
+	case strings.ToUpper(req.ExpressionType) != "SQL":
+		return "ExpressionType must be SQL"
+	case strings.TrimSpace(req.Expression) == "":
+		return "Expression is required"
+	case !selectCompressionSupported(in.CompressionType):
+		return "CompressionType " + in.CompressionType + " is not supported: it is NONE, GZIP or BZIP2"
+	case in.CSV == nil && in.JSON == nil && in.Parquet == nil:
+		return "InputSerialization must specify CSV, JSON or Parquet"
+	case in.Parquet != nil && compression != "" && compression != "NONE":
+		return "CompressionType must be NONE for Parquet input"
+	case in.JSON != nil && in.JSON.Type != "" && strings.ToUpper(in.JSON.Type) != "LINES":
+		return "JSON InputSerialization Type must be LINES"
+	case req.OutputSerialization.CSV == nil && req.OutputSerialization.JSON == nil:
+		return "OutputSerialization must specify CSV or JSON"
+	}
+	return ""
+}
+
+// openSelectObject opens the object S3 Select reads, with its customer key;
+// it answers a refusal itself.
+func (h *Handler) openSelectObject(w http.ResponseWriter, r *http.Request, bucketPath, objectKey string) (io.ReadCloser, bool) {
+	customerKey, ok := h.customerKey(w, r, objectKeyHeaders, objectKey)
+	if !ok {
+		return nil, false
+	}
+	selected, reader, err := h.objectManager.GetObject(object.WithReadKey(r.Context(), customerKey), bucketPath, objectKey)
+	if err != nil {
+		switch {
+		case errors.Is(err, object.ErrObjectNotFound):
+			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
+		case h.writeCustomerKeyError(w, r, objectKey, err) || h.writeDataUnavailable(w, r, objectKey, err):
+		default:
+			h.writeError(w, "InternalError", err.Error(), objectKey, r)
+		}
+		return nil, false
+	}
+	if h.writeCustomerKeyError(w, r, objectKey, object.CheckCustomerKey(selected, customerKey)) {
+		reader.Close()
+		return nil, false
+	}
+	return reader, true
+}
+
+// openSelectDB is the database a query runs in: a temporary file under
+// dataDir, which the caller removes.
+func openSelectDB(dataDir string) (*sql.DB, string, error) {
+	scratch, err := os.CreateTemp(dataDir, "maxiofs-upload-select-*.db")
+	if err != nil {
+		return nil, "", err
+	}
+	scratchPath := scratch.Name()
+	_ = scratch.Close()
+	db, err := sql.Open("sqlite", scratchPath+"?_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)")
+	if err != nil {
+		_ = os.Remove(scratchPath)
+		return nil, "", err
+	}
+	db.SetMaxOpenConns(1) // all operations must share one connection
+	return db, scratchPath, nil
+}
+
+// loadSelectInput loads input into db as the request reads it, and gives
+// the bytes the query reads.
+func (h *Handler) loadSelectInput(db *sql.DB, in selectInputSerial, input io.Reader) (int64, error) {
+	var bytesProcessed int64
+	var err error
+	switch {
+	case in.Parquet != nil:
+		bytesProcessed, err = h.loadParquetObject(db, input)
+	case in.CSV != nil:
+		_, bytesProcessed, err = loadCSV(db, input, in.CSV)
+	default:
+		_, bytesProcessed, err = loadJSONLines(db, input)
+	}
+	return bytesProcessed, err
+}
+
+// selectLoadFailure is the S3 error, and its message, of input that could not
+// be loaded.
+func selectLoadFailure(err error, input io.Reader) (code, msg string) {
+	tooLarge := fmt.Sprintf("The object decompresses to more than %d bytes, the most S3 Select reads", maxSelectDecompressed)
+	switch {
+	case errors.Is(err, errSelectRecordTooLarge):
+		return "OverMaxRecordSize", "The character number in one record is more than our max threshold, maxCharsPerRecord: 1,048,576"
+	case errors.Is(err, errSelectParquetCodec):
+		return "InvalidRequest", "A column is compressed with a codec S3 Select does not read: it reads uncompressed, Snappy, GZIP, ZSTD, Brotli and LZ4_RAW columns"
+	case errors.Is(err, errSelectRowGroupTooLarge):
+		return "InvalidRequest", "A row group is larger than 512 MB uncompressed, the most S3 Select reads"
+	case errors.Is(err, errSelectTooLarge):
+		return "InvalidRequest", tooLarge
+	}
+	switch selectInputFailure(input) {
+	case errSelectCompression:
+		return "InvalidCompressionFormat", "The file is not in a supported compression format. Only GZIP and BZIP2 are supported."
+	case errSelectTooLarge:
+		return "InvalidRequest", tooLarge
+	}
+	return "InvalidRequest", "Failed to parse input: " + err.Error()
 }

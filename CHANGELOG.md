@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- A multipart completion that failed after its keep-alive started gave an internal error's detail, such as a server path, in the body: it answers as every internal error does, and the detail stays in the log.
+- A form upload whose `success_action_redirect` was not an http or https URL answered `400` after the object was written: it is refused before anything is written.
+- `CopyObject` from a source version that is not there answered `NoSuchKey`: it answers `NoSuchVersion`, as AWS and `UploadPartCopy` do.
+- `PutBucketInventoryConfiguration` took a format other than CSV or JSON and wrote CSV, and dropped an `OptionalField` it does not know: both are refused with `InvalidArgument`.
 - A bucket's notifications set in the console were never sent, and S3 did not see them: they are the bucket's own configuration, which S3 reads and sends from, with each rule's state and headers. Those set before are moved to it at start.
 - The last notification rule of a bucket could not be removed in the console.
 - A notification event named no `configurationId`: it names the configuration it is sent for, as in AWS. A webhook that fails is tried three times, as documented.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -373,33 +374,16 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	partNumberMarker := 0
-	if markerStr := r.URL.Query().Get("part-number-marker"); markerStr != "" {
-		parsed, err := strconv.Atoi(markerStr)
-		if err != nil || parsed < 0 {
-			h.writeError(w, "InvalidArgument", "Argument part-number-marker must be a non-negative integer", uploadID, r)
-			return
-		}
-		partNumberMarker = parsed
-	}
-
-	maxParts := 1000
-	if maxPartsStr := r.URL.Query().Get("max-parts"); maxPartsStr != "" {
-		parsed, err := strconv.Atoi(maxPartsStr)
-		if err != nil || parsed <= 0 {
-			h.writeError(w, "InvalidArgument", "Argument max-parts must be a positive integer", uploadID, r)
-			return
-		}
-		if parsed > 1000 {
-			parsed = 1000 // S3 spec cap
-		}
-		maxParts = parsed
+	partNumberMarker, maxParts, refusal := partsPage(r.URL.Query())
+	if refusal != "" {
+		h.writeError(w, "InvalidArgument", refusal, uploadID, r)
+		return
 	}
 
 	// List parts
 	parts, err := h.objectManager.ListParts(r.Context(), uploadID)
 	if err != nil {
-		if err == object.ErrUploadNotFound {
+		if errors.Is(err, object.ErrUploadNotFound) {
 			h.writeError(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID, r)
 			return
 		}
@@ -433,6 +417,28 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.writeXMLResponse(w, http.StatusOK, result)
+}
+
+// partsPage is the page of an upload's parts a request asks for: after
+// part-number-marker, max-parts at most, never more than 1000. refusal says
+// what is wrong with them, "" when nothing.
+func partsPage(q url.Values) (marker, maxParts int, refusal string) {
+	maxParts = 1000
+	if s := q.Get("part-number-marker"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return 0, 0, "Argument part-number-marker must be a non-negative integer"
+		}
+		marker = n
+	}
+	if s := q.Get("max-parts"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 {
+			return 0, 0, "Argument max-parts must be a positive integer"
+		}
+		maxParts = min(n, 1000)
+	}
+	return marker, maxParts, ""
 }
 
 type multipartListItem struct {
@@ -666,81 +672,53 @@ func (h *Handler) CompleteMultipartUpload(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Parse the complete multipart upload request
-	var completeRequest CompleteMultipartUploadRequest
-	if err := decodeS3ControlXML(w, r, &completeRequest); err != nil {
-		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
+	parts, ok := h.completionParts(w, r, objectKey)
+	if !ok {
 		return
 	}
-	defer r.Body.Close()
-
-	// Validate parts
-	if len(completeRequest.Parts) == 0 {
-		h.writeError(w, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema", objectKey, r)
-		return
-	}
-
-	// Convert to internal Part structure
-	parts := make([]object.Part, len(completeRequest.Parts))
-	for i, part := range completeRequest.Parts {
-		parts[i] = object.Part{
-			PartNumber: part.PartNumber,
-			ETag:       part.ETag,
-		}
-	}
-
 	if finished != nil {
 		h.writeFinishedCompletion(w, r, finished, parts, bucketName, objectKey)
 		return
 	}
-
 	if h.writePartTooSmall(w, r, uploadID, objectKey, parts) {
 		return
 	}
-
 	// The conditions are decided here, while an error can still be its own
 	// status, and again under the key's lock as the upload completes.
 	if err := h.objectManager.CheckWriteConditions(r.Context(), bucketPath, objectKey, r.Header); err != nil {
 		h.writeObjectWriteError(w, r, err, bucketName, objectKey)
 		return
 	}
-
-	var storedCannedACL string
-	if h.metadataStore != nil {
-		if uploadMeta, metaErr := h.metadataStore.GetMultipartUpload(r.Context(), uploadID); metaErr == nil && uploadMeta != nil {
-			storedCannedACL = object.UploadCannedACL(uploadMeta.Metadata)
-		}
-	}
+	storedCannedACL := h.uploadCannedACL(r, uploadID)
 
 	// Run the heavy processing in the background.
 	// Request values are preserved, but cancellation is tied to the server
 	// lifecycle instead of the client connection. If the client times out and
 	// reconnects, the file must already be assembled; if the server shuts down,
 	// shutdown waits for this worker before closing the stores.
-	type completionResult struct {
-		obj *object.Object
-		err error
-	}
-	resultCh := make(chan completionResult, 1)
+	resultCh := make(chan completionOutcome, 1)
 	var versionID atomic.Pointer[string]
 	bgCtx := h.backgroundJobContext(object.WithVersionNotice(object.WithWriteConditions(r.Context(), r.Header),
 		func(id string) { versionID.Store(&id) }))
 	if !h.runBackground("S3 complete multipart upload", func() {
 		obj, err := h.objectManager.CompleteMultipartUpload(bgCtx, uploadID, parts)
-		resultCh <- completionResult{obj, err}
+		resultCh <- completionOutcome{obj, err}
 	}) {
 		h.writeError(w, "ServiceUnavailable", "server is shutting down", objectKey, r)
 		return
 	}
-
-	ticker := time.NewTicker(completionKeepalive)
-	defer ticker.Stop()
-
-	// A completion that ends before the first keepalive is answered whole: its
-	// headers name its version, and a refusal has its own status.
-	var res completionResult
-	select {
-	case res = <-resultCh:
+	res, started, ok := awaitCompletion(w, r, resultCh, &versionID)
+	if !ok {
+		return
+	}
+	result := CompleteMultipartUploadResult{
+		Location: h.buildLocationURL(r, bucketName, objectKey),
+		Bucket:   bucketName,
+		Key:      objectKey,
+	}
+	if !started {
+		// A completion that ends before the first keepalive is answered whole:
+		// its headers name its version, and a refusal has its own status.
 		if res.err != nil {
 			h.writeError(w, completionErrorCode(res.err), res.err.Error(), objectKey, r)
 			return
@@ -751,122 +729,164 @@ func (h *Handler) CompleteMultipartUpload(w http.ResponseWriter, r *http.Request
 		if res.obj.VersionID != "" {
 			w.Header().Set("x-amz-version-id", res.obj.VersionID)
 		}
-		h.writeXMLResponse(w, http.StatusOK, CompleteMultipartUploadResult{
-			Location: h.buildLocationURL(r, bucketName, objectKey),
-			Bucket:   bucketName,
-			Key:      objectKey,
-			ETag:     QuoteETag(res.obj.ETag),
-		})
+		result.ETag = QuoteETag(res.obj.ETag)
+		h.writeXMLResponse(w, http.StatusOK, result)
 		h.notifyCompletion(bgCtx, r, bucketName, objectKey, res.obj)
 		return
-	case <-ticker.C:
-	case <-r.Context().Done():
+	}
+	if res.err != nil {
+		writeCompletionErrorInBody(w, bucketName, objectKey, uploadID, res.err)
 		return
 	}
+	if res.obj.VersionID != "" && versionID.Load() == nil {
+		// Headers already sent; version ID can only be delivered in a trailer,
+		// which most S3 clients don't support. Log it and move on.
+		logrus.WithField("versionID", res.obj.VersionID).Debug("CompleteMultipartUpload: version ID set after early 200, cannot set header")
+	}
+	// Apply x-amz-acl originally set during CreateMultipartUpload (if any).
+	if storedCannedACL != "" {
+		h.applyObjectCannedACLHeader(bgCtx, bucketPath, objectKey, storedCannedACL)
+	}
+	result.ETag = QuoteETag(res.obj.ETag)
+	if err := xml.NewEncoder(w).Encode(result); err != nil {
+		logrus.WithError(err).Error("Failed to encode CompleteMultipartUpload response")
+	}
+	flush(w)
+	h.notifyCompletion(bgCtx, r, bucketName, objectKey, res.obj)
+}
 
+// completionOutcome is what completing an upload gave.
+type completionOutcome struct {
+	obj *object.Object
+	err error
+}
+
+// completionParts are the parts a completion names, in its order; it answers
+// a document that names none, or is not XML, itself.
+func (h *Handler) completionParts(w http.ResponseWriter, r *http.Request, objectKey string) ([]object.Part, bool) {
+	var completeRequest CompleteMultipartUploadRequest
+	if err := decodeS3ControlXML(w, r, &completeRequest); err != nil {
+		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
+		return nil, false
+	}
+	defer r.Body.Close()
+	if len(completeRequest.Parts) == 0 {
+		h.writeError(w, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema", objectKey, r)
+		return nil, false
+	}
+	parts := make([]object.Part, len(completeRequest.Parts))
+	for i, part := range completeRequest.Parts {
+		parts[i] = object.Part{PartNumber: part.PartNumber, ETag: part.ETag}
+	}
+	return parts, true
+}
+
+// uploadCannedACL is the x-amz-acl an upload was started with, "" when none.
+func (h *Handler) uploadCannedACL(r *http.Request, uploadID string) string {
+	if h.metadataStore == nil {
+		return ""
+	}
+	uploadMeta, err := h.metadataStore.GetMultipartUpload(r.Context(), uploadID)
+	if err != nil || uploadMeta == nil {
+		return ""
+	}
+	return object.UploadCannedACL(uploadMeta.Metadata)
+}
+
+// awaitCompletion waits for a completion. One that takes longer than
+// completionKeepalive is answered 200 at once and kept alive with a space
+// every completionKeepalive, as AWS does: started says so. ok is false when
+// the client went away; the completion goes on without it.
+func awaitCompletion(w http.ResponseWriter, r *http.Request, results <-chan completionOutcome, versionID *atomic.Pointer[string]) (res completionOutcome, started, ok bool) {
+	ticker := time.NewTicker(completionKeepalive)
+	defer ticker.Stop()
+	select {
+	case res = <-results:
+		return res, false, true
+	case <-ticker.C:
+	case <-r.Context().Done():
+		return res, false, false
+	}
 	if id := versionID.Load(); id != nil {
 		w.Header().Set("x-amz-version-id", *id)
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(" ")) //nolint:errcheck
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
-
 	for {
+		w.Write([]byte(" ")) //nolint:errcheck
+		flush(w)
 		select {
-		case res = <-resultCh:
-			goto done
+		case res = <-results:
+			return res, true, true
 		case <-ticker.C:
-			w.Write([]byte(" ")) //nolint:errcheck
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
-			}
 		case <-r.Context().Done():
-			// Client disconnected; nothing to do — background goroutine will finish
-			// and the deduplication layer will handle any retried request.
-			return
+			// Client disconnected; the background completion finishes and the
+			// deduplication layer answers a retried request.
+			return res, true, false
 		}
 	}
+}
 
-done:
-	if res.err != nil {
-		// We already committed 200 OK, so embed the error in the body.
-		// AWS S3 uses this same pattern; compliant clients parse the body.
-		code := completionErrorCode(res.err)
-		logrus.WithFields(logrus.Fields{
-			"bucket":   bucketName,
-			"object":   objectKey,
-			"uploadId": uploadID,
-			"code":     code,
-		}).WithError(res.err).Error("CompleteMultipartUpload failed after 200 OK was sent")
-		w.Write([]byte(xml.Header)) //nolint:errcheck
-		errResp := struct {
-			XMLName  xml.Name `xml:"Error"`
-			Code     string   `xml:"Code"`
-			Message  string   `xml:"Message"`
-			Resource string   `xml:"Resource"`
-		}{
-			Code:     code,
-			Message:  res.err.Error(),
-			Resource: objectKey,
-		}
-		xml.NewEncoder(w).Encode(errResp) //nolint:errcheck
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		return
+// writeCompletionErrorInBody answers a completion that failed after its 200
+// was sent: in the body, as AWS does, which compliant clients read. An
+// internal error tells nothing of the server.
+func writeCompletionErrorInBody(w http.ResponseWriter, bucketName, objectKey, uploadID string, err error) {
+	code := completionErrorCode(err)
+	logrus.WithFields(logrus.Fields{
+		"bucket":   bucketName,
+		"object":   objectKey,
+		"uploadId": uploadID,
+		"code":     code,
+	}).WithError(err).Error("CompleteMultipartUpload failed after 200 OK was sent")
+	message := err.Error()
+	if code == "InternalError" {
+		message = internalErrorMessage
 	}
+	w.Write([]byte(xml.Header))       //nolint:errcheck
+	xml.NewEncoder(w).Encode(struct { //nolint:errcheck
+		XMLName  xml.Name `xml:"Error"`
+		Code     string   `xml:"Code"`
+		Message  string   `xml:"Message"`
+		Resource string   `xml:"Resource"`
+	}{Code: code, Message: message, Resource: objectKey})
+	flush(w)
+}
 
-	if res.obj.VersionID != "" && versionID.Load() == nil {
-		// Headers already sent; version ID can only be delivered in a trailer,
-		// which most S3 clients don't support. Log it and move on.
-		logrus.WithField("versionID", res.obj.VersionID).Debug("CompleteMultipartUpload: version ID set after early 200, cannot set header")
-	}
-
-	// Apply x-amz-acl originally set during CreateMultipartUpload (if any).
-	if storedCannedACL != "" {
-		h.applyObjectCannedACLHeader(bgCtx, bucketPath, objectKey, storedCannedACL)
-	}
-
-	result := CompleteMultipartUploadResult{
-		Location: h.buildLocationURL(r, bucketName, objectKey),
-		Bucket:   bucketName,
-		Key:      objectKey,
-		ETag:     QuoteETag(res.obj.ETag),
-	}
-	if err := xml.NewEncoder(w).Encode(result); err != nil {
-		logrus.WithError(err).Error("Failed to encode CompleteMultipartUpload response")
-	}
+// flush sends what w holds to the client, when it can.
+func flush(w http.ResponseWriter) {
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
-	h.notifyCompletion(bgCtx, r, bucketName, objectKey, res.obj)
 }
 
 // completionKeepalive is how often a completion still being assembled is sent
 // a space, which keeps its connection open.
 var completionKeepalive = 10 * time.Second
 
+// completionErrors are the S3 errors of a completion that failed, by cause.
+var completionErrors = []struct {
+	cause error
+	code  string
+}{
+	{object.ErrInvalidUploadID, "NoSuchUpload"},
+	{object.ErrUploadNotFound, "NoSuchUpload"},
+	{object.ErrInvalidPart, "InvalidPart"},
+	{object.ErrInvalidPartOrder, "InvalidPartOrder"},
+	{object.ErrPreconditionFailed, "PreconditionFailed"},
+	{object.ErrObjectNotFound, "NoSuchKey"},
+	{object.ErrBucketNotFound, "NoSuchBucket"},
+	{cluster.ErrClusterDegraded, "ServiceUnavailable"},
+}
+
 // completionErrorCode is the S3 error of a completion that failed.
 func completionErrorCode(err error) string {
+	for _, e := range completionErrors {
+		if errors.Is(err, e.cause) {
+			return e.code
+		}
+	}
 	switch {
-	case err == object.ErrInvalidUploadID || err == object.ErrUploadNotFound:
-		return "NoSuchUpload"
-	case err == object.ErrInvalidPart:
-		return "InvalidPart"
-	case err == object.ErrInvalidPartOrder:
-		return "InvalidPartOrder"
-	case errors.Is(err, object.ErrPreconditionFailed):
-		return "PreconditionFailed"
-	case errors.Is(err, object.ErrObjectNotFound):
-		return "NoSuchKey"
-	case errors.Is(err, object.ErrBucketNotFound):
-		return "NoSuchBucket"
-	case errors.Is(err, cluster.ErrClusterDegraded):
-		return "ServiceUnavailable"
 	case isQuotaExceeded(err):
 		return "QuotaExceeded"
 	case object.IsDiskFull(err):
@@ -933,13 +953,11 @@ func (h *Handler) UploadPartCopy(w http.ResponseWriter, r *http.Request, uploadI
 	vars := mux.Vars(r)
 	destBucket := vars["bucket"]
 	destKey := vars["object"]
-
-	sourceBucket, sourceKey, copySourceVersionID, err := parseCopySourceHeader(copySource)
+	sourceBucket, sourceKey, sourceVersionID, err := parseCopySourceHeader(copySource)
 	if err != nil {
 		h.writeError(w, "InvalidArgument", "Invalid copy source format", uploadID, r)
 		return
 	}
-
 	logrus.WithFields(logrus.Fields{
 		"uploadId":     uploadID,
 		"partNumber":   partNumber,
@@ -949,32 +967,16 @@ func (h *Handler) UploadPartCopy(w http.ResponseWriter, r *http.Request, uploadI
 	}).Info("UploadPartCopy: Processing copy part")
 
 	user, userExists := auth.GetUserFromContext(r.Context())
-	sourceBucketPath := h.getBucketPath(r, sourceBucket)
-	destTenantID := h.resolveBucketTenantID(r, destBucket)
-
-	sourceReadAction := auth.ActionGetObject
-	if copySourceVersionID != "" {
-		sourceReadAction = auth.ActionGetObjectVersion
-	}
-	if !h.requireObjectS3ActionOnVersion(w, r, sourceBucket, sourceKey,
-		sourceReadAction, copySourceVersionID) {
+	if !h.requireCopySourceRead(w, r, sourceBucket, sourceKey, sourceVersionID) {
 		return
 	}
-	if !h.validateBucketWritePermission(r, user, userExists, destTenantID, destBucket, destKey) {
+	if !h.validateBucketWritePermission(r, user, userExists, h.resolveBucketTenantID(r, destBucket), destBucket, destKey) {
 		h.writeError(w, "AccessDenied", "Access Denied", destKey, r)
 		return
 	}
-	if h.metadataStore != nil {
-		if _, uploadErr := h.metadataStore.GetMultipartUpload(r.Context(), uploadID); uploadErr != nil {
-			if uploadErr == metadata.ErrUploadNotFound {
-				h.writeError(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID, r)
-				return
-			}
-			h.writeError(w, "InternalError", uploadErr.Error(), uploadID, r)
-			return
-		}
+	if !h.requireUploadExists(w, r, uploadID) {
+		return
 	}
-
 	sourceCustomerKey, ok := h.customerKey(w, r, copySourceKeyHeaders, sourceKey)
 	if !ok {
 		return
@@ -983,94 +985,23 @@ func (h *Handler) UploadPartCopy(w http.ResponseWriter, r *http.Request, uploadI
 	if !ok {
 		return
 	}
-	sourceCtx := object.WithReadKey(r.Context(), sourceCustomerKey)
-
-	// Get source object
-	var sourceObj *object.Object
-	var reader io.ReadCloser
-	if copySourceVersionID != "" {
-		sourceObj, reader, err = h.objectManager.GetObject(sourceCtx, sourceBucketPath, sourceKey, copySourceVersionID)
-	} else {
-		sourceObj, reader, err = h.objectManager.GetObject(sourceCtx, sourceBucketPath, sourceKey)
-	}
-	if err != nil {
-		if err == object.ErrObjectNotFound {
-			if copySourceVersionID != "" {
-				h.writeError(w, "NoSuchVersion", "The specified version does not exist", sourceKey, r)
-				return
-			}
-			h.writeError(w, "NoSuchKey", "The specified source key does not exist", sourceKey, r)
-			return
-		}
-		if h.writeCustomerKeyError(w, r, sourceKey, err) || h.writeDataUnavailable(w, r, sourceKey, err) {
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), sourceKey, r)
+	sourceObj, reader, ok := h.openCopySource(w, r, sourceBucket, sourceKey, sourceVersionID, sourceCustomerKey)
+	if !ok {
 		return
 	}
 	defer reader.Close()
-	if h.writeCustomerKeyError(w, r, sourceKey, object.CheckCustomerKey(sourceObj, sourceCustomerKey)) {
+	partReader, ok := h.copyPartReader(w, r, reader, copySourceRange, sourceObj.Size, uploadID, partNumber)
+	if !ok {
 		return
-	}
-
-	if !h.validateCopySourceConditionals(w, r, sourceObj, sourceKey) {
-		return
-	}
-
-	// Parse range if specified
-	var partReader io.Reader
-	if copySourceRange != "" {
-		// Format: "bytes=start-end"
-		rangeStart, rangeEnd, err := parseCopySourceRange(copySourceRange, sourceObj.Size)
-		if errors.Is(err, errCopyRangeNotSatisfiable) {
-			h.writeError(w, "InvalidRange", "The requested range is not satisfiable", uploadID, r)
-			return
-		}
-		if err != nil {
-			h.writeError(w, "InvalidArgument", fmt.Sprintf("Invalid copy source range: %v", err), uploadID, r)
-			return
-		}
-
-		rangeSize := rangeEnd - rangeStart + 1
-
-		logrus.WithFields(logrus.Fields{
-			"uploadId":   uploadID,
-			"partNumber": partNumber,
-			"rangeStart": rangeStart,
-			"rangeEnd":   rangeEnd,
-			"rangeSize":  rangeSize,
-		}).Debug("UploadPartCopy: Using range")
-
-		// Skip to start position if needed
-		if rangeStart > 0 {
-			if _, err := io.CopyN(io.Discard, reader, rangeStart); err != nil {
-				h.writeError(w, "InternalError", fmt.Sprintf("Failed to seek to range start: %v", err), uploadID, r)
-				return
-			}
-		}
-
-		// Use LimitReader to read only the range size - streaming without loading into memory
-		partReader = io.LimitReader(reader, rangeSize)
-	} else {
-		// No range specified, use entire reader - streaming without loading into memory
-		logrus.WithFields(logrus.Fields{
-			"uploadId":   uploadID,
-			"partNumber": partNumber,
-			"sourceSize": sourceObj.Size,
-		}).Debug("UploadPartCopy: Streaming entire object")
-
-		partReader = reader
 	}
 
 	logrus.WithFields(logrus.Fields{
 		"uploadId":   uploadID,
 		"partNumber": partNumber,
 	}).Debug("UploadPartCopy: Uploading part with streaming")
-
-	// Upload the part with streaming reader - no memory loading
 	part, err := h.objectManager.UploadPart(object.WithWriteKey(r.Context(), uploadCustomerKey), uploadID, partNumber, partReader)
 	if err != nil {
-		if err == object.ErrUploadNotFound {
+		if errors.Is(err, object.ErrUploadNotFound) {
 			h.writeError(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID, r)
 			return
 		}
@@ -1081,20 +1012,68 @@ func (h *Handler) UploadPartCopy(w http.ResponseWriter, r *http.Request, uploadI
 		return
 	}
 	setCustomerKeyHeaders(w.Header(), uploadCustomerKey)
-
-	// Return copy part result
 	type CopyPartResult struct {
 		XMLName      xml.Name  `xml:"CopyPartResult"`
 		LastModified time.Time `xml:"LastModified"`
 		ETag         string    `xml:"ETag"`
 	}
+	h.writeXMLResponse(w, http.StatusOK, CopyPartResult{LastModified: time.Now(), ETag: QuoteETag(part.ETag)})
+}
 
-	result := CopyPartResult{
-		LastModified: time.Now(),
-		ETag:         QuoteETag(part.ETag),
+// requireUploadExists checks the multipart upload is there; it answers
+// NoSuchUpload, or an internal error, itself.
+func (h *Handler) requireUploadExists(w http.ResponseWriter, r *http.Request, uploadID string) bool {
+	if h.metadataStore == nil {
+		return true
 	}
+	_, err := h.metadataStore.GetMultipartUpload(r.Context(), uploadID)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, metadata.ErrUploadNotFound):
+		h.writeError(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID, r)
+	default:
+		h.writeError(w, "InternalError", err.Error(), uploadID, r)
+	}
+	return false
+}
 
-	h.writeXMLResponse(w, http.StatusOK, result)
+// copyPartReader is what a part copies of its source: the range asked for,
+// x-amz-copy-source-range, or all of it, streamed. It answers a range it
+// cannot read itself.
+func (h *Handler) copyPartReader(w http.ResponseWriter, r *http.Request, reader io.Reader, copySourceRange string, size int64, uploadID string, partNumber int) (io.Reader, bool) {
+	if copySourceRange == "" {
+		logrus.WithFields(logrus.Fields{
+			"uploadId":   uploadID,
+			"partNumber": partNumber,
+			"sourceSize": size,
+		}).Debug("UploadPartCopy: Streaming entire object")
+		return reader, true
+	}
+	rangeStart, rangeEnd, err := parseCopySourceRange(copySourceRange, size)
+	if errors.Is(err, errCopyRangeNotSatisfiable) {
+		h.writeError(w, "InvalidRange", "The requested range is not satisfiable", uploadID, r)
+		return nil, false
+	}
+	if err != nil {
+		h.writeError(w, "InvalidArgument", fmt.Sprintf("Invalid copy source range: %v", err), uploadID, r)
+		return nil, false
+	}
+	rangeSize := rangeEnd - rangeStart + 1
+	logrus.WithFields(logrus.Fields{
+		"uploadId":   uploadID,
+		"partNumber": partNumber,
+		"rangeStart": rangeStart,
+		"rangeEnd":   rangeEnd,
+		"rangeSize":  rangeSize,
+	}).Debug("UploadPartCopy: Using range")
+	if rangeStart > 0 {
+		if _, err := io.CopyN(io.Discard, reader, rangeStart); err != nil {
+			h.writeError(w, "InternalError", fmt.Sprintf("Failed to seek to range start: %v", err), uploadID, r)
+			return nil, false
+		}
+	}
+	return io.LimitReader(reader, rangeSize), true
 }
 
 // errCopyRangeNotSatisfiable is a copy range past the end of its source.

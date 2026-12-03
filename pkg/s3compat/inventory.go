@@ -140,11 +140,8 @@ func xmlToInternal(x inventoryConfigXML, bucketName, tenantID string) *inventory
 		dest = dest[idx+1:]
 	}
 
-	// Format: CSV→csv, JSON→json
+	// Format: CSV→csv, JSON→json; another is refused when the config is checked.
 	format := strings.ToLower(x.Destination.S3BucketDestination.Format)
-	if format != "csv" && format != "json" {
-		format = "csv" // safe default
-	}
 
 	// Frequency: Daily→daily, Weekly→weekly
 	freq := strings.ToLower(x.Schedule.Frequency)
@@ -160,12 +157,12 @@ func xmlToInternal(x inventoryConfigXML, bucketName, tenantID string) *inventory
 	// Map OptionalFields
 	if x.OptionalFields != nil {
 		for _, s3Name := range x.OptionalFields.Fields {
-			if internal, ok := s3FieldToInternal[s3Name]; ok {
-				// skip version fields already added above
-				if internal == inventory.FieldVersionID || internal == inventory.FieldIsLatest {
-					continue
-				}
-				fields = append(fields, internal)
+			internal, ok := s3FieldToInternal[s3Name]
+			switch {
+			case !ok:
+				fields = append(fields, s3Name) // unknown: refused when the config is checked
+			case internal != inventory.FieldVersionID && internal != inventory.FieldIsLatest:
+				fields = append(fields, internal) // the version fields are added above
 			}
 		}
 	}
@@ -248,38 +245,39 @@ func (h *Handler) PutBucketInventoryConfiguration(w http.ResponseWriter, r *http
 
 	cfg := xmlToInternal(x, bucketName, tenantID)
 
-	// Validate
-	if cfg.DestinationBucket == "" {
-		h.writeError(w, "InvalidArgument", "Destination bucket is required", bucketName, r)
-		return
-	}
-	if cfg.DestinationBucket == bucketName {
-		h.writeError(w, "InvalidArgument", "Destination bucket cannot be the same as the source bucket", bucketName, r)
+	if refusal := inventoryConfigRefusal(cfg, bucketName); refusal != "" {
+		h.writeError(w, "InvalidArgument", refusal, bucketName, r)
 		return
 	}
 	if !h.deliveryTargetAllowed(r, tenantID, cfg.DestinationBucket, cfg.DestinationPrefix) {
 		h.writeError(w, "InvalidArgument", "The destination bucket must be a bucket of the same tenant that the caller may write to", bucketName, r)
 		return
 	}
-	if cfg.Frequency != "daily" && cfg.Frequency != "weekly" {
-		h.writeError(w, "InvalidArgument", "Schedule frequency must be Daily or Weekly", bucketName, r)
-		return
-	}
-	if cfg.Format != "csv" && cfg.Format != "json" {
-		h.writeError(w, "InvalidArgument", "Format must be CSV or JSON", bucketName, r)
-		return
-	}
-	if !inventory.ValidateIncludedFields(cfg.IncludedFields) {
-		h.writeError(w, "InvalidArgument", "One or more OptionalFields values are invalid", bucketName, r)
-		return
-	}
-
 	if err := h.inventoryManager.UpsertConfigByID(r.Context(), cfg); err != nil {
 		h.writeError(w, "InternalError", err.Error(), bucketName, r)
 		return
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// inventoryConfigRefusal is what keeps cfg from being an inventory of
+// bucketName S3 can run, "" when nothing: a destination of its own, a known
+// frequency, format and fields.
+func inventoryConfigRefusal(cfg *inventory.InventoryConfig, bucketName string) string {
+	switch {
+	case cfg.DestinationBucket == "":
+		return "Destination bucket is required"
+	case cfg.DestinationBucket == bucketName:
+		return "Destination bucket cannot be the same as the source bucket"
+	case cfg.Frequency != "daily" && cfg.Frequency != "weekly":
+		return "Schedule frequency must be Daily or Weekly"
+	case cfg.Format != "csv" && cfg.Format != "json":
+		return "Format must be CSV or JSON"
+	case !inventory.ValidateIncludedFields(cfg.IncludedFields):
+		return "One or more OptionalFields values are invalid"
+	}
+	return ""
 }
 
 // DeleteBucketInventoryConfiguration handles DELETE /{bucket}?inventory&id={id}
