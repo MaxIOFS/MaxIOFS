@@ -78,6 +78,14 @@ func TestReconcileRepairsEntryThatDescribesOtherBytes(t *testing.T) {
 	if entry.ContentType != "text/plain" {
 		t.Errorf("content type = %q, want text/plain", entry.ContentType)
 	}
+	// The bucket's counts follow the repaired entry.
+	bucket, err := store.GetBucket(ctx, "", "bkt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bucket.TotalSize != int64(len(stored)) {
+		t.Errorf("bucket size = %d, want %d", bucket.TotalSize, len(stored))
+	}
 }
 
 // The repair takes the ETag the client was given, not one recomputed from the

@@ -195,133 +195,175 @@ func isMultipartETag(etag string) bool {
 // reconcileBucket walks one bucket root in the disk→store direction only.
 // It never prunes store metadata or sidecars based on filesystem absence.
 func reconcileBucket(ctx context.Context, objectsRoot string, hashedKeys bool, bkt *bucketEntry, store metadata.Store, report *ReconcileReport, logger *logrus.Logger) (bool, error) {
-	changed := false
+	b := &bucketPass{ctx: ctx, objectsRoot: objectsRoot, hashedKeys: hashedKeys, bkt: bkt, store: store, report: report, logger: logger}
+	err := filepath.WalkDir(bkt.dirPath, b.visit)
+	return b.changed, err
+}
 
-	walkErr := filepath.WalkDir(bkt.dirPath, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			report.Failures = append(report.Failures, fmt.Sprintf("%s: %v", path, err))
-			return nil
-		}
-		if cErr := ctx.Err(); cErr != nil {
-			return cErr
-		}
-		if d.IsDir() {
-			return nil
-		}
+// bucketPass is one reconciliation of a bucket root; changed says it wrote.
+type bucketPass struct {
+	ctx         context.Context
+	objectsRoot string
+	hashedKeys  bool
+	bkt         *bucketEntry
+	store       metadata.Store
+	report      *ReconcileReport
+	logger      *logrus.Logger
+	changed     bool
+}
 
-		report.FilesScanned++
-		if report.FilesScanned%reconcileBatchSize == 0 {
-			time.Sleep(reconcileBatchRest)
-		}
+func (b *bucketPass) fail(format string, args ...any) {
+	b.report.Failures = append(b.report.Failures, fmt.Sprintf(format, args...))
+}
 
-		name := d.Name()
-		switch {
-		case name == ".maxiofs-bucket" || name == ".maxiofs-folder",
-			strings.HasSuffix(name, ".metadata-staging"),
-			strings.HasPrefix(name, ".tmp_"),
-			strings.HasPrefix(name, ".metadata-tmp-"),
-			strings.HasPrefix(name, "maxiofs-upload-"),
-			strings.HasPrefix(name, "maxiofs-encmigrate"),
-			strings.HasPrefix(name, "maxiofs-multipart-"):
-			return nil
-		case strings.HasSuffix(name, ".metadata"):
-			return nil
-		case storage.IsShardFileName(name):
-			// A shard is not an object: its entry comes from the cluster.
-			return nil
-		}
+// visit reconciles one file of the walk, under the lock of its object.
+func (b *bucketPass) visit(path string, d fs.DirEntry, err error) error {
+	if err != nil {
+		b.fail("%s: %v", path, err)
+		return nil
+	}
+	if cErr := b.ctx.Err(); cErr != nil {
+		return cErr
+	}
+	if d.IsDir() {
+		return nil
+	}
+	b.report.FilesScanned++
+	if b.report.FilesScanned%reconcileBatchSize == 0 {
+		time.Sleep(reconcileBatchRest)
+	}
+	if isInternalObjectName(d.Name()) {
+		return nil
+	}
+	bucketPath, key, versionID, ok := b.identity(path)
+	if !ok {
+		return nil
+	}
+	defer storage.LockObject(b.objectsRoot, bucketPath, key)()
+	b.reconcileFile(path, bucketPath, key, versionID)
+	return nil
+}
 
-		sidecar, _ := readSidecar(path)
+// identity is the object a file holds; ok is false for a file that names none.
+func (b *bucketPass) identity(path string) (bucketPath, key, versionID string, ok bool) {
+	sidecar, _ := readSidecar(path)
+	bucketPath, key, versionID, problem := identityOf(path, sidecar, b.bkt, b.hashedKeys)
+	if problem != "" {
+		b.fail("%s: %s", path, problem)
+	}
+	return bucketPath, key, versionID, key != ""
+}
 
-		bucketPath, key, versionID := identityFromSidecar(sidecar, bkt.bucketPath)
-		if key == "" {
-			if hashedKeys {
-				if _, err := os.Stat(path + ".metadata-staging"); err != nil {
-					report.Failures = append(report.Failures, fmt.Sprintf("%s: missing sidecar identity; hashed object cannot be indexed", path))
-				}
-				return nil
-			}
-			var ok bool
-			if key, versionID, ok = keyFromRelPath(bkt.dirPath, path); !ok {
-				return nil
-			}
+// reconcileFile corrects the entry of the object at path, or restores it when
+// the store has lost it.
+func (b *bucketPass) reconcileFile(path, bucketPath, key, versionID string) {
+	if !b.present(path) {
+		return
+	}
+	entry, gErr := b.store.GetObject(b.ctx, bucketPath, key, versionID)
+	sidecar, _ := readSidecar(path)
+	switch {
+	case gErr == nil:
+		// Entry present: authoritative for everything the disk does not
+		// know, but it cannot outvote the bytes a GET actually serves.
+		if repairEntryAgainstSidecar(b.ctx, b.store, entry, bucketPath, key, versionID, sidecar, b.report, b.logger) {
+			b.changed = true
 		}
+	case gErr == metadata.ErrObjectNotFound || gErr == metadata.ErrVersionNotFound:
+		b.restoreLost(path, bucketPath, key, versionID, sidecar)
+	default:
+		b.fail("%s/%s: %v", bucketPath, key, gErr)
+	}
+}
 
-		defer storage.LockObject(objectsRoot, bucketPath, key)()
-		if _, err := os.Stat(path); err != nil {
-			if !os.IsNotExist(err) {
-				report.Failures = append(report.Failures, fmt.Sprintf("%s: %v", path, err))
-			}
-			return nil
-		}
-		entry, gErr := store.GetObject(ctx, bucketPath, key, versionID)
-		sidecar, _ = readSidecar(path)
-		if gErr == nil {
-			// Entry present: authoritative for everything the disk does not
-			// know, but it cannot outvote the bytes a GET actually serves.
-			if repairEntryAgainstSidecar(ctx, store, entry, bucketPath, key, versionID, sidecar, report, logger) {
-				changed = true
-			}
-			return nil
-		}
-		if gErr != metadata.ErrObjectNotFound && gErr != metadata.ErrVersionNotFound {
-			report.Failures = append(report.Failures, fmt.Sprintf("%s/%s: %v", bucketPath, key, gErr))
-			return nil
-		}
+// present reports whether the file at path is still there, once its object is
+// locked; a file it cannot tell about is a failure.
+func (b *bucketPass) present(path string) bool {
+	_, err := os.Stat(path)
+	if err != nil && !os.IsNotExist(err) {
+		b.fail("%s: %v", path, err)
+	}
+	return err == nil
+}
 
-		// Entry missing. Re-stat before restoring: a concurrent DELETE may
-		// have removed the file between the walk seeing it and now.
-		if _, sErr := os.Stat(path); sErr != nil {
-			return nil
-		}
-
-		obj, _, oErr := objectFromSidecar(path, bucketPath, key, versionID, sidecar, nil, nil)
-		if obj == nil {
-			report.Failures = append(report.Failures, fmt.Sprintf("%s/%s: %v", bucketPath, key, oErr))
-			return nil
-		}
-
-		if versionID != "" {
-			existing, vErr := store.GetObjectVersions(ctx, bucketPath, key)
-			if vErr != nil && vErr != metadata.ErrObjectNotFound {
-				report.Failures = append(report.Failures, fmt.Sprintf("%s/%s@%s: %v", bucketPath, key, versionID, vErr))
-				return nil
-			}
-			// Version IDs are nanosecond-timestamp-prefixed: lexicographic
-			// order is chronological. Newest-first listing → index 0.
-			isLatest := len(existing) == 0 || existing[0].VersionID < versionID
-			version := &metadata.ObjectVersion{
-				VersionID:    versionID,
-				IsLatest:     isLatest,
-				Key:          key,
-				Size:         obj.Size,
-				ETag:         obj.ETag,
-				LastModified: obj.LastModified,
-				StorageClass: obj.StorageClass,
-			}
-			if pErr := store.PutObjectVersion(ctx, obj, version); pErr != nil {
-				report.Failures = append(report.Failures, fmt.Sprintf("restore version %s/%s@%s: %v", bucketPath, key, versionID, pErr))
-				return nil
-			}
-			report.VersionsRestored++
-		} else {
-			if pErr := store.PutObject(ctx, obj); pErr != nil {
-				report.Failures = append(report.Failures, fmt.Sprintf("restore %s/%s: %v", bucketPath, key, pErr))
-				return nil
-			}
-			report.EntriesRestored++
-		}
-		changed = true
-		logger.WithFields(logrus.Fields{
+// restoreLost restores the entry the store lost of the object at path.
+func (b *bucketPass) restoreLost(path, bucketPath, key, versionID string, sidecar map[string]string) {
+	// Re-stat before restoring: a concurrent DELETE may have removed the file
+	// between the walk seeing it and now.
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	obj, _, oErr := objectFromSidecar(path, bucketPath, key, versionID, sidecar, nil, nil)
+	if obj == nil {
+		b.fail("%s/%s: %v", bucketPath, key, oErr)
+		return
+	}
+	if b.restore(obj) {
+		b.changed = true
+		b.logger.WithFields(logrus.Fields{
 			"bucket": bucketPath, "key": key, "version": versionID,
 		}).Info("Reconcile: restored metadata entry lost in unclean shutdown")
-		return nil
-	})
-	if walkErr != nil {
-		return changed, walkErr
 	}
+}
 
-	return changed, nil
+// restore writes the lost entry of obj; a version is the latest when it is
+// newer than every version the store has.
+func (b *bucketPass) restore(obj *metadata.ObjectMetadata) bool {
+	if obj.VersionID == "" {
+		if err := b.store.PutObject(b.ctx, obj); err != nil {
+			b.fail("restore %s/%s: %v", obj.Bucket, obj.Key, err)
+			return false
+		}
+		b.report.EntriesRestored++
+		return true
+	}
+	existing, err := b.store.GetObjectVersions(b.ctx, obj.Bucket, obj.Key)
+	if err != nil && err != metadata.ErrObjectNotFound {
+		b.fail("%s/%s@%s: %v", obj.Bucket, obj.Key, obj.VersionID, err)
+		return false
+	}
+	// Newest-first listing: index 0 is the newest the store has.
+	latest := len(existing) == 0 ||
+		newerVersion(obj.LastModified, obj.VersionID, existing[0].LastModified, existing[0].VersionID)
+	if err := b.store.PutObjectVersion(b.ctx, obj, versionOf(obj, latest)); err != nil {
+		b.fail("restore version %s/%s@%s: %v", obj.Bucket, obj.Key, obj.VersionID, err)
+		return false
+	}
+	b.report.VersionsRestored++
+	return true
+}
+
+// newerVersion reports whether the version written at at with id is newer than
+// the one written at than with thanID, as the store orders versions: by time,
+// not by the text of the IDs, "null" or a replicated one. A sidecar keeps the
+// time to the second, so within a second the IDs decide: this server's are the
+// time to the nanosecond.
+func newerVersion(at time.Time, id string, than time.Time, thanID string) bool {
+	a, b := at.Truncate(time.Second), than.Truncate(time.Second)
+	if !a.Equal(b) {
+		return a.After(b)
+	}
+	return id > thanID
+}
+
+// identityOf is the object the data file at path of bkt holds, as its sidecar
+// names it or, in the layout where the key is the path, as its path does; key
+// is "" for a file that names none. In the layout where file names are digests
+// such a file cannot be indexed, and problem says so, but for a write still
+// under way, its staging sidecar beside it.
+func identityOf(path string, sidecar map[string]string, bkt *bucketEntry, hashedKeys bool) (bucketPath, key, versionID, problem string) {
+	bucketPath, key, versionID = identityFromSidecar(sidecar, bkt.bucketPath)
+	if key != "" {
+		return bucketPath, key, versionID, ""
+	}
+	if hashedKeys {
+		if _, err := os.Stat(path + ".metadata-staging"); err != nil {
+			return "", "", "", "missing sidecar identity; hashed object cannot be indexed"
+		}
+		return "", "", "", ""
+	}
+	key, versionID, _ = keyFromRelPath(bkt.dirPath, path)
+	return bucketPath, key, versionID, ""
 }
 
 // keyFromRelPath converts an absolute file path under a bucket root into an

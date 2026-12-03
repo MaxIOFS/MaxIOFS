@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 
 	"github.com/maxiofs/maxiofs/internal/recovery"
 	"github.com/sirupsen/logrus"
@@ -44,58 +45,67 @@ func runRepairPointers(cmd *cobra.Command, args []string) error {
 	dropOrphans, _ := cmd.Flags().GetBool("drop-orphans")
 
 	report, err := recovery.RepairLatestPointers(dataDir, dryRun, dropOrphans, logrus.StandardLogger())
+	if report != nil {
+		printRepairReport(cmd.OutOrStdout(), report, dryRun)
+	}
 	if err != nil {
-		if report != nil {
-			printRepairReport(report, dryRun)
-		}
 		return err
 	}
-	printRepairReport(report, dryRun)
 	if len(report.Failures) > 0 {
 		return fmt.Errorf("repair completed with %d failure(s) — review the report above", len(report.Failures))
 	}
 	return nil
 }
 
-func printRepairReport(report *recovery.RepairReport, dryRun bool) {
-	fmt.Println()
-	fmt.Println("=== Pointer repair report ===")
-	fmt.Printf("Version entries scanned:   %d\n", report.VersionKeysScanned)
-	fmt.Printf("Distinct objects:          %d\n", report.DistinctObjects)
-	fmt.Printf("Pointers already present:  %d\n", report.PointersPresent)
+func printRepairReport(w io.Writer, report *recovery.RepairReport, dryRun bool) {
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "=== Pointer repair report ===")
+	fmt.Fprintf(w, "Version entries scanned:   %d\n", report.VersionKeysScanned)
+	fmt.Fprintf(w, "Distinct objects:          %d\n", report.DistinctObjects)
+	fmt.Fprintf(w, "Pointers already present:  %d\n", report.PointersPresent)
 	if dryRun {
-		fmt.Printf("Pointers that WOULD be rebuilt: %d\n", report.PointersRebuilt)
+		fmt.Fprintf(w, "Pointers that WOULD be rebuilt: %d\n", report.PointersRebuilt)
 	} else {
-		fmt.Printf("Pointers rebuilt:          %d\n", report.PointersRebuilt)
+		fmt.Fprintf(w, "Pointers rebuilt:          %d\n", report.PointersRebuilt)
 	}
-	fmt.Printf("Latest = delete marker (left absent): %d\n", report.DeleteMarkerLatest)
-	if len(report.Orphans) > 0 {
-		fmt.Printf("\nVersion entries naming no bucket (%d): unreachable, and no pointer can be\n", len(report.Orphans))
-		if report.OrphansDropped > 0 {
-			fmt.Printf("rebuilt from them. Removed %d.\n", report.OrphansDropped)
-		} else {
-			fmt.Println("rebuilt from them. Remove them with --drop-orphans.")
-		}
-		for _, o := range report.Orphans {
-			fmt.Printf("  %s\n", o)
-		}
-	}
-	if len(report.Failures) > 0 {
-		fmt.Printf("FAILURES (%d):\n", len(report.Failures))
-		max := len(report.Failures)
-		if max > 20 {
-			max = 20
-		}
-		for _, f := range report.Failures[:max] {
-			fmt.Printf("  - %s\n", f)
-		}
-		if len(report.Failures) > 20 {
-			fmt.Printf("  ... and %d more\n", len(report.Failures)-20)
-		}
-	}
+	fmt.Fprintf(w, "Latest = delete marker (left absent): %d\n", report.DeleteMarkerLatest)
+	printOrphans(w, report)
+	printFailures(w, report.Failures, 20)
 	if dryRun {
-		fmt.Println("\nDry run — nothing was written. Re-run without --dry-run to apply.")
+		fmt.Fprintln(w, "\nDry run — nothing was written. Re-run without --dry-run to apply.")
 	} else {
-		fmt.Println("\nDone. Start the server; recovered objects list and download normally.")
+		fmt.Fprintln(w, "\nDone. Start the server; recovered objects list and download normally.")
+	}
+}
+
+// printOrphans lists the version entries that name no bucket, and what became
+// of them.
+func printOrphans(w io.Writer, report *recovery.RepairReport) {
+	if len(report.Orphans) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\nVersion entries naming no bucket (%d): unreachable, and no pointer can be\n", len(report.Orphans))
+	if report.OrphansDropped > 0 {
+		fmt.Fprintf(w, "rebuilt from them. Removed %d.\n", report.OrphansDropped)
+	} else {
+		fmt.Fprintln(w, "rebuilt from them. Remove them with --drop-orphans.")
+	}
+	for _, o := range report.Orphans {
+		fmt.Fprintf(w, "  %s\n", o)
+	}
+}
+
+// printFailures lists the first shown of failures, and how many it left out.
+func printFailures(w io.Writer, failures []string, shown int) {
+	if len(failures) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "FAILURES (%d):\n", len(failures))
+	shown = min(shown, len(failures))
+	for _, f := range failures[:shown] {
+		fmt.Fprintf(w, "  - %s\n", f)
+	}
+	if left := len(failures) - shown; left > 0 {
+		fmt.Fprintf(w, "  ... and %d more\n", left)
 	}
 }

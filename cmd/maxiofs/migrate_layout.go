@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"path/filepath"
 
 	"github.com/maxiofs/maxiofs/internal/layout"
@@ -67,47 +68,47 @@ func runMigrateLayout(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	printLayoutReport(report)
+	printLayoutReport(cmd.OutOrStdout(), report)
 	if len(report.Failures) > 0 {
 		return fmt.Errorf("migration completed with %d failure(s) — review the report above", len(report.Failures))
 	}
 	return nil
 }
 
-func printLayoutReport(report *layout.Report) {
-	fmt.Println()
-	fmt.Println("=== Storage layout migration ===")
+func printLayoutReport(w io.Writer, report *layout.Report) {
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "=== Storage layout migration ===")
 	if report.AlreadyCurrent {
-		fmt.Println("Already on the current layout — nothing to move.")
+		fmt.Fprintln(w, "Already on the current layout — nothing to move.")
 		if report.FoldersPurged > 0 {
-			fmt.Printf("Invented folders:   %d removed\n", report.FoldersPurged)
+			fmt.Fprintf(w, "Invented folders:   %d removed\n", report.FoldersPurged)
 		}
-		printLayoutList("Bucket directories the index does not know (left untouched)", report.Stranded)
+		printLayoutList(w, "Bucket directories the index does not know (left untouched)", report.Stranded)
 		return
 	}
 	if report.DryRun {
-		fmt.Println("DRY RUN — nothing was written.")
+		fmt.Fprintln(w, "DRY RUN — nothing was written.")
 	}
-	fmt.Printf("Buckets migrated:   %d\n", report.Buckets)
-	fmt.Printf("Buckets skipped:    %d (already done in an earlier run)\n", report.BucketsSkipped)
-	fmt.Printf("Objects moved:      %d\n", report.ObjectsMoved)
-	fmt.Printf("Versions moved:     %d\n", report.VersionsMoved)
-	fmt.Printf("Folder markers:     %d\n", report.MarkersCreated)
-	fmt.Printf("Invented folders:   %d removed\n", report.FoldersPurged)
-	fmt.Printf("Bytes moved:        %d\n", report.BytesMoved)
+	fmt.Fprintf(w, "Buckets migrated:   %d\n", report.Buckets)
+	fmt.Fprintf(w, "Buckets skipped:    %d (already done in an earlier run)\n", report.BucketsSkipped)
+	fmt.Fprintf(w, "Objects moved:      %d\n", report.ObjectsMoved)
+	fmt.Fprintf(w, "Versions moved:     %d\n", report.VersionsMoved)
+	fmt.Fprintf(w, "Folder markers:     %d\n", report.MarkersCreated)
+	fmt.Fprintf(w, "Invented folders:   %d removed\n", report.FoldersPurged)
+	fmt.Fprintf(w, "Bytes moved:        %d\n", report.BytesMoved)
 
-	printLayoutList("Bucket directories the index does not know (left untouched)", report.Stranded)
-	printLayoutList("Indexed objects with no data on disk", report.MissingData)
-	printLayoutList("Objects that could not be migrated", report.Damaged)
-	printLayoutList("Failures", report.Failures)
+	printLayoutList(w, "Bucket directories the index does not know (left untouched)", report.Stranded)
+	printLayoutList(w, "Indexed objects with no data on disk", report.MissingData)
+	printLayoutList(w, "Objects that could not be migrated", report.Damaged)
+	printLayoutList(w, "Failures", report.Failures)
 }
 
-func printLayoutList(title string, entries []string) {
+func printLayoutList(w io.Writer, title string, entries []string) {
 	if len(entries) == 0 {
 		return
 	}
-	fmt.Printf("\n%s (%d):\n", title, len(entries))
+	fmt.Fprintf(w, "\n%s (%d):\n", title, len(entries))
 	for _, entry := range entries {
-		fmt.Printf("  %s\n", entry)
+		fmt.Fprintf(w, "  %s\n", entry)
 	}
 }

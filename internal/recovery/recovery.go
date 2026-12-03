@@ -91,6 +91,10 @@ func Run(opts Options) (*Report, error) {
 	if opts.OutDB == "" {
 		opts.OutDB = filepath.Join(opts.DataDir, "metadata-recovered")
 	}
+	layoutVersion, _, err := storage.ReadLayoutVersion(objectsRoot)
+	if err != nil {
+		return nil, err
+	}
 
 	keys, bundle, err := openBundle(opts.BundlePath, opts.Passphrase)
 	if err != nil {
@@ -104,6 +108,7 @@ func Run(opts Options) (*Report, error) {
 
 	r := &rebuild{
 		objectsRoot: objectsRoot,
+		hashedKeys:  layoutVersion > 1,
 		outDB:       opts.OutDB,
 		encryptor:   encryption.NewAESGCMEncryptor(encryption.DefaultEncryptionConfig()),
 		keys:        keys,
@@ -342,6 +347,7 @@ func (p *progress) save() error {
 // rebuild is one recovery run; without a store it is a dry run.
 type rebuild struct {
 	objectsRoot string
+	hashedKeys  bool // file names are digests: only the sidecar names the object
 	outDB       string
 	encryptor   encryption.Encryptor
 	keys        map[int][]byte
@@ -600,102 +606,103 @@ func (r *rebuild) walk(bkt *bucketEntry) error {
 // discoverBuckets finds every directory carrying a .maxiofs-bucket marker
 // (global buckets at depth 1, tenant buckets at depth 2).
 func discoverBuckets(objectsRoot string) ([]*bucketEntry, error) {
-	var buckets []*bucketEntry
-
-	appendIfBucket := func(dirPath, tenantHint string) (bool, error) {
-		markerPath := filepath.Join(dirPath, ".maxiofs-bucket")
-		info, statErr := os.Stat(markerPath)
-		if statErr != nil {
-			return false, nil
-		}
-
-		name := filepath.Base(dirPath)
-		tenantID := tenantHint
-		createdAt := info.ModTime()
-		bucketPath := ""
-
-		// The current layout writes the tenant-qualified path into the marker,
-		// with the bucket's configuration since it is kept there; the previous
-		// layout left it empty and recorded the tenant in a sidecar.
-		marker, err := storage.ReadBucketMarker(dirPath)
-		if err != nil {
-			logrus.WithError(err).WithField("dir", dirPath).Warn("Bucket marker unreadable: the bucket is named after its directory")
-		}
-		var config *metadata.BucketMetadata
-		if len(marker.Config) > 0 {
-			config = &metadata.BucketMetadata{}
-			if err := json.Unmarshal(marker.Config, config); err != nil {
-				logrus.WithError(err).WithField("dir", dirPath).Warn("Bucket configuration in the marker unreadable: it is not restored")
-				config = nil
-			}
-		}
-		if recorded := marker.Bucket; recorded != "" {
-			bucketPath = recorded
-			name = recorded
-			tenantID = ""
-			if i := strings.LastIndex(recorded, "/"); i >= 0 {
-				tenantID, name = recorded[:i], recorded[i+1:]
-			}
-		}
-
-		if bucketPath == "" {
-			if sidecar, err := readSidecar(markerPath); err == nil {
-				if tid, ok := sidecar["tenant-id"]; ok {
-					tenantID = tid
-				}
-				if created, ok := sidecar["bucket-created"]; ok {
-					if ts, err := time.Parse(time.RFC3339, created); err == nil {
-						createdAt = ts
-					}
-				}
-			}
-			bucketPath = name
-			if tenantID != "" {
-				bucketPath = tenantID + "/" + name
-			}
-		}
-		buckets = append(buckets, &bucketEntry{
-			dirPath:    dirPath,
-			bucketPath: bucketPath,
-			name:       name,
-			tenantID:   tenantID,
-			createdAt:  createdAt,
-			config:     config,
-		})
-		return true, nil
-	}
-
-	topEntries, err := os.ReadDir(objectsRoot)
+	tops, err := os.ReadDir(objectsRoot)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read objects directory: %w", err)
 	}
-	for _, top := range topEntries {
-		if !top.IsDir() || strings.HasPrefix(top.Name(), ".") {
-			continue // .maxiofs (multipart temp) and stray files
-		}
-		topPath := filepath.Join(objectsRoot, top.Name())
-		isBucket, err := appendIfBucket(topPath, "")
-		if err != nil {
-			return nil, err
-		}
-		if isBucket {
+	var buckets []*bucketEntry
+	for _, top := range visibleDirs(tops) {
+		topPath := filepath.Join(objectsRoot, top)
+		if bkt := bucketAt(topPath, ""); bkt != nil {
+			buckets = append(buckets, bkt)
 			continue
 		}
 		// Not a bucket → tenant directory: its subdirectories are buckets.
-		subEntries, err := os.ReadDir(topPath)
+		subs, err := os.ReadDir(topPath)
 		if err != nil {
 			continue
 		}
-		for _, sub := range subEntries {
-			if !sub.IsDir() || strings.HasPrefix(sub.Name(), ".") {
-				continue
-			}
-			if _, err := appendIfBucket(filepath.Join(topPath, sub.Name()), top.Name()); err != nil {
-				return nil, err
+		for _, sub := range visibleDirs(subs) {
+			if bkt := bucketAt(filepath.Join(topPath, sub), top); bkt != nil {
+				buckets = append(buckets, bkt)
 			}
 		}
 	}
 	return buckets, nil
+}
+
+// visibleDirs is the names of the directories among entries, but those whose
+// name starts with a dot: .maxiofs holds multipart uploads, not a bucket.
+func visibleDirs(entries []os.DirEntry) []string {
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+// bucketAt is the bucket rooted at dirPath, nil when the directory has no
+// marker. tenantHint is the tenant of the directory it is in.
+func bucketAt(dirPath, tenantHint string) *bucketEntry {
+	markerPath := filepath.Join(dirPath, ".maxiofs-bucket")
+	info, err := os.Stat(markerPath)
+	if err != nil {
+		return nil
+	}
+	bkt := &bucketEntry{dirPath: dirPath, name: filepath.Base(dirPath), tenantID: tenantHint, createdAt: info.ModTime()}
+
+	// The current layout writes the tenant-qualified path into the marker,
+	// with the bucket's configuration since it is kept there; the previous
+	// layout left it empty and recorded the tenant in a sidecar.
+	marker, err := storage.ReadBucketMarker(dirPath)
+	if err != nil {
+		logrus.WithError(err).WithField("dir", dirPath).Warn("Bucket marker unreadable: the bucket is named after its directory")
+	}
+	bkt.config = markerConfig(marker.Config, dirPath)
+	if recorded := marker.Bucket; recorded != "" {
+		bkt.bucketPath, bkt.name, bkt.tenantID = recorded, recorded, ""
+		if i := strings.LastIndex(recorded, "/"); i >= 0 {
+			bkt.tenantID, bkt.name = recorded[:i], recorded[i+1:]
+		}
+		return bkt
+	}
+	fromMarkerSidecar(bkt, markerPath)
+	bkt.bucketPath = bkt.name
+	if bkt.tenantID != "" {
+		bkt.bucketPath = bkt.tenantID + "/" + bkt.name
+	}
+	return bkt
+}
+
+// markerConfig is the bucket configuration a marker keeps, nil in a marker of
+// an earlier release.
+func markerConfig(raw json.RawMessage, dirPath string) *metadata.BucketMetadata {
+	if len(raw) == 0 {
+		return nil
+	}
+	config := &metadata.BucketMetadata{}
+	if err := json.Unmarshal(raw, config); err != nil {
+		logrus.WithError(err).WithField("dir", dirPath).Warn("Bucket configuration in the marker unreadable: it is not restored")
+		return nil
+	}
+	return config
+}
+
+// fromMarkerSidecar reads into bkt the tenant and the creation time the
+// previous layout kept in the sidecar of the marker.
+func fromMarkerSidecar(bkt *bucketEntry, markerPath string) {
+	sidecar, err := readSidecar(markerPath)
+	if err != nil {
+		return
+	}
+	if tid, ok := sidecar["tenant-id"]; ok {
+		bkt.tenantID = tid
+	}
+	if created, err := time.Parse(time.RFC3339, sidecar["bucket-created"]); err == nil {
+		bkt.createdAt = created
+	}
 }
 
 // file reads one file of a bucket into the report and, unless this is a dry
@@ -710,14 +717,14 @@ func (r *rebuild) file(bkt *bucketEntry, path string) {
 	}
 
 	sidecar, _ := readSidecar(path)
-
-	bucketPath, key, versionID := identityFromSidecar(sidecar, bkt.bucketPath)
+	bucketPath, key, versionID, problem := identityOf(path, sidecar, bkt, r.hashedKeys)
+	if problem != "" {
+		report.Failures = append(report.Failures, fmt.Sprintf("%s: %s", path, problem))
+		return
+	}
 	if key == "" {
-		var ok bool
-		if key, versionID, ok = keyFromRelPath(bkt.dirPath, path); !ok {
-			report.Skipped++
-			return
-		}
+		report.Skipped++
+		return
 	}
 	if versionID != "" {
 		r.p.Versioned = true
@@ -1020,16 +1027,42 @@ func restoreKEKs(dbPath, bundlePath, passphrase string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0750); err != nil {
-		return 0, err
-	}
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(10000)")
+	db, err := openKeyDB(dbPath)
 	if err != nil {
 		return 0, err
 	}
 	defer db.Close()
 
+	// A database that partly survived may still have a current key: it stays.
+	var existingCurrent int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM encryption_keys WHERE is_current = 1`).Scan(&existingCurrent); err != nil {
+		return 0, err
+	}
+	restored, err := addBundleKeys(db, dbPath, records)
+	if err != nil {
+		return restored, err
+	}
+	if existingCurrent > 0 {
+		logrus.Info("Database already has a current encryption key — keeping it (bundle keys added for decryption only)")
+	} else if _, err := db.Exec(`UPDATE encryption_keys SET is_current = (version = ?)`, bundleCurrent(records)); err != nil {
+		return restored, err
+	}
+
+	logrus.WithFields(logrus.Fields{"db": dbPath, "restored": restored, "total": len(records)}).
+		Info("Encryption keys restored from recovery bundle")
+	return restored, nil
+}
+
+// openKeyDB opens the auth database at dbPath with its table of encryption
+// keys, created when the database is new.
+func openKeyDB(dbPath string) (*sql.DB, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0750); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(10000)")
+	if err != nil {
+		return nil, err
+	}
 	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS encryption_keys (
 			version INTEGER PRIMARY KEY,
@@ -1038,30 +1071,21 @@ func restoreKEKs(dbPath, bundlePath, passphrase string) (int, error) {
 			created_at INTEGER NOT NULL
 		)
 	`); err != nil {
-		return 0, fmt.Errorf("failed to create encryption_keys table: %w", err)
+		db.Close() //nolint:errcheck
+		return nil, fmt.Errorf("failed to create encryption_keys table: %w", err)
 	}
+	return db, nil
+}
 
-	// Does the DB already have a current key? A partially-surviving database
-	var existingCurrent int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM encryption_keys WHERE is_current = 1`).Scan(&existingCurrent); err != nil {
-		return 0, err
-	}
-
+// addBundleKeys adds the keys of the bundle the database does not have, none
+// of them current, and refuses a version the database has with other material.
+func addBundleKeys(db *sql.DB, dbPath string, records []kek.KeyRecord) (int, error) {
 	restored := 0
-	bundleCurrent := 0
-	maxVersion := 0
 	for _, r := range records {
-		if r.IsCurrent {
-			bundleCurrent = r.Version
-		}
-		if r.Version > maxVersion {
-			maxVersion = r.Version
-		}
 		var existing string
 		err := db.QueryRow(`SELECT key_hex FROM encryption_keys WHERE version = ?`, r.Version).Scan(&existing)
 		switch {
 		case err == sql.ErrNoRows:
-			// Always inserted non-current; the marker is applied once, below.
 			if _, err := db.Exec(
 				`INSERT INTO encryption_keys (version, key_hex, is_current, created_at) VALUES (?, ?, 0, ?)`,
 				r.Version, r.KeyHex, time.Now().Unix(),
@@ -1075,34 +1099,20 @@ func restoreKEKs(dbPath, bundlePath, passphrase string) (int, error) {
 			return restored, fmt.Errorf("key version %d already exists in %s with DIFFERENT material — refusing to overwrite", r.Version, dbPath)
 		}
 	}
-
-	if existingCurrent == 0 {
-		markCurrent := bundleCurrent
-		if markCurrent == 0 {
-			markCurrent = maxVersion // defensive: a bundle always carries a current
-		}
-		tx, err := db.Begin()
-		if err != nil {
-			return restored, err
-		}
-		if _, err := tx.Exec(`UPDATE encryption_keys SET is_current = 0`); err != nil {
-			tx.Rollback() //nolint:errcheck
-			return restored, err
-		}
-		if _, err := tx.Exec(`UPDATE encryption_keys SET is_current = 1 WHERE version = ?`, markCurrent); err != nil {
-			tx.Rollback() //nolint:errcheck
-			return restored, err
-		}
-		if err := tx.Commit(); err != nil {
-			return restored, err
-		}
-	} else {
-		logrus.Info("Database already has a current encryption key — keeping it (bundle keys added for decryption only)")
-	}
-
-	logrus.WithFields(logrus.Fields{"db": dbPath, "restored": restored, "total": len(records)}).
-		Info("Encryption keys restored from recovery bundle")
 	return restored, nil
+}
+
+// bundleCurrent is the version of the bundle's current key; the highest when
+// none is marked, though a bundle always marks one.
+func bundleCurrent(records []kek.KeyRecord) int {
+	highest := 0
+	for _, r := range records {
+		if r.IsCurrent {
+			return r.Version
+		}
+		highest = max(highest, r.Version)
+	}
+	return highest
 }
 
 // readSidecar loads a .metadata sidecar for the given data path (or the

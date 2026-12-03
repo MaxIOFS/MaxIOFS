@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -57,84 +58,88 @@ func runRecover(cmd *cobra.Command, args []string) error {
 	if dataDir == "" {
 		return fmt.Errorf("--data-dir is required")
 	}
-
-	bundlePath, _ := cmd.Flags().GetString("recovery-bundle")
+	opts := recovery.Options{DataDir: dataDir}
+	opts.BundlePath, _ = cmd.Flags().GetString("recovery-bundle")
+	opts.ObjectsRoot, _ = cmd.Flags().GetString("storage-root")
+	opts.OutDB, _ = cmd.Flags().GetString("out-db")
+	opts.DryRun, _ = cmd.Flags().GetBool("dry-run")
+	opts.Verbose, _ = cmd.Flags().GetBool("verbose")
 	passphraseFile, _ := cmd.Flags().GetString("passphrase-file")
-	objectsRoot, _ := cmd.Flags().GetString("storage-root")
-	outDB, _ := cmd.Flags().GetString("out-db")
-	dryRun, _ := cmd.Flags().GetBool("dry-run")
-	verbose, _ := cmd.Flags().GetBool("verbose")
 
-	var passphrase string
-	if bundlePath != "" {
-		switch {
-		case passphraseFile != "":
-			data, err := os.ReadFile(passphraseFile)
-			if err != nil {
-				return fmt.Errorf("failed to read passphrase file: %w", err)
-			}
-			passphrase = strings.TrimSpace(string(data))
-		default:
-			fmt.Fprint(os.Stderr, "Recovery bundle passphrase: ")
-			raw, err := term.ReadPassword(int(os.Stdin.Fd()))
-			fmt.Fprintln(os.Stderr)
-			if err != nil {
-				return fmt.Errorf("failed to read passphrase: %w", err)
-			}
-			passphrase = strings.TrimSpace(string(raw))
-		}
-	} else {
-		fmt.Fprintln(os.Stderr, "WARNING: no --recovery-bundle given — encrypted objects will be indexed but cannot be verified or served until the keys are restored.")
+	var err error
+	if opts.Passphrase, err = bundlePassphrase(opts.BundlePath, passphraseFile, cmd.ErrOrStderr()); err != nil {
+		return err
 	}
-
-	report, err := recovery.Run(recovery.Options{
-		DataDir:     dataDir,
-		ObjectsRoot: objectsRoot,
-		BundlePath:  bundlePath,
-		Passphrase:  passphrase,
-		OutDB:       outDB,
-		DryRun:      dryRun,
-		Verbose:     verbose,
-	})
+	report, err := recovery.Run(opts)
 	if err != nil {
 		return err
 	}
-
-	fmt.Println()
-	fmt.Println("=== Recovery report ===")
-	fmt.Printf("Buckets:               %d (%d with their settings from the marker)\n", report.Buckets, report.BucketSettings)
-	fmt.Printf("Objects:               %d (+ %d versions)\n", report.Objects, report.Versions)
-	fmt.Printf("Encrypted (verified):  %d\n", report.EncryptedVerified)
-	fmt.Printf("Encrypted (unverified):%d\n", report.EncryptedUnverified)
-	fmt.Printf("Legacy encrypted:      %d\n", report.LegacyEncrypted)
-	fmt.Printf("Customer key (SSE-C):  %d\n", report.CustomerKey)
-	fmt.Printf("Plaintext:             %d\n", report.Plaintext)
-	fmt.Printf("Skipped files:         %d\n", report.Skipped)
-	fmt.Printf("Encryption keys restored: %d\n", report.KEKsRestored)
-	if len(report.Failures) > 0 {
-		fmt.Printf("FAILURES (%d):\n", len(report.Failures))
-		for _, f := range report.Failures {
-			fmt.Printf("  - %s\n", f)
-		}
-	}
-	if dryRun {
-		fmt.Println("\nDry run — nothing was written.")
-		return nil
-	}
-	fmt.Printf("\nRebuilt metadata store: %s\n", report.OutDB)
-	fmt.Println("Next steps:")
-	fmt.Println("  1. Move the corrupt store aside:  mv <data-dir>/metadata <data-dir>/metadata.corrupt")
-	fmt.Printf("  2. Activate the recovered store:  mv %s <data-dir>/metadata\n", report.OutDB)
-	fmt.Println("  3. Start the server. Buckets and objects are back, with the settings each")
-	fmt.Println("     bucket's marker keeps. Users and permissions live in the database; the")
-	fmt.Println("     settings of a bucket whose marker has none are re-applied by the admin.")
-	fmt.Println()
-	fmt.Println("Note: delete markers exist only in the metadata store, so versioned objects")
-	fmt.Println("whose latest \"version\" was a deletion come back VISIBLE (recovery is biased")
-	fmt.Println("towards recovering data). Re-delete them if the deletion should stand.")
-
+	printRecoveryReport(cmd.OutOrStdout(), report, opts.DryRun)
 	if len(report.Failures) > 0 {
 		return fmt.Errorf("recovery completed with %d failure(s) — review the report above", len(report.Failures))
 	}
 	return nil
+}
+
+// bundlePassphrase is the passphrase of the bundle at bundlePath, read from
+// passphraseFile or asked for on the terminal. Without a bundle there is none,
+// and warn is told what that leaves out.
+func bundlePassphrase(bundlePath, passphraseFile string, warn io.Writer) (string, error) {
+	if bundlePath == "" {
+		fmt.Fprintln(warn, "WARNING: no --recovery-bundle given — encrypted objects will be indexed but cannot be verified or served until the keys are restored.")
+		return "", nil
+	}
+	if passphraseFile == "" {
+		return askPassphrase(warn)
+	}
+	data, err := os.ReadFile(passphraseFile)
+	if err != nil {
+		return "", fmt.Errorf("failed to read passphrase file: %w", err)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// askPassphrase reads the bundle passphrase from the terminal, without echo.
+func askPassphrase(prompt io.Writer) (string, error) {
+	fmt.Fprint(prompt, "Recovery bundle passphrase: ")
+	raw, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(prompt)
+	if err != nil {
+		return "", fmt.Errorf("failed to read passphrase: %w", err)
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+// recoveryNextSteps is what to do with the store a recovery rebuilt, %s.
+const recoveryNextSteps = `Next steps:
+  1. Move the corrupt store aside:  mv <data-dir>/metadata <data-dir>/metadata.corrupt
+  2. Activate the recovered store:  mv %s <data-dir>/metadata
+  3. Start the server. Buckets and objects are back, with the settings each
+     bucket's marker keeps. Users and permissions live in the database; the
+     settings of a bucket whose marker has none are re-applied by the admin.
+
+Note: delete markers exist only in the metadata store, so versioned objects
+whose latest "version" was a deletion come back VISIBLE (recovery is biased
+towards recovering data). Re-delete them if the deletion should stand.
+`
+
+func printRecoveryReport(w io.Writer, report *recovery.Report, dryRun bool) {
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "=== Recovery report ===")
+	fmt.Fprintf(w, "Buckets:               %d (%d with their settings from the marker)\n", report.Buckets, report.BucketSettings)
+	fmt.Fprintf(w, "Objects:               %d (+ %d versions)\n", report.Objects, report.Versions)
+	fmt.Fprintf(w, "Encrypted (verified):  %d\n", report.EncryptedVerified)
+	fmt.Fprintf(w, "Encrypted (unverified):%d\n", report.EncryptedUnverified)
+	fmt.Fprintf(w, "Legacy encrypted:      %d\n", report.LegacyEncrypted)
+	fmt.Fprintf(w, "Customer key (SSE-C):  %d\n", report.CustomerKey)
+	fmt.Fprintf(w, "Plaintext:             %d\n", report.Plaintext)
+	fmt.Fprintf(w, "Skipped files:         %d\n", report.Skipped)
+	fmt.Fprintf(w, "Encryption keys restored: %d\n", report.KEKsRestored)
+	printFailures(w, report.Failures, len(report.Failures))
+	if dryRun {
+		fmt.Fprintln(w, "\nDry run — nothing was written.")
+		return
+	}
+	fmt.Fprintf(w, "\nRebuilt metadata store: %s\n", report.OutDB)
+	fmt.Fprintf(w, recoveryNextSteps, report.OutDB)
 }

@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- `maxiofs repair-pointers` could rebuild a pointer from an older version: when another key began with the same key and a colon, or when no version was marked latest and one was the null version. It takes the newest version.
+- After an unclean shutdown, a lost version newer than the null version came back as not the latest, so reads served the null version: it is the latest.
+- `maxiofs recover` indexed a file whose sidecar does not name its object as an object named after its path, served as it is, ciphertext too: it is a failure of the report, as in the reconciliation after an unclean shutdown.
+- `maxiofs recover --dry-run` exited with success when its report listed failures: it exits with an error, as a real run does.
 - A request signed with Signature V2 in its `Authorization` header was taken whatever its date, so one captured could be sent again at any time: more than 15 minutes off the server's time it answers `RequestTimeTooSkewed`, as V4 and AWS do.
 - Web identity federation (`/sts/web-identity`, `AssumeRoleWithWebIdentity`) took any access token the provider's userinfo answered, one issued for another application too: it takes only an ID token issued for the provider's Client ID, checked against its keys, as AWS does. The provider needs its Issuer URL set.
 - With `jwt_secret` empty, the default, every server signed console sessions with the same secret, so anyone could forge an administrator's: they are signed with a key of the server's own random encryption secret. Sessions from before end; sign in again.
