@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- A request signed with Signature V2 in its `Authorization` header was taken whatever its date, so one captured could be sent again at any time: more than 15 minutes off the server's time it answers `RequestTimeTooSkewed`, as V4 and AWS do.
 - Web identity federation (`/sts/web-identity`, `AssumeRoleWithWebIdentity`) took any access token the provider's userinfo answered, one issued for another application too: it takes only an ID token issued for the provider's Client ID, checked against its keys, as AWS does. The provider needs its Issuer URL set.
 - With `jwt_secret` empty, the default, every server signed console sessions with the same secret, so anyone could forge an administrator's: they are signed with a key of the server's own random encryption secret. Sessions from before end; sign in again.
 - A tenant administrator's edit of an identity provider moved it out of its tenant, to global when the console sent it: a provider stays in its tenant, and only a global administrator moves it.

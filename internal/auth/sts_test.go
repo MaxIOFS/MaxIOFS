@@ -268,6 +268,7 @@ func TestSTSSession_RejectedOverSigV2(t *testing.T) {
 
 	req, _ := http.NewRequest("GET", "/test-bucket/object.txt", nil)
 	req.Host = "s3.example.com"
+	req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 	req.Header.Set("Authorization", "AWS "+sess.TempAccessKeyID+":anysignature")
 
 	_, err = am.ValidateS3SignatureV2(ctx, req)

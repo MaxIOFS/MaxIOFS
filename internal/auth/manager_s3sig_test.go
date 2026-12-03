@@ -1060,6 +1060,7 @@ func TestValidateS3Signature_AutoDetect(t *testing.T) {
 			name: "Detects SigV2 from AWS prefix",
 			setupReq: func() *http.Request {
 				req, _ := http.NewRequest("GET", "/", nil)
+				req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 				req.Header.Set("Authorization", "AWS KEY:signature")
 				return req
 			},
@@ -1261,7 +1262,7 @@ func TestValidateS3SignatureV2_FullFlow(t *testing.T) {
 			name: "Valid SigV2 request",
 			setupReq: func() *http.Request {
 				req, _ := http.NewRequest("GET", "/bucket/object.txt", nil)
-				req.Header.Set("Date", "Tue, 27 Mar 2007 19:36:42 +0000")
+				req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 
 				// Calculate correct signature — AWS S3 V2 uses HMAC-SHA1 encoded as base64
 				stringToSign := manager.createStringToSignV2(req)
@@ -1280,7 +1281,7 @@ func TestValidateS3SignatureV2_FullFlow(t *testing.T) {
 			name: "Invalid signature",
 			setupReq: func() *http.Request {
 				req, _ := http.NewRequest("GET", "/bucket/object.txt", nil)
-				req.Header.Set("Date", "Tue, 27 Mar 2007 19:36:42 +0000")
+				req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 
 				authHeader := fmt.Sprintf("AWS %s:invalidsignature", accessKey)
 				req.Header.Set("Authorization", authHeader)
@@ -1294,6 +1295,7 @@ func TestValidateS3SignatureV2_FullFlow(t *testing.T) {
 			name: "Non-existent access key",
 			setupReq: func() *http.Request {
 				req, _ := http.NewRequest("GET", "/bucket/object.txt", nil)
+				req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 				req.Header.Set("Authorization", "AWS NONEXISTENT:signature")
 				return req
 			},
@@ -1448,7 +1450,7 @@ func signedV2TestRequest(t *testing.T, manager *authManager, accessKey, secretKe
 		t.Fatalf("NewRequest failed: %v", err)
 	}
 	req.Host = "s3.amazonaws.com"
-	req.Header.Set("Date", "Tue, 27 Mar 2007 19:36:42 +0000")
+	req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 	stringToSign := manager.createStringToSignV2(req)
 	hash := hmac.New(sha1.New, []byte(secretKey))
 	hash.Write([]byte(stringToSign))

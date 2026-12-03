@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,7 +34,7 @@ func TestATenantSetInactiveStopsItsUsers(t *testing.T) {
 
 	signV2 := func() error {
 		req, _ := http.NewRequest("GET", "/bucket/object.txt", nil)
-		req.Header.Set("Date", "Tue, 27 Mar 2007 19:36:42 +0000")
+		req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 		mac := hmac.New(sha1.New, []byte(key.SecretAccessKey))
 		mac.Write([]byte(manager.createStringToSignV2(req)))
 		req.Header.Set("Authorization", fmt.Sprintf("AWS %s:%s", key.AccessKeyID, base64.StdEncoding.EncodeToString(mac.Sum(nil))))

@@ -918,25 +918,45 @@ func (am *authManager) ValidateS3SignatureV4(ctx context.Context, r *http.Reques
 	return user, nil
 }
 
-func validateS3SigV4Timestamp(r *http.Request) error {
-	const maxSkew = 15 * time.Minute
+// maxRequestSkew is how far the time a request was signed at may be from the
+// server's, as AWS takes it: a request captured is good no longer.
+const maxRequestSkew = 15 * time.Minute
 
-	raw := r.Header.Get("X-Amz-Date")
-	if raw == "" {
-		return ErrTimestampSkew
-	}
-	t, err := time.Parse("20060102T150405Z", raw)
-	if err != nil {
-		return ErrTimestampSkew
-	}
+// withinSkew refuses a signing time further than maxRequestSkew from now.
+func withinSkew(t time.Time) error {
 	diff := time.Since(t)
 	if diff < 0 {
 		diff = -diff
 	}
-	if diff > maxSkew {
+	if diff > maxRequestSkew {
 		return ErrTimestampSkew
 	}
 	return nil
+}
+
+func validateS3SigV4Timestamp(r *http.Request) error {
+	t, err := time.Parse("20060102T150405Z", r.Header.Get("X-Amz-Date"))
+	if err != nil {
+		return ErrTimestampSkew
+	}
+	return withinSkew(t)
+}
+
+// validateS3SigV2Timestamp checks the time a SigV2 request was signed at: its
+// x-amz-date, else its Date, as its string to sign takes them.
+func validateS3SigV2Timestamp(r *http.Request) error {
+	raw := r.Header.Get("X-Amz-Date")
+	if raw == "" {
+		raw = r.Header.Get("Date")
+	}
+	t, err := http.ParseTime(raw)
+	if err != nil {
+		t, err = time.Parse(time.RFC1123Z, raw)
+	}
+	if err != nil {
+		return ErrTimestampSkew
+	}
+	return withinSkew(t)
 }
 
 // ValidateS3SignatureV2 validates AWS Signature Version 2
@@ -949,6 +969,9 @@ func (am *authManager) ValidateS3SignatureV2(ctx context.Context, r *http.Reques
 	// Parse Authorization header for V2
 	sig, err := am.parseS3SignatureV2(auth, r)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateS3SigV2Timestamp(r); err != nil {
 		return nil, err
 	}
 
