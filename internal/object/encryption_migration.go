@@ -2,6 +2,7 @@ package object
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -23,7 +24,8 @@ import (
 
 // EncryptExistingObject converts a stored plaintext object (and all its
 func (om *objectManager) EncryptExistingObject(ctx context.Context, bucket, key string) (converted, skipped int, err error) {
-	// Folder markers carry no data and are intentionally stored unencrypted.
+	// Folder markers carry no data and are stored unencrypted. A folder is a
+	// key with the trailing slash, as a write decides it.
 	if strings.HasSuffix(key, "/") {
 		return 0, 1, nil
 	}
@@ -86,20 +88,8 @@ func (om *objectManager) EncryptExistingObject(ctx context.Context, bucket, key 
 // Returns (false, nil) when there is nothing to do (missing file, already
 // encrypted, directory marker, bytes without a sidecar that are not the
 // recorded object).
-func (om *objectManager) convertPathToEnvelope(ctx context.Context, bucket, key string, ref storage.ObjectRef) (converted bool, resultErr error) {
-	// Cheap pre-checks without the lock.
-	exists, err := om.storage.Exists(ctx, ref)
-	if err != nil || !exists {
-		return false, nil
-	}
-	meta, err := om.storage.GetMetadata(ctx, ref)
-	if err != nil {
-		return false, nil
-	}
-	if meta["content-type"] == "application/x-directory" {
-		return false, nil
-	}
-	if action := om.migrationActionFor(meta); action == migrationSkip {
+func (om *objectManager) convertPathToEnvelope(ctx context.Context, bucket, key string, ref storage.ObjectRef) (bool, error) {
+	if !om.needsMigration(ctx, ref) {
 		return false, nil
 	}
 
@@ -109,7 +99,7 @@ func (om *objectManager) convertPathToEnvelope(ctx context.Context, bucket, key 
 
 	// Re-check under the lock — a client PUT may have replaced the object
 	// (new writes are always current-KEK envelope).
-	meta, err = om.storage.GetMetadata(ctx, ref)
+	meta, err := om.storage.GetMetadata(ctx, ref)
 	if err != nil {
 		return false, nil
 	}
@@ -125,148 +115,191 @@ func (om *objectManager) convertPathToEnvelope(ctx context.Context, bucket, key 
 	if err != nil && !errors.Is(err, metadata.ErrObjectNotFound) && !errors.Is(err, metadata.ErrVersionNotFound) {
 		return false, err
 	}
-	// Bytes without a sidecar are rewritten only when they are the recorded
-	// object, as a read serves them. Others, such as an encrypted object whose
-	// sidecar is lost, are left to the integrity scan.
-	if meta[storage.MetadataGeneratedKey] == "true" {
-		var recorded *Object
-		if committed != nil {
-			recorded = fromMetadataObject(committed)
-		}
-		if !confirmStorageIdentity(recorded, meta).Servable {
-			return false, nil
-		}
+	if !servedAsRecorded(committed, meta) {
+		return false, nil
 	}
-
 	// migrationEncrypt: plaintext or legacy direct-encrypted → full envelope
-	// rewrite below.
-	isLegacyEncrypted := meta["encrypted"] == "true"
+	// rewrite.
+	return om.reencryptPath(ctx, ref, meta, committed)
+}
 
-	reader, _, err := om.storage.Get(ctx, ref)
+// needsMigration is the check made without the lock: a file with a sidecar
+// that the migration has something to do with.
+func (om *objectManager) needsMigration(ctx context.Context, ref storage.ObjectRef) bool {
+	exists, err := om.storage.Exists(ctx, ref)
+	if err != nil || !exists {
+		return false
+	}
+	meta, err := om.storage.GetMetadata(ctx, ref)
 	if err != nil {
-		if err == storage.ErrObjectNotFound {
-			return false, nil
-		}
+		return false
+	}
+	return om.migrationActionFor(meta) != migrationSkip
+}
+
+// servedAsRecorded reports whether a file is the object a read serves. Bytes
+// without a sidecar are rewritten only when they are the recorded object;
+// others, such as an encrypted object whose sidecar is lost, are left to the
+// integrity scan.
+func servedAsRecorded(committed *metadata.ObjectMetadata, meta map[string]string) bool {
+	if meta[storage.MetadataGeneratedKey] != "true" {
+		return true
+	}
+	var recorded *Object
+	if committed != nil {
+		recorded = fromMetadataObject(committed)
+	}
+	return confirmStorageIdentity(recorded, meta).Servable
+}
+
+// reencryptPath rewrites the file at ref, of sidecar meta, envelope encrypted.
+// Until the rewrite is verified the bytes it had are kept, and put back when it
+// fails; the manifest beside them puts them back after a crash.
+func (om *objectManager) reencryptPath(ctx context.Context, ref storage.ObjectRef, meta map[string]string, committed *metadata.ObjectMetadata) (converted bool, resultErr error) {
+	reader, _, err := om.storage.Get(ctx, ref)
+	if err == storage.ErrObjectNotFound {
+		return false, nil
+	}
+	if err != nil {
 		return false, fmt.Errorf("failed to open object for encryption: %w", err)
 	}
-
-	prefix := rollback.ObjectPrefix
-	if isLegacyEncrypted {
-		prefix = "maxiofs-encmigrate-"
+	c := &conversion{om: om, ctx: ctx, ref: ref, meta: meta}
+	defer c.removeStaging()
+	if err := c.stage(reader); err != nil {
+		return false, err
 	}
-	tempFile, err := os.CreateTemp(om.config.Root, prefix+"*")
-	if err != nil {
-		reader.Close()
-		return false, fmt.Errorf("failed to create staging file: %w", err)
-	}
-	tempPath := tempFile.Name()
-	restorePath := tempPath
-	keepBackup := false
-	defer func() {
-		if !keepBackup || tempPath != restorePath {
-			os.Remove(tempPath)
-		}
-	}()
-	defer tempFile.Close()
-	hasher := md5.New()
-	var stagedSize int64
-
-	if isLegacyEncrypted {
-		rawFile, rErr := os.CreateTemp(om.config.Root, rollback.ObjectPrefix+"*")
-		if rErr != nil {
-			reader.Close()
-			return false, fmt.Errorf("failed to create raw staging file: %w", rErr)
-		}
-		rawPath := rawFile.Name()
-		defer func() {
-			if !keepBackup {
-				os.Remove(rawPath)
-			}
-		}()
-		defer rawFile.Close()
-		restorePath = rawPath
-
-		// Tee the ciphertext to the raw staging file while decrypting it into
-		// the plaintext staging file.
-		decryptKey, kErr := om.decryptionKeyFor(meta)
-		if kErr != nil {
-			reader.Close()
-			rawFile.Close()
-			tempFile.Close()
-			return false, fmt.Errorf("failed to resolve legacy decryption key: %w", kErr)
-		}
-		tee := io.TeeReader(reader, rawFile)
-		plainWriter := io.MultiWriter(tempFile, hasher)
-		dErr := om.encryptor.DecryptStream(tee, &countingWriter{w: plainWriter, n: &stagedSize}, decryptKey, decryptMetaFor(meta))
-		reader.Close()
-		dErr = errors.Join(dErr, rawFile.Sync(), rawFile.Close(), tempFile.Close())
-		if dErr != nil {
-			return false, fmt.Errorf("failed to decrypt legacy object for conversion: %w", dErr)
-		}
-	} else {
-		stagedSize, err = io.Copy(io.MultiWriter(tempFile, hasher), reader)
-		reader.Close()
-		err = errors.Join(err, tempFile.Sync(), tempFile.Close())
-		if err != nil {
-			return false, fmt.Errorf("failed to stage plaintext: %w", err)
-		}
-	}
-	stagedMD5 := hex.EncodeToString(hasher.Sum(nil))
-
-	// Preserve the stored plaintext ETag (may be a multipart "<md5>-<N>"
-	// value); legacy sidecars carry it in original-etag.
-	originalETag := meta["original-etag"]
-	if originalETag == "" {
-		originalETag = meta["etag"]
-	}
-	if originalETag == "" {
-		originalETag = stagedMD5
-	}
-
-	// Copy the existing sidecar entries so content-type / user metadata survive.
-	metaCopy := make(map[string]string, len(meta)+8)
-	for k, v := range meta {
-		metaCopy[k] = v
-	}
-	// The rewrite writes the object's own sidecar, not one derived from bytes.
-	delete(metaCopy, storage.MetadataGeneratedKey)
-	manifestPath := restorePath + rollback.ManifestSuffix
+	manifestPath := c.backupPath + rollback.ManifestSuffix
 	if err := writeObjectBackupManifest(manifestPath, ref, meta, committedObject(committed)); err != nil {
 		os.Remove(manifestPath)
 		return false, err
 	}
-	defer func() {
-		if !keepBackup {
-			os.Remove(manifestPath)
-		}
-	}()
+	c.manifestPath = manifestPath
+
 	verified := false
 	defer func() {
-		if verified {
-			return
+		if !verified {
+			resultErr = errors.Join(resultErr, c.putBack())
 		}
-		keepBackup = true
-		backup, err := os.Open(restorePath)
-		if err == nil {
-			err = om.storage.Put(context.WithoutCancel(ctx), ref, backup, meta)
-			backup.Close()
-		}
-		if err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("restore failed; backup retained at %s: %w", restorePath, err))
-			return
-		}
-		keepBackup = false
 	}()
-
-	if err := om.storeEncryptedObject(ctx, ref, tempPath, metaCopy, stagedSize, originalETag); err != nil {
+	if err := om.storeEncryptedObject(ctx, ref, c.plainPath, c.sidecar(), c.size, c.etag()); err != nil {
 		return false, fmt.Errorf("failed to rewrite object encrypted: %w", err)
 	}
-	if err := om.verifyConvertedObject(ctx, ref, stagedMD5); err != nil {
+	if err := om.verifyConvertedObject(ctx, ref, c.md5); err != nil {
 		return false, fmt.Errorf("verification failed: %w", err)
 	}
 	verified = true
-
 	return true, nil
+}
+
+// conversion is the rewrite of one file envelope encrypted: its content staged
+// in plaintext, and the bytes it had, kept until the rewrite is verified.
+type conversion struct {
+	om           *objectManager
+	ctx          context.Context
+	ref          storage.ObjectRef
+	meta         map[string]string
+	plainPath    string // the content, in plaintext
+	backupPath   string // the bytes the file had: the plaintext, or a legacy ciphertext
+	manifestPath string
+	size         int64
+	md5          string // of the plaintext
+	keep         bool   // putting the backup back failed: it stays
+}
+
+// stage writes the content of the file, read from reader, in plaintext to a
+// staging file. The plaintext is the backup, or the ciphertext of a legacy
+// encrypted file is.
+func (c *conversion) stage(reader io.ReadCloser) error {
+	defer reader.Close()
+	legacy := c.meta["encrypted"] == "true"
+	prefix := rollback.ObjectPrefix
+	if legacy {
+		prefix = "maxiofs-encmigrate-"
+	}
+	plain, err := os.CreateTemp(c.om.config.Root, prefix+"*")
+	if err != nil {
+		return fmt.Errorf("failed to create staging file: %w", err)
+	}
+	c.plainPath, c.backupPath = plain.Name(), plain.Name()
+	hasher := md5.New()
+	content := io.MultiWriter(plain, hasher)
+	if legacy {
+		err = c.decryptLegacy(reader, &countingWriter{w: content, n: &c.size})
+	} else if c.size, err = io.Copy(content, reader); err != nil {
+		err = fmt.Errorf("failed to stage plaintext: %w", err)
+	}
+	if err = errors.Join(err, plain.Sync(), plain.Close()); err != nil {
+		return err
+	}
+	c.md5 = hex.EncodeToString(hasher.Sum(nil))
+	return nil
+}
+
+// decryptLegacy decrypts a legacy encrypted file into plain, and keeps its
+// ciphertext, as it is read, as the backup.
+func (c *conversion) decryptLegacy(reader io.Reader, plain io.Writer) error {
+	raw, err := os.CreateTemp(c.om.config.Root, rollback.ObjectPrefix+"*")
+	if err != nil {
+		return fmt.Errorf("failed to create raw staging file: %w", err)
+	}
+	c.backupPath = raw.Name()
+	key, err := c.om.decryptionKeyFor(c.meta)
+	if err != nil {
+		raw.Close()
+		return fmt.Errorf("failed to resolve legacy decryption key: %w", err)
+	}
+	err = c.om.encryptor.DecryptStream(io.TeeReader(reader, raw), plain, key, decryptMetaFor(c.meta))
+	if err = errors.Join(err, raw.Sync(), raw.Close()); err != nil {
+		return fmt.Errorf("failed to decrypt legacy object for conversion: %w", err)
+	}
+	return nil
+}
+
+// sidecar is the sidecar of the rewrite: the file's own entries, content type
+// and user metadata among them, without the mark of one derived from bytes.
+func (c *conversion) sidecar() map[string]string {
+	s := make(map[string]string, len(c.meta))
+	maps.Copy(s, c.meta)
+	delete(s, storage.MetadataGeneratedKey)
+	return s
+}
+
+// etag is the ETag the object keeps: the plaintext ETag stored, which may be a
+// multipart "<md5>-<N>" and which legacy sidecars keep in original-etag.
+func (c *conversion) etag() string {
+	return cmp.Or(c.meta["original-etag"], c.meta["etag"], c.md5)
+}
+
+// putBack puts back the bytes the file had, with its sidecar. Where that fails
+// the backup stays, and the error names it.
+func (c *conversion) putBack() error {
+	backup, err := os.Open(c.backupPath)
+	if err == nil {
+		err = c.om.storage.Put(context.WithoutCancel(c.ctx), c.ref, backup, c.meta)
+		backup.Close()
+	}
+	if err != nil {
+		c.keep = true
+		return fmt.Errorf("restore failed; backup retained at %s: %w", c.backupPath, err)
+	}
+	return nil
+}
+
+// removeStaging removes the staging files, and the backup with its manifest
+// unless they stay.
+func (c *conversion) removeStaging() {
+	paths := []string{c.plainPath, c.backupPath, c.manifestPath}
+	if c.keep {
+		if c.plainPath == c.backupPath {
+			return
+		}
+		paths = paths[:1]
+	}
+	for _, p := range paths {
+		if p != "" {
+			os.Remove(p)
+		}
+	}
 }
 
 // migrationAction classifies what the worker must do with a stored file.

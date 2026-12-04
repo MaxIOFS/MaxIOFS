@@ -1087,11 +1087,13 @@ func (s *PebbleStore) DeleteObjectVersion(ctx context.Context, bucket, key, vers
 	return s.commitNoSync(batch)
 }
 
-// newerVersion orders two versions of a key as a listing of its versions does:
-// versions of one second by when they were written, then by ID.
+// newerVersion orders two versions of a key as writes are ordered: by the
+// second of their Last-Modified, which is all a write keeps, then by when each
+// was written, then by ID. A delete marker's fraction of a second counts for
+// nothing.
 func newerVersion(a, b *ObjectMetadata) bool {
-	if !a.LastModified.Equal(b.LastModified) {
-		return a.LastModified.After(b.LastModified)
+	if as, bs := a.LastModified.Unix(), b.LastModified.Unix(); as != bs {
+		return as > bs
 	}
 	if a.WrittenAt != b.WrittenAt {
 		return a.WrittenAt > b.WrittenAt

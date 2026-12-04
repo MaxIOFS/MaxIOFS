@@ -59,20 +59,25 @@ func newNodeManager(t *testing.T, provider kek.Provider) (*objectManager, metada
 	return om, metaStore
 }
 
+// clusterPair builds two nodes of one cluster: A makes the cluster key, B adopts
+// it, as joining does.
+func clusterPair(t *testing.T) (nodeA *objectManager, metaA metadata.Store, nodeB *objectManager, metaB metadata.Store) {
+	t.Helper()
+	kekA := newKEKStore(t)
+	clusterKeys, err := kekA.EnsureClusterKey()
+	require.NoError(t, err)
+	kekB := newKEKStore(t)
+	require.NoError(t, kekB.AdoptClusterKeys(clusterKeys))
+	nodeA, metaA = newNodeManager(t, kekA)
+	nodeB, metaB = newNodeManager(t, kekB)
+	return nodeA, metaA, nodeB, metaB
+}
+
 // TestRawReplicationRoundtrip simulates the full Phase-3 flow at manager
 func TestRawReplicationRoundtrip(t *testing.T) {
 	ctx := context.Background()
 
-	// Cluster KEK setup: A creates, B adopts (as the join package would).
-	kekA := newKEKStore(t)
-	clusterKeys, err := kekA.EnsureClusterKey()
-	require.NoError(t, err)
-
-	kekB := newKEKStore(t)
-	require.NoError(t, kekB.AdoptClusterKeys(clusterKeys))
-
-	nodeA, metaA := newNodeManager(t, kekA)
-	nodeB, metaB := newNodeManager(t, kekB)
+	nodeA, metaA, nodeB, metaB := clusterPair(t)
 
 	bucketName := "raw-bucket"
 	require.NoError(t, metaA.CreateBucket(ctx, &metadata.BucketMetadata{Name: bucketName, OwnerID: "u"}))
@@ -145,14 +150,7 @@ func TestCanReplicateRaw_Negatives(t *testing.T) {
 func TestRawReplicationRoundtrip_Versioned(t *testing.T) {
 	ctx := context.Background()
 
-	kekA := newKEKStore(t)
-	clusterKeys, err := kekA.EnsureClusterKey()
-	require.NoError(t, err)
-	kekB := newKEKStore(t)
-	require.NoError(t, kekB.AdoptClusterKeys(clusterKeys))
-
-	nodeA, metaA := newNodeManager(t, kekA)
-	nodeB, metaB := newNodeManager(t, kekB)
+	nodeA, metaA, nodeB, metaB := clusterPair(t)
 
 	bucketName := "raw-versioned"
 	versioning := &metadata.VersioningMetadata{Status: "Enabled"}
@@ -177,4 +175,34 @@ func TestRawReplicationRoundtrip_Versioned(t *testing.T) {
 	readBack, _ := io.ReadAll(reader)
 	reader.Close()
 	assert.Equal(t, content, readBack)
+}
+
+// A raw copy of a version that lands on a file a former try left without its
+// entry stores the version: a read gives what was copied.
+func TestARawCopyLandsOnAFileLeftWithoutItsEntry(t *testing.T) {
+	ctx := context.Background()
+	nodeA, metaA, nodeB, metaB := clusterPair(t)
+	versioned := &metadata.VersioningMetadata{Status: "Enabled"}
+	for _, store := range []metadata.Store{metaA, metaB} {
+		require.NoError(t, store.CreateBucket(ctx, &metadata.BucketMetadata{Name: "b", OwnerID: "u", Versioning: versioned}))
+	}
+	content := []byte("the version copied")
+	obj, err := nodeA.PutObject(ctx, "b", "k", bytes.NewReader(content), http.Header{})
+	require.NoError(t, err)
+	raw, sidecar, entry, err := nodeA.GetObjectRaw(ctx, "b", "k", obj.VersionID)
+	require.NoError(t, err)
+	data, err := io.ReadAll(raw)
+	raw.Close()
+	require.NoError(t, err)
+	require.NoError(t, nodeB.storage.Put(ctx, nodeB.versionRef("b", "k", obj.VersionID),
+		bytes.NewReader([]byte("left by a former try")), map[string]string{}))
+
+	require.NoError(t, nodeB.PutObjectRaw(ctx, "b", "k", bytes.NewReader(data), sidecar, entry))
+
+	_, reader, err := nodeB.GetObject(ctx, "b", "k", obj.VersionID)
+	require.NoError(t, err)
+	got, err := io.ReadAll(reader)
+	reader.Close()
+	require.NoError(t, err)
+	assert.Equal(t, content, got)
 }

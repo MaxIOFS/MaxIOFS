@@ -48,6 +48,7 @@ func TestACompletionIsLoggedWithItsObject(t *testing.T) {
 	assert.Equal(t, logrus.InfoLevel, logged.Level)
 	assert.Equal(t, "logged", logged.Data["bucket"])
 	assert.Equal(t, "big.zip", logged.Data["key"])
+	assert.Equal(t, obj.VersionID, logged.Data["versionID"])
 	assert.Equal(t, 1, logged.Data["parts"])
 	assert.Equal(t, obj.VersionID, logged.Data["versionID"])
 }

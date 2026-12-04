@@ -91,13 +91,7 @@ func TestTheEncryptionPassWritesTheObjectLockOfOlderObjects(t *testing.T) {
 // sidecar says.
 func TestARawCopyKeepsTheObjectLockOfItsEntry(t *testing.T) {
 	ctx := context.Background()
-	kekA := newKEKStore(t)
-	clusterKeys, err := kekA.EnsureClusterKey()
-	require.NoError(t, err)
-	kekB := newKEKStore(t)
-	require.NoError(t, kekB.AdoptClusterKeys(clusterKeys))
-	nodeA, metaA := newNodeManager(t, kekA)
-	nodeB, metaB := newNodeManager(t, kekB)
+	nodeA, metaA, nodeB, metaB := clusterPair(t)
 	lockedBucket(t, metaA, "locked")
 	lockedBucket(t, metaB, "locked")
 	held := http.Header{}

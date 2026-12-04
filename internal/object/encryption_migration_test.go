@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,15 +26,7 @@ import (
 func putPlaintextObject(t *testing.T, om *objectManager, metaStore metadata.Store, bucket, key string, content []byte) {
 	t.Helper()
 	ctx := context.Background()
-
-	md5sum := md5.Sum(content)
-	sidecar := map[string]string{
-		"size":         fmt.Sprintf("%d", len(content)),
-		"etag":         hex.EncodeToString(md5sum[:]),
-		"content-type": "text/plain",
-	}
-	require.NoError(t, om.storage.Put(ctx, om.objectRef(bucket, key), bytes.NewReader(content), sidecar))
-
+	md5sum := putPlaintextFile(t, om, bucket, key, content)
 	require.NoError(t, metaStore.PutObject(ctx, &metadata.ObjectMetadata{
 		Bucket:      bucket,
 		Key:         key,
@@ -79,6 +72,72 @@ func TestEncryptExistingObject_ConvertsPlaintext(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, content, readBack)
 	assert.Equal(t, int64(len(content)), obj.Size)
+	assertNoStagingLeft(t, om)
+}
+
+// putPlaintextFile writes the file and the sidecar of a pre-envelope object,
+// without its entry, and returns its MD5.
+func putPlaintextFile(t *testing.T, om *objectManager, bucket, key string, content []byte) [md5.Size]byte {
+	t.Helper()
+	md5sum := md5.Sum(content)
+	sidecar := map[string]string{
+		"size":         fmt.Sprintf("%d", len(content)),
+		"etag":         hex.EncodeToString(md5sum[:]),
+		"content-type": "text/plain",
+	}
+	require.NoError(t, om.storage.Put(context.Background(), om.objectRef(bucket, key), bytes.NewReader(content), sidecar))
+	return md5sum
+}
+
+// A file with its sidecar and no entry in the store, as a write that did not
+// finish leaves one, is converted all the same.
+func TestEncryptExistingObject_ConvertsAFileWithoutEntry(t *testing.T) {
+	ctx := context.Background()
+	om, backend, metaStore := setupManagerWithConfigKey(t)
+	require.NoError(t, metaStore.CreateBucket(ctx, &metadata.BucketMetadata{Name: "orphans", OwnerID: "u"}))
+	putPlaintextFile(t, om, "orphans", "k", []byte("a file without its entry"))
+
+	converted, _, err := om.EncryptExistingObject(ctx, "orphans", "k")
+	require.NoError(t, err)
+	assert.Equal(t, 1, converted)
+	meta, err := backend.GetMetadata(ctx, om.objectRef("orphans", "k"))
+	require.NoError(t, err)
+	assert.Equal(t, "true", meta["encrypted"])
+	assertNoStagingLeft(t, om)
+}
+
+// An object is a folder by its name, as a write decides it: one stored before
+// envelope encryption with the content type of a folder and a name without the
+// trailing slash, as s3fs makes them, is converted like any other.
+func TestEncryptExistingObject_ConvertsAnObjectTypedAsAFolder(t *testing.T) {
+	ctx := context.Background()
+	om, backend, metaStore := setupManagerWithConfigKey(t)
+	require.NoError(t, metaStore.CreateBucket(ctx, &metadata.BucketMetadata{Name: "typed", OwnerID: "u"}))
+	content := []byte("bytes under a folder's content type")
+	sum := md5.Sum(content)
+	etag := hex.EncodeToString(sum[:])
+	require.NoError(t, om.storage.Put(ctx, om.objectRef("typed", "dir"), bytes.NewReader(content), map[string]string{
+		"size": fmt.Sprint(len(content)), "etag": etag, "content-type": "application/x-directory"}))
+	require.NoError(t, metaStore.PutObject(ctx, &metadata.ObjectMetadata{Bucket: "typed", Key: "dir",
+		Size: int64(len(content)), ETag: etag, ContentType: "application/x-directory"}))
+
+	converted, _, err := om.EncryptExistingObject(ctx, "typed", "dir")
+	require.NoError(t, err)
+	assert.Equal(t, 1, converted)
+	meta, err := backend.GetMetadata(ctx, om.objectRef("typed", "dir"))
+	require.NoError(t, err)
+	assert.Equal(t, "true", meta["encrypted"])
+}
+
+// assertNoStagingLeft checks that a conversion left none of its staging files,
+// nor its backup, in the storage root.
+func assertNoStagingLeft(t *testing.T, om *objectManager) {
+	t.Helper()
+	entries, err := os.ReadDir(om.config.Root)
+	require.NoError(t, err)
+	for _, e := range entries {
+		assert.False(t, strings.HasPrefix(e.Name(), "maxiofs-"), "left behind: %s", e.Name())
+	}
 }
 
 func TestEncryptExistingObject_SkipsAlreadyEncrypted(t *testing.T) {
@@ -112,11 +171,17 @@ func TestEncryptExistingObject_SkipsFolderAndMissing(t *testing.T) {
 	bucketName := "marker-bucket"
 	require.NoError(t, metaStore.CreateBucket(ctx, &metadata.BucketMetadata{Name: bucketName, OwnerID: "u"}))
 
-	// Folder marker.
+	// Folder marker, written before envelope encryption: left as it is.
+	folder := om.objectRef(bucketName, "folder/")
+	require.NoError(t, om.storage.Put(ctx, folder, bytes.NewReader(nil),
+		map[string]string{"size": "0", "content-type": "application/x-directory"}))
 	converted, skipped, err := om.EncryptExistingObject(ctx, bucketName, "folder/")
 	require.NoError(t, err)
 	assert.Equal(t, 0, converted)
 	assert.Equal(t, 1, skipped)
+	meta, err := om.storage.GetMetadata(ctx, folder)
+	require.NoError(t, err)
+	assert.Empty(t, meta["encrypted"])
 
 	// Missing object (no file on disk).
 	converted, skipped, err = om.EncryptExistingObject(ctx, bucketName, "does-not-exist.txt")
@@ -333,6 +398,7 @@ func TestEncryptExistingObject_ConvertsLegacyDirectEncrypted(t *testing.T) {
 	readBack, _ := io.ReadAll(reader)
 	reader.Close()
 	assert.Equal(t, content, readBack)
+	assertNoStagingLeft(t, om)
 }
 
 func TestEncryptExistingObject_ConvertsAllVersions(t *testing.T) {

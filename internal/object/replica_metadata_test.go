@@ -140,22 +140,25 @@ func TestAnEarlierCopyDoesNotReplaceALaterWrite(t *testing.T) {
 	assert.Equal(t, "later", readAll(t, om, "b", "k"))
 }
 
-// A node that holds an entry's data and lost its file names the other nodes
-// that hold it.
+// A node that holds an entry's data and lost its file names the nodes that
+// hold it, even when that is only itself: the cluster then asks the others for
+// a later placement.
 func TestALostCopyNamesTheOtherHolders(t *testing.T) {
-	om, store, cleanup := setupTestManagerWithStore(t)
-	defer cleanup()
-	ctx := WithLocations(context.Background(), []string{"self", "other"})
-	require.NoError(t, store.CreateBucket(ctx, &metadata.BucketMetadata{Name: "b"}))
-	_, err := om.PutObject(ctx, "b", "k", strings.NewReader("data"), http.Header{})
-	require.NoError(t, err)
-	om.SetLocalNode(func() string { return "self" })
-	require.NoError(t, om.storage.Delete(ctx, om.objectRef("b", "k")))
+	for _, locations := range [][]string{{"self", "other"}, {"self"}} {
+		om, store, cleanup := setupTestManagerWithStore(t)
+		defer cleanup()
+		ctx := WithLocations(context.Background(), locations)
+		require.NoError(t, store.CreateBucket(ctx, &metadata.BucketMetadata{Name: "b"}))
+		_, err := om.PutObject(ctx, "b", "k", strings.NewReader("data"), http.Header{})
+		require.NoError(t, err)
+		om.SetLocalNode(func() string { return "self" })
+		require.NoError(t, om.storage.Delete(ctx, om.objectRef("b", "k")))
 
-	_, _, err = om.GetObject(ctx, "b", "k")
-	var elsewhere *DataElsewhereError
-	require.ErrorAs(t, err, &elsewhere)
-	assert.Equal(t, []string{"self", "other"}, elsewhere.Locations)
+		_, _, err = om.GetObject(ctx, "b", "k")
+		var elsewhere *DataElsewhereError
+		require.ErrorAs(t, err, &elsewhere)
+		assert.Equal(t, locations, elsewhere.Locations)
+	}
 }
 
 // The user metadata of an object whose data other nodes hold changes in its
@@ -209,13 +212,7 @@ func TestTheEntryOfAVersion(t *testing.T) {
 // version, does not replace it; one of a later write does.
 func TestAnEarlierRawCopyDoesNotReplaceALaterWrite(t *testing.T) {
 	ctx := context.Background()
-	kekA := newKEKStore(t)
-	clusterKeys, err := kekA.EnsureClusterKey()
-	require.NoError(t, err)
-	kekB := newKEKStore(t)
-	require.NoError(t, kekB.AdoptClusterKeys(clusterKeys))
-	nodeA, metaA := newNodeManager(t, kekA)
-	nodeB, metaB := newNodeManager(t, kekB)
+	nodeA, metaA, nodeB, metaB := clusterPair(t)
 	for _, m := range []metadata.Store{metaA, metaB} {
 		require.NoError(t, m.CreateBucket(ctx, &metadata.BucketMetadata{Name: "raw-order", OwnerID: "u"}))
 	}
@@ -238,7 +235,7 @@ func TestAnEarlierRawCopyDoesNotReplaceALaterWrite(t *testing.T) {
 		return string(data)
 	}
 
-	_, err = nodeA.PutObject(ctx, "raw-order", "k", strings.NewReader("earlier"), http.Header{})
+	_, err := nodeA.PutObject(ctx, "raw-order", "k", strings.NewReader("earlier"), http.Header{})
 	require.NoError(t, err)
 	time.Sleep(1100 * time.Millisecond)
 	_, err = nodeB.PutObject(ctx, "raw-order", "k", strings.NewReader("current"), http.Header{})
@@ -524,13 +521,7 @@ func TestACopyKeepsTheNewestLocationsOfItsWrite(t *testing.T) {
 // those here, and is stored only where they name this node.
 func TestARawCopyKeepsTheNewestLocationsOfItsWrite(t *testing.T) {
 	ctx := context.Background()
-	kekA := newKEKStore(t)
-	clusterKeys, err := kekA.EnsureClusterKey()
-	require.NoError(t, err)
-	kekB := newKEKStore(t)
-	require.NoError(t, kekB.AdoptClusterKeys(clusterKeys))
-	nodeA, metaA := newNodeManager(t, kekA)
-	nodeB, metaB := newNodeManager(t, kekB)
+	nodeA, metaA, nodeB, metaB := clusterPair(t)
 	nodeB.SetLocalNode(func() string { return "b" })
 	for _, m := range []metadata.Store{metaA, metaB} {
 		require.NoError(t, m.CreateBucket(ctx, &metadata.BucketMetadata{Name: "raw-gen", OwnerID: "u"}))

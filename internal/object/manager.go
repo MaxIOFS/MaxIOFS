@@ -8,15 +8,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"os"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/maxiofs/maxiofs/internal/acl"
 	"github.com/maxiofs/maxiofs/internal/config"
@@ -534,144 +535,141 @@ func (om *objectManager) getObject(ctx context.Context, bucket, key string, vers
 	}
 	defer om.lockKey(bucket, key)()
 
-	// Load object metadata first to determine if versioning is enabled.
-	var metaObj *metadata.ObjectMetadata
-	var requestedVersionID string
-	var err error
-
-	if len(versionID) > 0 && versionID[0] != "" {
-		requestedVersionID = versionID[0]
-		// Get specific version metadata
-		metaObj, err = om.metadataStore.GetObject(ctx, bucket, key, requestedVersionID)
-		if err != nil {
-			if err == metadata.ErrObjectNotFound {
-				return nil, nil, ErrObjectNotFound
-			}
-			return nil, nil, fmt.Errorf("failed to get object version metadata: %w", err)
-		}
-	} else {
-		// Get latest version metadata
-		metaObj, err = om.metadataStore.GetObject(ctx, bucket, key)
-		if err != nil && err != metadata.ErrObjectNotFound {
-			logrus.WithError(err).Debug("Failed to load object metadata")
-		}
-		// If metadata exists and has VersionID, use it
-		if metaObj != nil && metaObj.VersionID != "" {
-			requestedVersionID = metaObj.VersionID
-		}
-	}
-
-	if metaObj != nil && metaObj.CustomerDEK != "" {
-		if _, err := unwrapCustomerDEK(metaObj.CustomerDEK, metaObj.CustomerDEKIV, readKeyFrom(ctx)); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	if metaObj != nil && !om.holdsData(metaObj) && !isMetadataDeleteMarker(metaObj) {
-		return nil, nil, &DataElsewhereError{Object: fromMetadataObject(metaObj), Locations: metaObj.Locations}
-	}
-
-	// Determine the correct object path
-	var objectRef storage.ObjectRef
-	if requestedVersionID != "" {
-		// Use versioned path
-		objectRef = om.versionRef(bucket, key, requestedVersionID)
-	} else {
-		// Use regular path (for non-versioned objects)
-		objectRef = om.objectRef(bucket, key)
-	}
-
-	// Get encrypted object data from storage
-	encryptedReader, storageMetadata, err := om.storage.Get(ctx, objectRef)
+	entry, version, err := om.readEntry(ctx, bucket, key, versionID...)
 	if err != nil {
-		if err == storage.ErrObjectNotFound {
-			// A node that lost its copy still names the others.
-			if metaObj != nil && len(metaObj.Locations) > 0 && !isMetadataDeleteMarker(metaObj) {
-				return nil, nil, &DataElsewhereError{Object: fromMetadataObject(metaObj), Locations: metaObj.Locations}
-			}
-			return nil, nil, ErrObjectNotFound
-		}
-		return nil, nil, fmt.Errorf("failed to get object: %w", err)
+		return nil, nil, err
 	}
+	if err := om.readableHere(ctx, entry); err != nil {
+		return nil, nil, err
+	}
+	stored, storageMetadata, err := om.storage.Get(ctx, om.versionRef(bucket, key, version))
+	if err != nil {
+		return nil, nil, notHere(entry, err)
+	}
+	object, err := servedObject(bucket, key, entry, storageMetadata)
+	if err != nil {
+		stored.Close()
+		return nil, nil, err
+	}
+	if storageMetadata["encrypted"] != "true" {
+		return object, stored, nil
+	}
+	reader, err := om.decrypting(ctx, stored, storageMetadata)
+	if err != nil {
+		return nil, nil, err
+	}
+	return object, reader, nil
+}
 
-	var object *Object
-	if metaObj != nil {
-		object = fromMetadataObject(metaObj)
-
-		// Check if this is a delete marker (Size==0, ETag=="")
-		// Delete markers should return 404
-		if object.Size == 0 && object.ETag == "" && requestedVersionID == "" {
-			// Latest version is a delete marker
-			encryptedReader.Close()
-			return nil, nil, ErrObjectNotFound
+// readEntry is the entry a read of key serves, of the version asked for or of
+// the latest, and the version whose file holds its data: "" for an object
+// without one. A read without the store's entry is served from the sidecar.
+func (om *objectManager) readEntry(ctx context.Context, bucket, key string, versionID ...string) (*metadata.ObjectMetadata, string, error) {
+	if len(versionID) > 0 && versionID[0] != "" {
+		entry, err := om.metadataStore.GetObject(ctx, bucket, key, versionID[0])
+		if err == metadata.ErrObjectNotFound {
+			return nil, "", ErrObjectNotFound
 		}
-	} else {
-		// If metadata doesn't exist in the metadata store, use storage metadata.
-		// Check if file is encrypted
-		var size int64
-		var etag string
-
-		if storageMetadata["encrypted"] == "true" {
-			// Use original metadata (before encryption)
-			size, _ = strconv.ParseInt(storageMetadata["original-size"], 10, 64)
-			etag = storageMetadata["original-etag"]
-		} else {
-			// Unencrypted file (legacy or multipart)
-			size, _ = strconv.ParseInt(storageMetadata["size"], 10, 64)
-			etag = storageMetadata["etag"]
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to get object version metadata: %w", err)
 		}
+		return entry, versionID[0], nil
+	}
+	entry, err := om.metadataStore.GetObject(ctx, bucket, key)
+	if err != nil && err != metadata.ErrObjectNotFound {
+		logrus.WithError(err).Debug("Failed to load object metadata")
+	}
+	if entry == nil {
+		return nil, "", nil
+	}
+	return entry, entry.VersionID, nil
+}
 
-		lastModified, _ := strconv.ParseInt(storageMetadata["last_modified"], 10, 64)
-
-		object = &Object{
-			Key:          key,
-			Bucket:       bucket,
-			Size:         size,
-			LastModified: time.Unix(lastModified, 0),
-			ETag:         etag,
-			ContentType:  storageMetadata["content-type"],
-			Metadata:     nil, // User metadata not available in sidecar path
-			StorageClass: StorageClassStandard,
-		}
-		object.takeStoredHeaders(storageMetadata)
-		if customerSidecar(storageMetadata) {
-			object.CustomerDEK, object.CustomerDEKIV = storageMetadata[sidecarCustomerDEK], storageMetadata[sidecarCustomerDEKIV]
+// readableHere refuses a read this node cannot serve: of a delete marker, which
+// has no data whatever file is left where it is; of an object encrypted with a
+// customer key the request does not give; or of one whose data other nodes
+// hold.
+func (om *objectManager) readableHere(ctx context.Context, entry *metadata.ObjectMetadata) error {
+	if entry == nil {
+		return nil
+	}
+	if isMetadataDeleteMarker(entry) {
+		return ErrObjectNotFound
+	}
+	if entry.CustomerDEK != "" {
+		if _, err := unwrapCustomerDEK(entry.CustomerDEK, entry.CustomerDEKIV, readKeyFrom(ctx)); err != nil {
+			return err
 		}
 	}
+	if !om.holdsData(entry) {
+		return &DataElsewhereError{Object: fromMetadataObject(entry), Locations: entry.Locations}
+	}
+	return nil
+}
 
+// notHere is the error of a read whose file storage could not open. A node
+// that lost its copy still names the others.
+func notHere(entry *metadata.ObjectMetadata, err error) error {
+	if err != storage.ErrObjectNotFound {
+		return fmt.Errorf("failed to get object: %w", err)
+	}
+	if entry != nil && len(entry.Locations) > 0 {
+		return &DataElsewhereError{Object: fromMetadataObject(entry), Locations: entry.Locations}
+	}
+	return ErrObjectNotFound
+}
+
+// servedObject is the object a read serves from a file of sidecar meta: as its
+// entry describes it, or as the sidecar does when it has none. Bytes that
+// cannot be told to be the object are refused.
+func servedObject(bucket, key string, entry *metadata.ObjectMetadata, meta map[string]string) (*Object, error) {
 	var recorded *Object
-	if metaObj != nil {
-		recorded = fromMetadataObject(metaObj)
+	if entry != nil {
+		recorded = fromMetadataObject(entry)
 	}
-	if verdict := confirmStorageIdentity(recorded, storageMetadata); !verdict.Servable {
-		encryptedReader.Close()
+	if verdict := confirmStorageIdentity(recorded, meta); !verdict.Servable {
 		logrus.WithFields(logrus.Fields{
 			"bucket": bucket,
 			"key":    key,
 			"reason": verdict.Reason,
 		}).Error("Object has no metadata sidecar and its bytes cannot be identified; refusing to serve")
-		return nil, nil, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"%w: %q: its metadata sidecar is missing and %s", ErrObjectUnreadable, key, verdict.Reason)
 	}
-
-	// Check if object is encrypted
-	isEncrypted := storageMetadata["encrypted"] == "true"
-
+	object := recorded
+	if object == nil {
+		object = sidecarObject(bucket, key, meta)
+	}
 	// Backfill SSEAlgorithm for objects stored before it was tracked in metadata
-	if isEncrypted && object.SSEAlgorithm == "" && !object.CustomerEncrypted() {
+	if meta["encrypted"] == "true" && object.SSEAlgorithm == "" && !object.CustomerEncrypted() {
 		object.SSEAlgorithm = "AES256"
 	}
+	return object, nil
+}
 
-	if isEncrypted {
-		reader, err := om.decrypting(ctx, encryptedReader, storageMetadata)
-		if err != nil {
-			return nil, nil, err
-		}
-		return object, reader, nil
-	} else {
-		// Object is NOT encrypted - return as-is
-		return object, encryptedReader, nil
+// sidecarObject is the object a sidecar describes, for a file the store has no
+// entry of. An encrypted one keeps the size and ETag of its content apart.
+func sidecarObject(bucket, key string, meta map[string]string) *Object {
+	size, etag := meta["size"], meta["etag"]
+	if meta["encrypted"] == "true" {
+		size, etag = meta["original-size"], meta["original-etag"]
 	}
+	parsedSize, _ := strconv.ParseInt(size, 10, 64)
+	lastModified, _ := strconv.ParseInt(meta["last_modified"], 10, 64)
+	object := &Object{
+		Key:          key,
+		Bucket:       bucket,
+		Size:         parsedSize,
+		LastModified: time.Unix(lastModified, 0),
+		ETag:         etag,
+		ContentType:  meta["content-type"],
+		StorageClass: StorageClassStandard,
+	}
+	object.takeStoredHeaders(meta)
+	if customerSidecar(meta) {
+		object.CustomerDEK, object.CustomerDEKIV = meta[sidecarCustomerDEK], meta[sidecarCustomerDEKIV]
+	}
+	return object
 }
 
 // decrypting reads the plaintext of a stored file from encryptedReader, which
@@ -742,329 +740,452 @@ func decryptingWith(ctx context.Context, encryptor encryption.Encryptor, encrypt
 }
 
 // putObject stores an object
-func (om *objectManager) putObject(ctx context.Context, bucket, key string, data io.Reader, headers http.Header) (result *Object, resultErr error) {
+func (om *objectManager) putObject(ctx context.Context, bucket, key string, data io.Reader, headers http.Header) (*Object, error) {
+	w, err := om.planPut(ctx, bucket, key, headers)
+	if err != nil {
+		return nil, err
+	}
+	tempFile, err := os.CreateTemp(om.config.Root, "maxiofs-upload-*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp file: %w", err)
+	}
+	w.tempPath = tempFile.Name()
+	defer os.Remove(w.tempPath)
+	defer tempFile.Close()
+	if err := w.receive(tempFile, data); err != nil {
+		return nil, err
+	}
+
+	// The key is locked once the data is in, so a client still sending holds
+	// up no other request on it or on a key that shares its lock.
+	defer om.lockKey(bucket, key)()
+	return w.commit()
+}
+
+// putWrite is one write of an object: what its request asks, the data it
+// received, and what it found of the key once locked.
+type putWrite struct {
+	om                            *objectManager
+	ctx                           context.Context
+	bucket, key                   string
+	headers                       http.Header
+	storageMetadata, userMetadata map[string]string
+	retention                     *RetentionConfig
+	legalHold                     *LegalHoldConfig
+
+	versioned bool
+	pinned    bool // a version copied from another node, under its ID
+	versionID string
+	ref       storage.ObjectRef
+
+	folder        bool
+	customerKey   []byte
+	sealed        uploadSeal
+	tempPath      string
+	size          int64
+	etag          string // the MD5 of the content received
+	storedETag    string // the MD5 of the bytes stored, the ETag with a customer key
+	checksumAlgo  string
+	checksumValue string
+
+	existing     *metadata.ObjectMetadata
+	locations    []string
+	locationsGen int64
+	storageClass string
+}
+
+// planPut decides where a write lands, and refuses it before its data is read
+// when it can.
+func (om *objectManager) planPut(ctx context.Context, bucket, key string, headers http.Header) (*putWrite, error) {
 	if err := om.validateObjectName(key); err != nil {
 		return nil, err
 	}
 	if err := om.checkDiskSpace(); err != nil {
 		return nil, err
 	}
-
 	if isReplicaCopy(ctx) && writeKeyFrom(ctx) != nil {
 		return nil, fmt.Errorf("a copy of an object encrypted with a customer key moves as stored")
 	}
 
-	// Extract metadata from headers using helper function
-	storageMetadata, userMetadata := om.extractMetadataFromHeaders(headers)
-
-	// Check if versioning is enabled for this bucket
-	tenantID, bucketName := om.parseBucketPath(bucket)
+	w := &putWrite{om: om, ctx: ctx, bucket: bucket, key: key, headers: headers}
+	w.storageMetadata, w.userMetadata = om.extractMetadataFromHeaders(headers)
 	bucketMeta, err := om.loadBucketMetadata(ctx, bucket)
 	if err != nil {
 		return nil, err
 	}
-	versioningEnabled := bucketMeta.Versioning != nil && bucketMeta.Versioning.Status == "Enabled"
+	w.versioned = versionedWrite(ctx, bucketMeta)
+	if w.retention, w.legalHold, err = writeObjectLock(ctx, bucketMeta, headers); err != nil {
+		return nil, err
+	}
+	setLockFields(w.storageMetadata, w.retention, w.legalHold)
+	if err := w.placeVersion(); err != nil {
+		return nil, err
+	}
+	// A refused conditional write reads no data.
+	if err := w.checkConditions(); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// versionedWrite reports whether a write to the bucket of meta is a version; a
+// copy is one when the version it copies is.
+func versionedWrite(ctx context.Context, meta *metadata.BucketMetadata) bool {
 	if isReplicaCopy(ctx) {
-		// A copy is a version when the version it copies is one.
-		_, versioningEnabled = replicatedVersionIDFromContext(ctx)
+		_, ok := replicatedVersionIDFromContext(ctx)
+		return ok
 	}
-	retention, legalHold, err := writeObjectLock(ctx, bucketMeta, headers)
-	if err != nil {
-		return nil, err
-	}
-	setLockFields(storageMetadata, retention, legalHold)
+	return meta.Versioning != nil && meta.Versioning.Status == "Enabled"
+}
 
-	// Generate versionID if versioning is enabled
-	var versionID string
-	var objectRef storage.ObjectRef
-	if versioningEnabled {
-		if replicatedVersionID, ok := replicatedVersionIDFromContext(ctx); ok {
-			if err := validateReplicatedVersionID(replicatedVersionID); err != nil {
-				return nil, err
-			}
-			versionID = replicatedVersionID
-		} else {
-			versionID = generateVersionID()
+// placeVersion names the version the write is, and the file it lands in.
+func (w *putWrite) placeVersion() error {
+	if !w.versioned {
+		w.ref = w.om.objectRef(w.bucket, w.key)
+		return nil
+	}
+	replicated, pinned := replicatedVersionIDFromContext(w.ctx)
+	if pinned {
+		if err := validateReplicatedVersionID(replicated); err != nil {
+			return err
 		}
-		objectRef = om.versionRef(bucket, key, versionID)
+		w.versionID, w.pinned = replicated, true
 	} else {
-		objectRef = om.objectRef(bucket, key)
+		w.versionID = generateVersionID()
 	}
+	w.ref = w.om.versionRef(w.bucket, w.key, w.versionID)
+	return nil
+}
 
-	// A refused conditional write reads no data. A copy was decided where it
-	// was taken.
-	if !isReplicaCopy(ctx) {
-		if err := om.checkWriteConditions(ctx, bucket, key, headers); err != nil {
-			return nil, err
-		}
+// checkConditions decides the write's If-Match and If-None-Match. A copy's
+// were decided where it was taken.
+func (w *putWrite) checkConditions() error {
+	if isReplicaCopy(w.ctx) {
+		return nil
 	}
+	return w.om.checkWriteConditions(w.ctx, w.bucket, w.key, w.headers)
+}
 
-	tempFile, err := os.CreateTemp(om.config.Root, "maxiofs-upload-*")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temp file: %w", err)
+// receive spools the data into tempFile and checks the digests given of it.
+// The content reaches the file encrypted with the key it is stored with; its
+// MD5 and checksum are taken of what is received on the way.
+func (w *putWrite) receive(tempFile *os.File, data io.Reader) error {
+	w.checksumAlgo = ChecksumAlgorithm(w.headers)
+	checksumHasher := NewChecksumHasher(w.checksumAlgo)
+	if w.checksumAlgo != "" && checksumHasher == nil {
+		return fmt.Errorf("%w: %s", ErrUnknownChecksum, w.checksumAlgo)
 	}
-	tempPath := tempFile.Name()
-	defer os.Remove(tempPath)
-	defer tempFile.Close()
-
-	checksumAlgo := ChecksumAlgorithm(headers)
-	checksumHasher := NewChecksumHasher(checksumAlgo)
-	if checksumAlgo != "" && checksumHasher == nil {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownChecksum, checksumAlgo)
-	}
-
-	// The content reaches the temp file encrypted with the key it is stored
-	// with; its MD5 and checksum are taken of what is received on the way.
-	isFolderMarker := strings.HasSuffix(key, "/")
-	customerKey := writeKeyFrom(ctx)
-	sealed, err := om.sealFor(customerKey, isFolderMarker)
-	if err != nil {
-		return nil, err
+	w.folder = strings.HasSuffix(w.key, "/")
+	w.customerKey = writeKeyFrom(w.ctx)
+	var err error
+	if w.sealed, err = w.om.sealFor(w.customerKey, w.folder); err != nil {
+		return err
 	}
 	hasher := md5.New()
 	contentHashes := []io.Writer{hasher}
 	if checksumHasher != nil {
 		contentHashes = append(contentHashes, checksumHasher)
 	}
-	// The ETag of an object with a customer key is the MD5 of the bytes stored.
 	storedHasher := md5.New()
 	spooled := io.Writer(tempFile)
-	if customerKey != nil {
+	if w.customerKey != nil {
 		spooled = io.MultiWriter(tempFile, storedHasher)
 	}
-	originalSize, err := om.spool(spooled, io.TeeReader(data, io.MultiWriter(contentHashes...)), sealed.dek)
-	if err != nil {
-		return nil, fmt.Errorf("failed to write to temp file: %w", err)
+	if w.size, err = w.om.spool(spooled, io.TeeReader(data, io.MultiWriter(contentHashes...)), w.sealed.dek); err != nil {
+		return fmt.Errorf("failed to write to temp file: %w", err)
 	}
 	tempFile.Close()
+	w.storedETag = hex.EncodeToString(storedHasher.Sum(nil))
+	return w.checkDigests(hasher.Sum(nil), checksumHasher)
+}
 
-	md5Sum := hasher.Sum(nil)
-	originalETag := hex.EncodeToString(md5Sum)
-	if err := checkReplicaDigest(ctx, originalETag); err != nil {
-		return nil, err
+// checkDigests checks the content received against the digests its request,
+// or the node it is copied from, gave of it.
+func (w *putWrite) checkDigests(md5Sum []byte, checksumHasher hash.Hash) error {
+	w.etag = hex.EncodeToString(md5Sum)
+	if err := checkReplicaDigest(w.ctx, w.etag); err != nil {
+		return err
 	}
-	if err := checkContentMD5(headers, md5Sum); err != nil {
-		return nil, err
+	if err := checkContentMD5(w.headers, md5Sum); err != nil {
+		return err
 	}
-
-	var checksumValue string
 	if checksumHasher != nil {
 		sum := checksumHasher.Sum(nil)
-		if err := checkChecksum(headers, checksumAlgo, sum); err != nil {
-			return nil, err
+		if err := checkChecksum(w.headers, w.checksumAlgo, sum); err != nil {
+			return err
 		}
-		checksumValue = base64.StdEncoding.EncodeToString(sum)
+		w.checksumValue = base64.StdEncoding.EncodeToString(sum)
 	}
-
 	logrus.WithFields(logrus.Fields{
-		"bucket":       bucket,
-		"key":          key,
-		"originalSize": originalSize,
-		"originalETag": originalETag,
+		"bucket":       w.bucket,
+		"key":          w.key,
+		"originalSize": w.size,
+		"originalETag": w.etag,
 	}).Debug("Calculated metadata from streaming upload")
+	return nil
+}
 
-	// The key is locked once the data is in, so a client still sending holds
-	// up no other request on it or on a key that shares its lock.
-	defer om.lockKey(bucket, key)()
-
+// commit stores the write under its key's lock: the data, then the entry that
+// makes it the object. Until the entry is in, the object it replaces is kept.
+func (w *putWrite) commit() (_ *Object, resultErr error) {
 	// A conditional write is decided under the key's lock: two writes cannot
 	// both find the key as they need it.
-	if !isReplicaCopy(ctx) {
-		if err := om.checkWriteConditions(ctx, bucket, key, headers); err != nil {
-			return nil, err
-		}
+	if err := w.checkConditions(); err != nil {
+		return nil, err
 	}
-
-	existingObjBeforeSave, err := om.metadataStore.GetObject(ctx, bucket, key)
+	existing, err := w.om.metadataStore.GetObject(w.ctx, w.bucket, w.key)
 	if err != nil && !errors.Is(err, metadata.ErrObjectNotFound) {
 		return nil, err
 	}
-	if !versioningEnabled && isReplicaCopy(ctx) {
-		if lm, ok := replicatedLastModifiedFromContext(ctx); ok && laterWriteHere(existingObjBeforeSave, lm, writtenAt(ctx, time.Now())) {
-			return fromMetadataObject(existingObjBeforeSave), nil
-		}
+	w.existing = existing
+	if here, done, err := w.placeCopy(); done {
+		return here, err
 	}
-	// A copy keeps the newest locations of its write, those it carries or those
-	// here, with the class they gave it, and its data is stored only where
-	// they name this node.
-	locations, locationsGen := locationsFromContext(ctx), locationsGenFromContext(ctx)
-	storageClass := storageClassOrDefault(storageMetadata["storage-class"])
-	if isReplicaCopy(ctx) {
-		lm, _ := replicatedLastModifiedFromContext(ctx)
-		here, err := om.writeHere(ctx, bucket, key, versionID, existingObjBeforeSave,
-			replicatedETag(ctx, originalETag), lm.Unix(), writtenAt(ctx, time.Now()))
-		if err != nil {
-			return nil, err
-		}
-		// Newer locations here, of whole copies or of shards, are the
-		// copy's; it is stored where they name this node for a whole copy.
-		if here != nil && compareLocations(locationsGen, locations, here.LocationsGen, here.Locations) < 0 {
-			if !om.holdsData(here) {
-				return fromMetadataObject(here), nil
-			}
-			locations, locationsGen, storageClass = here.Locations, here.LocationsGen, here.StorageClass
-		}
-		if !om.holdsData(&metadata.ObjectMetadata{Locations: locations}) {
-			if here != nil {
-				return fromMetadataObject(here), nil
-			}
-			return &Object{Bucket: bucket, Key: key, VersionID: versionID}, nil
-		}
-	}
-	releaseQuota, err := om.reserveWriteQuota(ctx, bucket, originalSize, existingObjBeforeSave, versioningEnabled)
+	releaseQuota, err := w.om.reserveWriteQuota(w.ctx, w.bucket, w.size, w.existing, w.versioned)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseQuota()
-
-	// Without versioning the write lands on the live path, so the object that is
-	// already there has to stay recoverable until the index entry is committed.
-	var restorePrevious func() error
-	if !versioningEnabled {
-		exists, err := om.storage.Exists(ctx, objectRef)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check existing object before overwriting: %w", err)
-		}
-		if exists {
-			// The entry as it stands decides, at the next start, whether an
-			// interrupted overwrite has to be undone.
-			restore, cleanupBackup, backupErr := om.backupStorageObject(ctx, objectRef, existingObjBeforeSave)
-			if backupErr != nil {
-				return nil, fmt.Errorf("failed to back up the existing object before overwriting it: %w", backupErr)
-			}
-			defer cleanupBackup()
-			restorePrevious = restore
-		}
+	previous, err := w.keepPrevious()
+	if err != nil {
+		return nil, err
 	}
-	committed := false
-	defer func() {
-		if !committed && restorePrevious != nil {
-			resultErr = errors.Join(resultErr, restorePrevious())
-		}
-	}()
+	defer previous.settle(&resultErr)
+	object, landing, replacedNull, err := w.store()
+	if err != nil {
+		return nil, err
+	}
+	previous.committed = true
+	releaseQuota()
+	w.settleUsage(landing, replacedNull)
+	return object, nil
+}
 
-	var customerDEK, customerDEKIV string
+// placeCopy decides where a copy from another node lands. done, with the
+// object here, when it is older than the write here or no data of it is this
+// node's to hold. A copy keeps the newest locations of its write, those it
+// carries or those here, with the class they gave it.
+func (w *putWrite) placeCopy() (*Object, bool, error) {
+	w.locations, w.locationsGen = locationsFromContext(w.ctx), locationsGenFromContext(w.ctx)
+	w.storageClass = storageClassOrDefault(w.storageMetadata["storage-class"])
+	if !isReplicaCopy(w.ctx) {
+		return nil, false, nil
+	}
+	if older := w.olderThanHere(); older != nil {
+		return older, true, nil
+	}
+	lm, _ := replicatedLastModifiedFromContext(w.ctx)
+	here, err := w.om.writeHere(w.ctx, w.bucket, w.key, w.versionID, w.existing,
+		replicatedETag(w.ctx, w.etag), lm.Unix(), writtenAt(w.ctx, time.Now()))
+	if err != nil {
+		return nil, true, err
+	}
+	if !w.adoptNewerHere(here) || !w.om.holdsData(&metadata.ObjectMetadata{Locations: w.locations}) {
+		if here != nil {
+			return fromMetadataObject(here), true, nil
+		}
+		return &Object{Bucket: w.bucket, Key: w.key, VersionID: w.versionID}, true, nil
+	}
+	return nil, false, nil
+}
+
+// olderThanHere is the object here when a copy without versioning is older
+// than the write here, which it does not replace.
+func (w *putWrite) olderThanHere() *Object {
+	if w.versioned {
+		return nil
+	}
+	lm, ok := replicatedLastModifiedFromContext(w.ctx)
+	if !ok || !laterWriteHere(w.existing, lm, writtenAt(w.ctx, time.Now())) {
+		return nil
+	}
+	return fromMetadataObject(w.existing)
+}
+
+// adoptNewerHere takes the locations of the write here, of whole copies or of
+// shards, when they are newer than the copy's. false when they leave this node
+// no whole copy to store.
+func (w *putWrite) adoptNewerHere(here *metadata.ObjectMetadata) bool {
+	if here == nil || compareLocations(w.locationsGen, w.locations, here.LocationsGen, here.Locations) >= 0 {
+		return true
+	}
+	if !w.om.holdsData(here) {
+		return false
+	}
+	w.locations, w.locationsGen, w.storageClass = here.Locations, here.LocationsGen, here.StorageClass
+	return true
+}
+
+// overwrite keeps the object a write without versioning lands on recoverable
+// until the write's entry is committed.
+type overwrite struct {
+	restore   func() error
+	cleanup   func()
+	committed bool
+}
+
+// keepPrevious backs up the object the write lands on, when it replaces one
+// on its path. The entry as it stands decides, at the next start, whether an
+// interrupted overwrite has to be undone.
+func (w *putWrite) keepPrevious() (*overwrite, error) {
+	if w.versioned {
+		return &overwrite{}, nil
+	}
+	exists, err := w.om.storage.Exists(w.ctx, w.ref)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check existing object before overwriting: %w", err)
+	}
+	if !exists {
+		return &overwrite{}, nil
+	}
+	restore, cleanup, err := w.om.backupStorageObject(w.ctx, w.ref, w.existing)
+	if err != nil {
+		return nil, fmt.Errorf("failed to back up the existing object before overwriting it: %w", err)
+	}
+	return &overwrite{restore: restore, cleanup: cleanup}, nil
+}
+
+// settle puts the object back unless the write's entry was committed, adding
+// to resultErr what that failed with, and drops the backup.
+func (o *overwrite) settle(resultErr *error) {
+	if !o.committed && o.restore != nil {
+		*resultErr = errors.Join(*resultErr, o.restore())
+	}
+	if o.cleanup != nil {
+		o.cleanup()
+	}
+}
+
+// store stores the data and then the entry of the write, and returns the
+// object it is, where a version copied under its ID landed, and the null
+// version a write without versioning replaced while another was current.
+func (w *putWrite) store() (*Object, versionLanding, *metadata.ObjectMetadata, error) {
+	if err := w.storeData(); err != nil {
+		return nil, versionLanding{}, nil, err
+	}
+	object, err := w.object()
+	if err != nil {
+		return nil, versionLanding{}, nil, err
+	}
+	metaObj := toMetadataObject(object)
+	if w.versioned {
+		landing, err := w.saveVersion(object, metaObj)
+		return object, landing, nil, err
+	}
+	replacedNull := w.om.replacedNullVersion(w.ctx, w.bucket, w.key, w.versionID, w.existing)
+	if err := w.om.metadataStore.PutObject(w.ctx, metaObj); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{"bucket": w.bucket, "key": w.key}).
+			Error("Failed to save object metadata — failing the write (data file kept on disk)")
+		return nil, versionLanding{}, nil, fmt.Errorf("failed to save object metadata: %w", err)
+	}
+	// The shards held here of the write it replaces go; those of its own
+	// write go when its placement lands.
+	if !sameWrite(w.existing, metaObj) {
+		w.om.dropStaleShards(w.ctx, metaObj, w.ref)
+	}
+	return object, versionLanding{}, replacedNull, nil
+}
+
+// storeData stores the data received in the write's file, sealed as it was
+// received.
+func (w *putWrite) storeData() error {
 	switch {
-	case customerKey != nil:
+	case w.customerKey != nil:
 		// The content's MD5 and checksum are kept nowhere: the ETag is the
 		// MD5 of the bytes stored, as in S3.
-		storedETag := hex.EncodeToString(storedHasher.Sum(nil))
-		if err := om.storeCustomerSealedObject(ctx, objectRef, tempPath, storageMetadata, originalSize, sealed, storedETag); err != nil {
-			return nil, err
+		if err := w.om.storeCustomerSealedObject(w.ctx, w.ref, w.tempPath, w.storageMetadata, w.size, w.sealed, w.storedETag); err != nil {
+			return err
 		}
-		customerDEK, customerDEKIV = sealed.customerDEK, sealed.customerDEKIV
-		originalETag = storedETag
-		checksumAlgo, checksumValue = "", ""
-	case isFolderMarker:
-		if err := om.storeUnencryptedObject(ctx, objectRef, tempPath, storageMetadata, originalSize, originalETag); err != nil {
-			return nil, err
-		}
+		w.etag = w.storedETag
+		w.checksumAlgo, w.checksumValue = "", ""
+		return nil
+	case w.folder:
+		return w.om.storeUnencryptedObject(w.ctx, w.ref, w.tempPath, w.storageMetadata, w.size, w.etag)
 	default:
-		if err := om.storeSealedObject(ctx, objectRef, tempPath, storageMetadata, originalSize, originalETag, sealed.envelope); err != nil {
-			return nil, err
-		}
+		return w.om.storeSealedObject(w.ctx, w.ref, w.tempPath, w.storageMetadata, w.size, w.etag, w.sealed.envelope)
 	}
+}
 
-	finalStorageMetadata, err := om.storage.GetMetadata(ctx, objectRef)
+// object is the object the write stored, as its entry describes it.
+func (w *putWrite) object() (*Object, error) {
+	stored, err := w.om.storage.GetMetadata(w.ctx, w.ref)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get object metadata: %w", err)
 	}
-
-	size := originalSize
-	lastModified, _ := strconv.ParseInt(finalStorageMetadata["last_modified"], 10, 64)
+	lastModified, _ := strconv.ParseInt(stored["last_modified"], 10, 64)
 	modTime := time.Unix(lastModified, 0)
 	// Replica writes carry the primary's modification time — keep it so both
 	// nodes report identical timestamps (LWW correctness, lifecycle parity).
-	if replicatedLM, ok := replicatedLastModifiedFromContext(ctx); ok {
+	if replicatedLM, ok := replicatedLastModifiedFromContext(w.ctx); ok {
 		modTime = replicatedLM
 	}
-
 	object := &Object{
-		Key:               key,
-		Bucket:            bucket,
-		Size:              size,
+		Key:               w.key,
+		Bucket:            w.bucket,
+		Size:              w.size,
 		LastModified:      modTime,
-		WrittenAt:         writtenAt(ctx, time.Now()),
-		Locations:         locations,
-		LocationsGen:      locationsGen,
-		ETag:              originalETag,
-		ContentType:       finalStorageMetadata["content-type"],
-		Metadata:          userMetadata,
-		StorageClass:      storageClass,
-		VersionID:         versionID,
-		ChecksumAlgorithm: checksumAlgo,
-		ChecksumValue:     checksumValue,
-		Retention:         retention,
-		LegalHold:         legalHold,
+		WrittenAt:         writtenAt(w.ctx, time.Now()),
+		Locations:         w.locations,
+		LocationsGen:      w.locationsGen,
+		ETag:              w.etag,
+		ContentType:       stored["content-type"],
+		Metadata:          w.userMetadata,
+		StorageClass:      w.storageClass,
+		VersionID:         w.versionID,
+		ChecksumAlgorithm: w.checksumAlgo,
+		ChecksumValue:     w.checksumValue,
+		Retention:         w.retention,
+		LegalHold:         w.legalHold,
 	}
-	object.takeStoredHeaders(storageMetadata)
+	object.takeStoredHeaders(w.storageMetadata)
 	switch {
-	case customerKey != nil:
-		object.CustomerDEK, object.CustomerDEKIV = customerDEK, customerDEKIV
-	case !isFolderMarker:
+	case w.customerKey != nil:
+		object.CustomerDEK, object.CustomerDEKIV = w.sealed.customerDEK, w.sealed.customerDEKIV
+	case !w.folder:
 		object.SSEAlgorithm = "AES256"
 	}
-	applyReplicatedAttributes(ctx, object)
-
-	// A copy from another node, pinned to its version, may arrive after a
-	// newer write or be one already here.
-	landing := versionLanding{latest: true}
-	_, replicated := replicatedVersionIDFromContext(ctx)
-	if versioningEnabled && replicated {
-		if landing, err = om.landReplicatedVersion(ctx, bucket, key, versionID, object.LastModified, object.WrittenAt, existingObjBeforeSave); err != nil {
-			return nil, err
-		}
-	}
-
-	// The null version a write without a version ID replaces, while another
-	// version is current: its bytes are given back.
-	var replacedNull *metadata.ObjectMetadata
-	if versioningEnabled {
-		version := &metadata.ObjectVersion{
-			VersionID:    versionID,
-			IsLatest:     landing.latest,
-			Key:          key,
-			Size:         size,
-			ETag:         object.ETag,
-			LastModified: object.LastModified,
-			StorageClass: object.StorageClass,
-		}
-
-		metaObj := toMetadataObject(object)
-		if err := om.metadataStore.PutObjectVersion(ctx, metaObj, version); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{"bucket": bucket, "key": key}).
-				Error("Failed to save object version metadata — failing the write (data file kept on disk)")
-			return nil, fmt.Errorf("failed to save object metadata: %w", err)
-		}
-	} else {
-		replacedNull = om.replacedNullVersion(ctx, bucket, key, versionID, existingObjBeforeSave)
-		metaObj := toMetadataObject(object)
-		if err := om.metadataStore.PutObject(ctx, metaObj); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{"bucket": bucket, "key": key}).
-				Error("Failed to save object metadata — failing the write (data file kept on disk)")
-			return nil, fmt.Errorf("failed to save object metadata: %w", err)
-		}
-		// The shards held here of the write it replaces go; those of its own
-		// write go when its placement lands.
-		if !sameWrite(existingObjBeforeSave, metaObj) {
-			om.dropStaleShards(ctx, metaObj, objectRef)
-		}
-	}
-	committed = true
-	releaseQuota()
-
-	// Update bucket metrics using helper function
-	if versioningEnabled && replicated {
-		om.updateUsageAfterReplicatedVersion(ctx, bucket, key, size, landing, existingObjBeforeSave)
-		return object, nil
-	}
-	om.updateBucketMetricsAfterPut(ctx, tenantID, bucketName, bucket, key, size, versioningEnabled, existingObjBeforeSave)
-
-	// Update tenant storage quota using helper function
-	om.updateTenantQuotaAfterPut(ctx, tenantID, key, size, versioningEnabled, existingObjBeforeSave)
-	om.freeReplacedNullVersion(ctx, bucket, replacedNull)
-
+	applyReplicatedAttributes(w.ctx, object)
 	return object, nil
+}
+
+// saveVersion commits the entry of a version. A copy from another node, pinned
+// to its version, may arrive after a newer write or be one already here.
+func (w *putWrite) saveVersion(object *Object, metaObj *metadata.ObjectMetadata) (versionLanding, error) {
+	landing := versionLanding{latest: true}
+	if w.pinned {
+		var err error
+		if landing, err = w.om.landReplicatedVersion(w.ctx, w.bucket, w.key, w.versionID, object.LastModified, object.WrittenAt, w.existing); err != nil {
+			return landing, err
+		}
+	}
+	version := &metadata.ObjectVersion{
+		VersionID:    w.versionID,
+		IsLatest:     landing.latest,
+		Key:          w.key,
+		Size:         w.size,
+		ETag:         object.ETag,
+		LastModified: object.LastModified,
+		StorageClass: object.StorageClass,
+	}
+	if err := w.om.metadataStore.PutObjectVersion(w.ctx, metaObj, version); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{"bucket": w.bucket, "key": w.key}).
+			Error("Failed to save object version metadata — failing the write (data file kept on disk)")
+		return landing, fmt.Errorf("failed to save object metadata: %w", err)
+	}
+	return landing, nil
+}
+
+// settleUsage counts what the write added to its bucket and its tenant, and
+// gives back the bytes of the null version it replaced.
+func (w *putWrite) settleUsage(landing versionLanding, replacedNull *metadata.ObjectMetadata) {
+	if w.pinned {
+		w.om.updateUsageAfterReplicatedVersion(w.ctx, w.bucket, w.key, w.size, landing, w.existing)
+		return
+	}
+	tenantID, bucketName := w.om.parseBucketPath(w.bucket)
+	w.om.updateBucketMetricsAfterPut(w.ctx, tenantID, bucketName, w.bucket, w.key, w.size, w.versioned, w.existing)
+	w.om.updateTenantQuotaAfterPut(w.ctx, tenantID, w.key, w.size, w.versioned, w.existing)
+	w.om.freeReplacedNullVersion(w.ctx, w.bucket, replacedNull)
 }
 
 // DeleteObject deletes an object or creates a delete marker
@@ -1230,150 +1351,32 @@ func (om *objectManager) createDeleteMarker(ctx context.Context, bucket, key, ve
 // deleteSpecificVersion permanently deletes a specific version
 func (om *objectManager) deleteSpecificVersion(ctx context.Context, bucket, key, versionID string, bypassGovernance bool) error {
 	defer om.lockKey(bucket, key)()
-	// Get all versions first to check if we're deleting the latest
-	allVersions, err := om.metadataStore.GetObjectVersions(ctx, bucket, key)
-	if err != nil {
-		return fmt.Errorf("failed to get object versions: %w", err)
-	}
-
-	// Find the version we're deleting and check if it's latest
-	var deletingLatest bool
-	var versionToDelete *metadata.ObjectVersion
-	for _, ver := range allVersions {
-		if ver.VersionID == versionID {
-			versionToDelete = ver
-			deletingLatest = ver.IsLatest
-			break
-		}
-	}
-
-	// The null version while it is current is no version entry.
-	if versionToDelete == nil && versionID == metadata.NullVersionID {
-		if current, err := om.metadataStore.GetObject(ctx, bucket, key); err == nil && current.VersionID == "" {
-			versionToDelete = &metadata.ObjectVersion{VersionID: versionID, IsLatest: true, Key: key,
-				Size: current.Size, ETag: current.ETag, LastModified: current.LastModified}
-			deletingLatest = true
-		}
-	}
-	if versionToDelete == nil {
+	target, err := om.metadataStore.GetObject(ctx, bucket, key, versionID)
+	if errors.Is(err, metadata.ErrObjectNotFound) || errors.Is(err, metadata.ErrVersionNotFound) {
 		return ErrObjectNotFound
 	}
-
-	// Get full metadata for Object Lock checks
-	metaObj, err := om.metadataStore.GetObject(ctx, bucket, key, versionID)
 	if err != nil {
-		if err == metadata.ErrObjectNotFound {
-			return ErrObjectNotFound
-		}
 		return fmt.Errorf("failed to get version metadata: %w", err)
 	}
 
-	objMetadata := fromMetadataObject(metaObj)
-	// The lock state of a write being undone was never acknowledged either, and
-	// a delete marker protects nothing: it is always removed.
-	enforced := !isWriteRollback(ctx) && !isMetadataDeleteMarker(metaObj)
-
-	// Check Object Lock - Legal Hold
-	if enforced && objMetadata.LegalHold != nil && objMetadata.LegalHold.Status == LegalHoldStatusOn {
-		return ErrObjectUnderLegalHold
+	if err := versionDeleteRefused(ctx, target, bypassGovernance, bucket, key, versionID); err != nil {
+		return err
 	}
 
-	// Check Object Lock - Retention
-	if enforced && objMetadata.Retention != nil {
-		if time.Now().Before(objMetadata.Retention.RetainUntilDate) {
-			if objMetadata.Retention.Mode == RetentionModeCompliance {
-				return NewComplianceRetentionError(objMetadata.Retention.RetainUntilDate)
-			}
-			if objMetadata.Retention.Mode == RetentionModeGovernance {
-				if !bypassGovernance {
-					return NewGovernanceRetentionError(objMetadata.Retention.RetainUntilDate)
-				}
-				logrus.WithFields(logrus.Fields{
-					"bucket":    bucket,
-					"key":       key,
-					"versionID": versionID,
-				}).Info("Bypassing GOVERNANCE retention for versioned delete")
-			}
-		}
+	wasVisible, err := om.keyVisible(ctx, bucket, key)
+	if err != nil {
+		return err
 	}
-
-	// Delete version metadata from the metadata store.
 	if err := om.metadataStore.DeleteObjectVersion(ctx, bucket, key, versionID); err != nil {
 		return fmt.Errorf("failed to delete version metadata: %w", err)
 	}
-
-	// Delete physical file (if not a delete marker). Track success so bucket
-	// size is only decremented when the bytes are actually freed from disk.
-	physicalDeleteOK := true
-	if !isMetadataDeleteMarker(metaObj) {
-		objectRef := om.versionRef(bucket, key, versionID)
-		if err := om.storage.Delete(ctx, objectRef); err != nil && err != storage.ErrObjectNotFound {
-			logrus.WithError(err).Error("Failed to delete physical versioned file; bucket size will not be decremented until the file is cleaned up")
-			physicalDeleteOK = false
-		}
-		om.removeShards(ctx, objectRef)
+	freed := om.removeVersionData(ctx, bucket, key, versionID, target)
+	isVisible, err := om.keyVisible(ctx, bucket, key)
+	if err != nil {
+		logrus.WithError(err).Warn("Failed to read the key after deleting a version; the object count is left as it was")
+		isVisible = wasVisible
 	}
-
-	if om.bucketManager != nil {
-		tenantID, bucketName := om.parseBucketPath(bucket)
-
-		freedBytes := objMetadata.Size
-		if !physicalDeleteOK {
-			freedBytes = 0
-		}
-
-		// Any version that leaves the disk gives its bytes back, latest or not.
-		if freedBytes > 0 {
-			if err := om.bucketManager.AdjustBucketSize(ctx, tenantID, bucketName, -freedBytes); err != nil {
-				logrus.WithError(err).Warn("Failed to return the freed bytes to the bucket size")
-			}
-			if om.authManager != nil && tenantID != "" {
-				if err := om.authManager.DecrementTenantStorage(ctx, tenantID, freedBytes); err != nil {
-					logrus.WithError(err).WithFields(logrus.Fields{
-						"tenant": tenantID, "bucket": bucketName,
-					}).Warn("Failed to return freed bytes to the tenant's storage quota")
-				}
-			}
-		}
-
-		// The object count follows the key you can see, which only the latest
-		// version decides. Sizes are already settled above, so these carry none.
-		if deletingLatest {
-			deletedIsDeleteMarker := isMetadataDeleteMarker(metaObj)
-
-			var nextLatestForMetrics *metadata.ObjectVersion
-			if len(allVersions) > 1 {
-				for _, ver := range allVersions {
-					if ver.VersionID == versionID {
-						continue
-					}
-					if nextLatestForMetrics == nil || ver.LastModified.After(nextLatestForMetrics.LastModified) {
-						nextLatestForMetrics = ver
-					}
-				}
-			}
-			hasNextVersion := nextLatestForMetrics != nil
-			nextIsDeleteMarker := isVersionDeleteMarker(nextLatestForMetrics)
-
-			switch {
-			case !hasNextVersion && !deletedIsDeleteMarker:
-				// Last real version gone
-				if err := om.bucketManager.DecrementObjectCount(ctx, tenantID, bucketName, 0); err != nil {
-					logrus.WithError(err).Warn("Failed to decrement object count after deleting last version")
-				}
-			case hasNextVersion && deletedIsDeleteMarker && !nextIsDeleteMarker:
-				// Delete marker removed → real object underneath resurfaces
-				if err := om.bucketManager.IncrementObjectCount(ctx, tenantID, bucketName, 0); err != nil {
-					logrus.WithError(err).Warn("Failed to increment object count after removing delete marker")
-				}
-			case hasNextVersion && !deletedIsDeleteMarker && nextIsDeleteMarker:
-				// Real latest version gone → delete marker on top → object hidden
-				if err := om.bucketManager.DecrementObjectCount(ctx, tenantID, bucketName, 0); err != nil {
-					logrus.WithError(err).Warn("Failed to decrement object count after version delete exposed delete marker")
-				}
-			}
-		}
-	}
+	om.settleDeletedVersion(ctx, bucket, freed, wasVisible, isVisible)
 
 	logrus.WithFields(logrus.Fields{
 		"bucket":    bucket,
@@ -1382,6 +1385,124 @@ func (om *objectManager) deleteSpecificVersion(ctx context.Context, bucket, key,
 	}).Info("Permanently deleted version")
 
 	return nil
+}
+
+// versionDeleteRefused is the error a lock in force on target gives its
+// delete. The lock state of a write being undone was never acknowledged, and a
+// delete marker protects nothing: they are always removed.
+func versionDeleteRefused(ctx context.Context, target *metadata.ObjectMetadata, bypassGovernance bool, bucket, key, versionID string) error {
+	if isWriteRollback(ctx) || isMetadataDeleteMarker(target) {
+		return nil
+	}
+	bypassed, err := deleteRefusedByLock(fromMetadataObject(target), bypassGovernance)
+	if bypassed {
+		logrus.WithFields(logrus.Fields{
+			"bucket":    bucket,
+			"key":       key,
+			"versionID": versionID,
+		}).Info("Bypassing GOVERNANCE retention for versioned delete")
+	}
+	return err
+}
+
+// deleteRefusedByLock is the error a lock in force on obj gives its delete: a
+// legal hold, a COMPLIANCE retention, or a GOVERNANCE one not bypassed. bypassed
+// says a GOVERNANCE retention in force was.
+func deleteRefusedByLock(obj *Object, bypassGovernance bool) (bypassed bool, err error) {
+	if obj.LegalHold != nil && obj.LegalHold.Status == LegalHoldStatusOn {
+		return false, ErrObjectUnderLegalHold
+	}
+	r := obj.Retention
+	if r == nil || !time.Now().Before(r.RetainUntilDate) {
+		return false, nil
+	}
+	switch {
+	case r.Mode == RetentionModeCompliance:
+		return false, NewComplianceRetentionError(r.RetainUntilDate)
+	case r.Mode != RetentionModeGovernance:
+		return false, nil
+	case !bypassGovernance:
+		return false, NewGovernanceRetentionError(r.RetainUntilDate)
+	}
+	return true, nil
+}
+
+// keyVisible reports whether a GET of key finds an object: its latest version
+// is no delete marker. The store decides which version that is.
+func (om *objectManager) keyVisible(ctx context.Context, bucket, key string) (bool, error) {
+	current, err := om.metadataStore.GetObject(ctx, bucket, key)
+	if errors.Is(err, metadata.ErrObjectNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to read the current version: %w", err)
+	}
+	return !isMetadataDeleteMarker(current), nil
+}
+
+// removeVersionData deletes the data of a version the store no longer has, and
+// returns the bytes that left the disk: none for a delete marker, and none for
+// a file it could not delete, whose bytes stay counted until it is cleaned up.
+func (om *objectManager) removeVersionData(ctx context.Context, bucket, key, versionID string, version *metadata.ObjectMetadata) int64 {
+	if isMetadataDeleteMarker(version) {
+		return 0
+	}
+	ref := om.versionRef(bucket, key, versionID)
+	err := om.storage.Delete(ctx, ref)
+	om.removeShards(ctx, ref)
+	if err != nil && err != storage.ErrObjectNotFound {
+		logrus.WithError(err).Error("Failed to delete physical versioned file; bucket size will not be decremented until the file is cleaned up")
+		return 0
+	}
+	return version.Size
+}
+
+// settleDeletedVersion gives the bucket and its tenant back the bytes a deleted
+// version freed, and counts the key out, or in, when deleting it hid the key or
+// brought a version of it up.
+func (om *objectManager) settleDeletedVersion(ctx context.Context, bucket string, freed int64, wasVisible, isVisible bool) {
+	if om.bucketManager == nil {
+		return
+	}
+	tenantID, bucketName := om.parseBucketPath(bucket)
+	om.returnFreedBytes(ctx, tenantID, bucketName, freed)
+	om.recountKey(ctx, tenantID, bucketName, wasVisible, isVisible)
+}
+
+// returnFreedBytes gives the bucket and its tenant back bytes that left the
+// disk.
+func (om *objectManager) returnFreedBytes(ctx context.Context, tenantID, bucketName string, freed int64) {
+	if freed == 0 {
+		return
+	}
+	if err := om.bucketManager.AdjustBucketSize(ctx, tenantID, bucketName, -freed); err != nil {
+		logrus.WithError(err).Warn("Failed to return the freed bytes to the bucket size")
+	}
+	if om.authManager == nil || tenantID == "" {
+		return
+	}
+	if err := om.authManager.DecrementTenantStorage(ctx, tenantID, freed); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"tenant": tenantID, "bucket": bucketName,
+		}).Warn("Failed to return freed bytes to the tenant's storage quota")
+	}
+}
+
+// recountKey counts a key out of its bucket's objects when it was seen and no
+// longer is, and in when it is seen again.
+func (om *objectManager) recountKey(ctx context.Context, tenantID, bucketName string, wasVisible, isVisible bool) {
+	if wasVisible == isVisible {
+		return
+	}
+	if wasVisible {
+		if err := om.bucketManager.DecrementObjectCount(ctx, tenantID, bucketName, 0); err != nil {
+			logrus.WithError(err).Warn("Failed to decrement object count after a version delete hid the key")
+		}
+		return
+	}
+	if err := om.bucketManager.IncrementObjectCount(ctx, tenantID, bucketName, 0); err != nil {
+		logrus.WithError(err).Warn("Failed to increment object count after a version delete brought the key back")
+	}
 }
 
 // deletePermanently permanently deletes an object (legacy behavior without versioning)
@@ -1396,20 +1517,8 @@ func (om *objectManager) deletePermanently(ctx context.Context, bucket, key stri
 
 	if err != nil {
 		if err == metadata.ErrObjectNotFound {
-			// Metadata doesn't exist, but physical file might - clean it up
-			logrus.WithFields(logrus.Fields{
-				"bucket": bucket,
-				"key":    key,
-			}).Debug("Metadata not found, cleaning up orphaned physical file if exists")
-
-			if err := om.storage.Delete(ctx, objectRef); err != nil && err != storage.ErrObjectNotFound {
-				logrus.WithError(err).Warn("Failed to delete orphaned physical file")
-			}
-			om.removeShards(ctx, objectRef)
-
-			// Clean up empty directories
-
-			// Return success - object is gone (idempotent delete per S3 spec)
+			// The object is gone, as an S3 delete answers; a file it left goes.
+			om.removeOrphanFile(ctx, bucket, key, objectRef)
 			return nil
 		}
 		return fmt.Errorf("failed to get object metadata: %w", err)
@@ -1418,27 +1527,16 @@ func (om *objectManager) deletePermanently(ctx context.Context, bucket, key stri
 	objMetadata := fromMetadataObject(metaObj)
 	objectSize = objMetadata.Size
 
-	// Check Object Lock
-	if objMetadata.LegalHold != nil && objMetadata.LegalHold.Status == LegalHoldStatusOn {
-		return ErrObjectUnderLegalHold
+	// The caller validates the permission to bypass GOVERNANCE.
+	bypassed, err := deleteRefusedByLock(objMetadata, bypassGovernance)
+	if err != nil {
+		return err
 	}
-
-	if objMetadata.Retention != nil {
-		if time.Now().Before(objMetadata.Retention.RetainUntilDate) {
-			if objMetadata.Retention.Mode == RetentionModeCompliance {
-				return NewComplianceRetentionError(objMetadata.Retention.RetainUntilDate)
-			}
-			if objMetadata.Retention.Mode == RetentionModeGovernance {
-				// Allow bypass if flag is set (caller must validate admin permissions)
-				if !bypassGovernance {
-					return NewGovernanceRetentionError(objMetadata.Retention.RetainUntilDate)
-				}
-				logrus.WithFields(logrus.Fields{
-					"bucket": bucket,
-					"key":    key,
-				}).Info("Bypassing GOVERNANCE retention for delete")
-			}
-		}
+	if bypassed {
+		logrus.WithFields(logrus.Fields{
+			"bucket": bucket,
+			"key":    key,
+		}).Info("Bypassing GOVERNANCE retention for delete")
 	}
 
 	// Step 1: Delete metadata
@@ -1465,52 +1563,53 @@ func (om *objectManager) deletePermanently(ctx context.Context, bucket, key stri
 	}
 	om.removeShards(ctx, objectRef)
 
-	// Clean up empty parent directories
+	om.settleDeletedObject(ctx, bucket, key, objectSize)
+	return nil
+}
 
-	// Update bucket metrics (best effort - don't fail if this errors)
-	if om.bucketManager != nil {
-		tenantID, bucketName := om.parseBucketPath(bucket)
-		logrus.WithFields(logrus.Fields{
+// removeOrphanFile removes the file, and the shards, of a key the store has no
+// entry of.
+func (om *objectManager) removeOrphanFile(ctx context.Context, bucket, key string, ref storage.ObjectRef) {
+	logrus.WithFields(logrus.Fields{
+		"bucket": bucket,
+		"key":    key,
+	}).Debug("Metadata not found, cleaning up orphaned physical file if exists")
+	if err := om.storage.Delete(ctx, ref); err != nil && err != storage.ErrObjectNotFound {
+		logrus.WithError(err).Warn("Failed to delete orphaned physical file")
+	}
+	om.removeShards(ctx, ref)
+}
+
+// settleDeletedObject counts a deleted object out of its bucket and gives its
+// tenant its bytes back; best effort, a delete does not fail on it.
+func (om *objectManager) settleDeletedObject(ctx context.Context, bucket, key string, objectSize int64) {
+	tenantID, bucketName := om.parseBucketPath(bucket)
+	if om.bucketManager == nil {
+		logrus.Warn("BucketManager is nil, cannot update metrics")
+	} else {
+		fields := logrus.Fields{
 			"bucket":     bucket,
 			"tenantID":   tenantID,
 			"bucketName": bucketName,
-			"key":        key,
 			"objectSize": objectSize,
-		}).Debug("Decrementing bucket metrics after delete")
-
+		}
+		logrus.WithFields(fields).WithField("key", key).Debug("Decrementing bucket metrics after delete")
 		if err := om.bucketManager.DecrementObjectCount(ctx, tenantID, bucketName, objectSize); err != nil {
-			logrus.WithFields(logrus.Fields{
-				"bucket":     bucket,
-				"tenantID":   tenantID,
-				"bucketName": bucketName,
-				"objectSize": objectSize,
-			}).WithError(err).Error("Failed to update bucket metrics after delete")
+			logrus.WithFields(fields).WithError(err).Error("Failed to update bucket metrics after delete")
 		} else {
-			logrus.WithFields(logrus.Fields{
-				"bucket":     bucket,
-				"tenantID":   tenantID,
-				"bucketName": bucketName,
-				"objectSize": objectSize,
-			}).Debug("Successfully decremented bucket metrics")
-		}
-	} else {
-		logrus.Warn("BucketManager is nil, cannot update metrics")
-	}
-
-	// Update tenant storage quota
-	if om.authManager != nil {
-		tenantID, _ := om.parseBucketPath(bucket)
-		if tenantID != "" {
-			if err := om.authManager.DecrementTenantStorage(ctx, tenantID, objectSize); err != nil {
-				logrus.WithError(err).WithFields(logrus.Fields{
-					"tenant_id":  tenantID,
-					"objectSize": objectSize,
-				}).Warn("Failed to decrement tenant storage quota")
-			}
+			logrus.WithFields(fields).Debug("Successfully decremented bucket metrics")
 		}
 	}
 
-	return nil
+	if om.authManager == nil || tenantID == "" {
+		return
+	}
+	if err := om.authManager.DecrementTenantStorage(ctx, tenantID, objectSize); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"tenant_id":  tenantID,
+			"objectSize": objectSize,
+		}).Warn("Failed to decrement tenant storage quota")
+	}
 }
 
 // ListObjects lists objects in a bucket
@@ -1551,7 +1650,7 @@ func (om *objectManager) ListObjects(ctx context.Context, bucket, prefix, delimi
 		}
 
 		for _, metaObj := range metadataObjects {
-			if hiddenFromFlatListing(metaObj) {
+			if hiddenFromListing(metaObj) {
 				continue
 			}
 			if len(objects) >= maxKeys {
@@ -1587,7 +1686,7 @@ func (om *objectManager) ListObjects(ctx context.Context, bucket, prefix, delimi
 	return result, nil
 }
 
-func hiddenFromFlatListing(metaObj *metadata.ObjectMetadata) bool {
+func hiddenFromListing(metaObj *metadata.ObjectMetadata) bool {
 	key := metaObj.Key
 	if strings.HasPrefix(key, ".maxiofs-") || strings.Contains(key, "/.maxiofs-") {
 		return true
@@ -1606,18 +1705,9 @@ func (om *objectManager) listObjectsDelimited(ctx context.Context, bucket, prefi
 
 	var objects []Object
 	for _, metaObj := range dlResult.Objects {
-		key := metaObj.Key
-
-		// Skip internal MaxIOFS files
-		if strings.HasPrefix(key, ".maxiofs-") || strings.Contains(key, "/.maxiofs-") {
+		if hiddenFromListing(metaObj) {
 			continue
 		}
-
-		// Skip Delete Markers
-		if metaObj.Size == 0 && metaObj.ETag == "" {
-			continue
-		}
-
 		objects = append(objects, *fromMetadataObject(metaObj))
 	}
 
@@ -1640,23 +1730,6 @@ func (om *objectManager) listObjectsDelimited(ctx context.Context, bucket, prefi
 	return result, nil
 }
 
-// advancePastPrefix returns a pagination marker that is lexicographically greater
-func advancePastPrefix(prefix, delimiter string) string {
-	if len(prefix) == 0 || len(delimiter) == 0 {
-		return prefix
-	}
-	base := prefix[:len(prefix)-len(delimiter)]
-	if len(base) == 0 {
-		return prefix // root prefix — can't advance
-	}
-	b := []byte(base)
-	if b[len(b)-1] == 0xFF {
-		return prefix // overflow edge case — fall back to prefix itself
-	}
-	b[len(b)-1]++
-	return string(b)
-}
-
 // SearchObjects searches objects with filters applied server-side
 func (om *objectManager) SearchObjects(ctx context.Context, bucket, prefix, delimiter, marker string, maxKeys int, filter *metadata.ObjectFilter) (*ListObjectsResult, error) {
 	if maxKeys <= 0 {
@@ -1673,107 +1746,92 @@ func (om *objectManager) SearchObjects(ctx context.Context, bucket, prefix, deli
 		return nil, ErrBucketNotFound
 	}
 
-	// A delimiter collapses many keys into few prefixes, so the scan has to read
-	// past maxKeys to fill a page — capped, or a deep tree scans the bucket.
-	const maxScanLimit = 10000
+	// A delimiter collapses many keys into few prefixes, so the scan reads past
+	// maxKeys to fill a page: ten times as many, 10000 at least.
 	scanLimit := maxKeys
 	if delimiter != "" {
-		scanLimit = maxKeys * 10
-		if scanLimit < maxScanLimit {
-			scanLimit = maxScanLimit
-		}
+		scanLimit = max(maxKeys*10, 10000)
 	}
-
-	metadataObjects, nextMarker, err := om.metadataStore.SearchObjects(ctx, bucket, prefix, marker, scanLimit, filter)
+	found, more, err := om.metadataStore.SearchObjects(ctx, bucket, prefix, marker, scanLimit, filter)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search objects: %w", err)
 	}
 
-	var objects []Object
-	commonPrefixesMap := make(map[string]bool)
-
-	for _, metaObj := range metadataObjects {
-		key := metaObj.Key
-
-		// Skip internal MaxIOFS files
-		if strings.HasPrefix(key, ".maxiofs-") || strings.Contains(key, "/.maxiofs-") {
-			continue
-		}
-
-		// Skip Delete Markers
-		if metaObj.Size == 0 && metaObj.ETag == "" {
-			continue
-		}
-
-		// Handle delimiter (common prefixes / folders)
-		if delimiter != "" {
-			remainingKey := key[len(prefix):]
-			delimiterIndex := strings.Index(remainingKey, delimiter)
-
-			if delimiterIndex >= 0 {
-				commonPrefix := prefix + remainingKey[:delimiterIndex+len(delimiter)]
-				commonPrefixesMap[commonPrefix] = true
-				continue
-			}
-		}
-
-		objects = append(objects, *fromMetadataObject(metaObj))
-	}
-
-	// Convert commonPrefixesMap to slice and sort
-	var commonPrefixes []CommonPrefix
-	for pfx := range commonPrefixesMap {
-		commonPrefixes = append(commonPrefixes, CommonPrefix{Prefix: pfx})
-	}
-	sort.Slice(commonPrefixes, func(i, j int) bool {
-		return commonPrefixes[i].Prefix < commonPrefixes[j].Prefix
-	})
-
-	isTruncated := nextMarker != ""
-
-	// Same duplicate-folder prevention as in ListObjects.
-	if nextMarker != "" && delimiter != "" {
-		for _, cp := range commonPrefixes {
-			if strings.HasPrefix(nextMarker, cp.Prefix) {
-				nextMarker = advancePastPrefix(cp.Prefix, delimiter)
-				break
-			}
-		}
-	}
-
-	// Apply maxKeys limit
-	totalItems := len(objects) + len(commonPrefixes)
-	if totalItems > maxKeys {
-		isTruncated = true
-		if len(commonPrefixes) > maxKeys {
-			commonPrefixes = commonPrefixes[:maxKeys]
-			objects = []Object{}
-			if len(commonPrefixes) > 0 {
-				nextMarker = advancePastPrefix(commonPrefixes[len(commonPrefixes)-1].Prefix, delimiter)
-			}
-		} else {
-			remainingSlots := maxKeys - len(commonPrefixes)
-			if len(objects) > remainingSlots {
-				objects = objects[:remainingSlots]
-			}
-			if len(objects) > 0 {
-				nextMarker = objects[len(objects)-1].Key
-			}
-		}
-	}
-
-	result := &ListObjectsResult{
-		Objects:        objects,
-		CommonPrefixes: commonPrefixes,
-		IsTruncated:    isTruncated,
-		NextMarker:     nextMarker,
+	page := searchPageOf(found, prefix, delimiter, maxKeys, more)
+	return &ListObjectsResult{
+		Objects:        page.objects,
+		CommonPrefixes: page.prefixes,
+		IsTruncated:    page.next != "",
+		NextMarker:     page.next,
 		MaxKeys:        maxKeys,
 		Prefix:         prefix,
 		Delimiter:      delimiter,
 		Marker:         marker,
-	}
+	}, nil
+}
 
-	return result, nil
+// searchPage is one page of a search: objects, the common prefixes keys
+// collapse into, and the marker the next page starts after, "" on the last.
+type searchPage struct {
+	objects  []Object
+	prefixes []CommonPrefix
+	next     string
+}
+
+// searchPageOf builds the page of the entries a search found, in key order: at
+// most maxKeys objects and prefixes, each prefix once. more is the marker the
+// store goes on after, "" when it found them all.
+func searchPageOf(found []*metadata.ObjectMetadata, prefix, delimiter string, maxKeys int, more string) searchPage {
+	var page searchPage
+	taken := 0
+	after, open := "", "" // the marker after the last entry taken, and its prefix
+	for _, obj := range found {
+		if hiddenFromListing(obj) {
+			continue
+		}
+		cp := commonPrefixOf(obj.Key, prefix, delimiter)
+		if cp != "" && cp == open {
+			continue // keys of one prefix are found together
+		}
+		if taken == maxKeys {
+			page.next = after
+			return page
+		}
+		taken++
+		open = cp
+		if cp != "" {
+			page.prefixes = append(page.prefixes, CommonPrefix{Prefix: cp})
+			after = pastPrefix(cp)
+			continue
+		}
+		page.objects = append(page.objects, *fromMetadataObject(obj))
+		after = obj.Key
+	}
+	if open != "" && strings.HasPrefix(more, open) {
+		more = pastPrefix(open)
+	}
+	page.next = more
+	return page
+}
+
+// commonPrefixOf is the common prefix key collapses into after prefix, up to
+// the delimiter that follows it; "" for a key without one.
+func commonPrefixOf(key, prefix, delimiter string) string {
+	if delimiter == "" {
+		return ""
+	}
+	i := strings.Index(key[len(prefix):], delimiter)
+	if i < 0 {
+		return ""
+	}
+	return key[:len(prefix)+i+len(delimiter)]
+}
+
+// pastPrefix is the marker after every key under prefix: a search resumes
+// strictly after its marker, and only a key holding U+10FFFF, a noncharacter,
+// sorts after it under prefix.
+func pastPrefix(prefix string) string {
+	return prefix + string(utf8.MaxRune)
 }
 
 // GetObjectMetadata retrieves object metadata
@@ -2478,210 +2536,234 @@ func (om *objectManager) completeMultipartUpload(ctx context.Context, uploadID s
 	return f.obj, f.err
 }
 
-func (om *objectManager) doCompleteMultipartUpload(ctx context.Context, uploadID string, parts []Part) (result *Object, resultErr error) {
+func (om *objectManager) doCompleteMultipartUpload(ctx context.Context, uploadID string, parts []Part) (*Object, error) {
 	defer om.lockUpload(uploadID)()
+	c, err := om.planCompletion(ctx, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	defer om.lockKey(c.upload.Bucket, c.upload.Key)()
+	return c.commit(parts)
+}
 
-	// Load multipart upload metadata
+// completion is one completion of a multipart upload, from its record to the
+// entry of the object its parts are.
+type completion struct {
+	om         *objectManager
+	ctx        context.Context
+	uploadID   string
+	upload     *MultipartUpload
+	bucketMeta *metadata.BucketMetadata
+	versioned  bool
+	versionID  string
+	ref        storage.ObjectRef
+	existing   *metadata.ObjectMetadata
+	storedETag string // the MD5 of the content, as storage keeps it
+}
+
+// planCompletion loads the upload and names the version its object is. The
+// version is named before the key's lock is waited for, as a PUT's, so a
+// completion answered early still names it.
+func (om *objectManager) planCompletion(ctx context.Context, uploadID string) (*completion, error) {
 	metaMU, err := om.metadataStore.GetMultipartUpload(ctx, uploadID)
-	if err != nil {
-		if err == metadata.ErrUploadNotFound {
-			return nil, ErrInvalidUploadID
-		}
-		return nil, err
+	if err == metadata.ErrUploadNotFound {
+		return nil, ErrInvalidUploadID
 	}
-	multipart := fromMetadataMultipartUpload(metaMU)
-	bucketMeta, err := om.loadBucketMetadata(ctx, multipart.Bucket)
 	if err != nil {
 		return nil, err
 	}
-	versioningEnabled := bucketMeta.Versioning != nil && bucketMeta.Versioning.Status == "Enabled"
-
-	// The version is named before the key's lock is waited for, as a PUT's,
-	// so a completion answered early still names it.
-	var versionID string
-	if versioningEnabled {
-		versionID = generateVersionID()
-		noticeVersion(ctx, versionID)
+	c := &completion{om: om, ctx: ctx, uploadID: uploadID, upload: fromMetadataMultipartUpload(metaMU)}
+	if c.bucketMeta, err = om.loadBucketMetadata(ctx, c.upload.Bucket); err != nil {
+		return nil, err
 	}
+	c.versioned = versionedWrite(ctx, c.bucketMeta)
+	c.ref = om.objectRef(c.upload.Bucket, c.upload.Key)
+	if c.versioned {
+		c.versionID = generateVersionID()
+		noticeVersion(ctx, c.versionID)
+		c.ref = om.versionRef(c.upload.Bucket, c.upload.Key, c.versionID)
+	}
+	return c, nil
+}
 
-	defer om.lockKey(multipart.Bucket, multipart.Key)()
-
+// commit publishes the parts as the object under its key's lock, then the
+// entry that makes it the object. Until the entry is in, the object it
+// replaces is kept, or the data published is removed.
+func (c *completion) commit(parts []Part) (_ *Object, resultErr error) {
+	bucket, key := c.upload.Bucket, c.upload.Key
 	// A completion's conditions are decided under the key's lock, as a PUT's.
-	if err := om.checkWriteConditions(ctx, multipart.Bucket, multipart.Key, writeConditionsFrom(ctx)); err != nil {
+	if err := c.om.checkWriteConditions(c.ctx, bucket, key, writeConditionsFrom(c.ctx)); err != nil {
 		return nil, err
 	}
-
-	// Validate parts list and calculate total size
-	totalSize, partSizes, err := om.validateAndCalculatePartsSize(ctx, uploadID, parts)
+	totalSize, partSizes, err := c.om.validateAndCalculatePartsSize(c.ctx, c.uploadID, parts)
 	if err != nil {
 		return nil, err
 	}
-
-	existingObj, err := om.metadataStore.GetObject(ctx, multipart.Bucket, multipart.Key)
-	if err != nil && !errors.Is(err, metadata.ErrObjectNotFound) {
+	if c.existing, err = c.om.currentEntry(c.ctx, bucket, key); err != nil {
 		return nil, fmt.Errorf("failed to check multipart destination: %w", err)
 	}
-	isNewObject := existingObj == nil
-
-	// Validate tenant storage quota BEFORE combining parts (early rejection to avoid wasted work)
-	releaseQuota, err := om.reserveWriteQuota(ctx, multipart.Bucket, totalSize, existingObj, versioningEnabled)
+	// The quota is decided before the parts are combined.
+	releaseQuota, err := c.om.reserveWriteQuota(c.ctx, bucket, totalSize, c.existing, c.versioned)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseQuota()
-
-	// Compute the S3-spec multipart ETag: MD5 of the concatenated binary MD5 digests
-	// of each part, formatted as "<hex>-<partCount>".
-	multipartETag, err := om.computeMultipartETag(ctx, uploadID, parts)
+	// The S3 multipart ETag: the MD5 of the parts' binary MD5s, "<hex>-<count>".
+	multipartETag, err := c.om.computeMultipartETag(c.ctx, c.uploadID, parts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to compute multipart ETag: %w", err)
 	}
-
-	// Publish the encrypted object directly from the parts.
-	var objectRef storage.ObjectRef
-	if versioningEnabled {
-		objectRef = om.versionRef(multipart.Bucket, multipart.Key, versionID)
-	} else {
-		objectRef = om.objectRef(multipart.Bucket, multipart.Key)
-	}
-
-	var restorePreviousFinal func() error
-	var cleanupPreviousFinalBackup func()
-	// The write it replaces is kept for a rollback where its file is here.
-	if !versioningEnabled && existingObj != nil {
-		exists, err := om.storage.Exists(ctx, objectRef)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check existing object before multipart completion: %w", err)
-		}
-		if exists {
-			restorePreviousFinal, cleanupPreviousFinalBackup, err = om.backupStorageObject(ctx, objectRef, existingObj)
-			if err != nil {
-				return nil, fmt.Errorf("failed to backup existing object before multipart completion: %w", err)
-			}
-			defer cleanupPreviousFinalBackup()
-		}
-	}
-
-	// Storage may report an error after publication; retain rollback until metadata commits.
-	needsCombinedFileCleanup := true
-	defer func() {
-		if !needsCombinedFileCleanup {
-			return
-		}
-		if restorePreviousFinal != nil {
-			resultErr = errors.Join(resultErr, restorePreviousFinal())
-			return
-		}
-		// Nothing may have been written yet — absence is not a failure here.
-		if delErr := om.storage.Delete(ctx, objectRef); delErr != nil && !errors.Is(delErr, storage.ErrObjectNotFound) {
-			logrus.WithError(delErr).WithField("path", objectRef).Warn("Failed to remove orphaned combined object after error")
-		}
-	}()
-
-	if err := om.storeEncryptedMultipartObject(ctx, objectRef, parts, uploadID, multipart, totalSize, multipartETag); err != nil {
+	previous, err := c.keepPrevious()
+	if err != nil {
 		return nil, err
 	}
-	storageMetadata, err := om.storage.GetMetadata(ctx, objectRef)
+	defer previous.settle(&resultErr)
+	object, err := c.publish(parts, totalSize, partSizes, multipartETag)
+	if err != nil {
+		return nil, err
+	}
+	replacedNull, err := c.saveEntry(object)
+	if err != nil {
+		return nil, err
+	}
+	previous.committed = true
+	releaseQuota()
+	c.finish(object, parts, replacedNull)
+	return object, nil
+}
+
+// currentEntry is the entry of key, nil when it has none.
+func (om *objectManager) currentEntry(ctx context.Context, bucket, key string) (*metadata.ObjectMetadata, error) {
+	entry, err := om.metadataStore.GetObject(ctx, bucket, key)
+	if errors.Is(err, metadata.ErrObjectNotFound) {
+		return nil, nil
+	}
+	return entry, err
+}
+
+// keepPrevious backs up the object a completion without versioning lands on,
+// where its file is here. Without one, a completion that fails removes the
+// data it published.
+func (c *completion) keepPrevious() (*overwrite, error) {
+	discard := &overwrite{restore: func() error {
+		// Nothing may have been written yet: absence is not a failure here.
+		if err := c.om.storage.Delete(c.ctx, c.ref); err != nil && !errors.Is(err, storage.ErrObjectNotFound) {
+			logrus.WithError(err).WithField("path", c.ref).Warn("Failed to remove orphaned combined object after error")
+		}
+		return nil
+	}}
+	if c.versioned || c.existing == nil {
+		return discard, nil
+	}
+	exists, err := c.om.storage.Exists(c.ctx, c.ref)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check existing object before multipart completion: %w", err)
+	}
+	if !exists {
+		return discard, nil
+	}
+	restore, cleanup, err := c.om.backupStorageObject(c.ctx, c.ref, c.existing)
+	if err != nil {
+		return nil, fmt.Errorf("failed to backup existing object before multipart completion: %w", err)
+	}
+	return &overwrite{restore: restore, cleanup: cleanup}, nil
+}
+
+// publish stores the parts, sealed, as the data of the object, and returns the
+// object it is with its lock, kept in its sidecar too.
+func (c *completion) publish(parts []Part, totalSize int64, partSizes []int64, multipartETag string) (*Object, error) {
+	if err := c.om.storeEncryptedMultipartObject(c.ctx, c.ref, parts, c.uploadID, c.upload, totalSize, multipartETag); err != nil {
+		return nil, err
+	}
+	storageMetadata, err := c.om.storage.GetMetadata(c.ctx, c.ref)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get encrypted multipart metadata: %w", err)
 	}
-	originalETag := storageMetadata["original-etag"]
-	originalSize := totalSize
+	c.storedETag = storageMetadata["original-etag"]
 	lastModified, _ := strconv.ParseInt(storageMetadata["last_modified"], 10, 64)
 
-	contentType := multipart.Metadata["content-type"]
+	contentType := c.upload.Metadata["content-type"]
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 	object := &Object{
-		Key:          multipart.Key,
-		Bucket:       multipart.Bucket,
-		Size:         originalSize,
+		Key:          c.upload.Key,
+		Bucket:       c.upload.Bucket,
+		Size:         totalSize,
 		LastModified: time.Unix(lastModified, 0),
-		WrittenAt:    writtenAt(ctx, time.Now()),
-		Locations:    locationsFromContext(ctx),
+		WrittenAt:    writtenAt(c.ctx, time.Now()),
+		Locations:    locationsFromContext(c.ctx),
 		ETag:         multipartETag,
 		ContentType:  contentType,
-		Metadata:     uploadUserMetadata(multipart.Metadata),
-		Tags:         uploadTags(multipart.Metadata),
+		Metadata:     uploadUserMetadata(c.upload.Metadata),
+		Tags:         uploadTags(c.upload.Metadata),
 		Parts:        partRuns(partSizes),
-		StorageClass: multipart.StorageClass,
-		VersionID:    versionID,
+		StorageClass: c.upload.StorageClass,
+		VersionID:    c.versionID,
 		SSEAlgorithm: "AES256",
 	}
-	if multipart.CustomerDEK != "" {
+	if c.upload.CustomerDEK != "" {
 		object.SSEAlgorithm = ""
-		object.CustomerDEK, object.CustomerDEKIV = multipart.CustomerDEK, multipart.CustomerDEKIV
+		object.CustomerDEK, object.CustomerDEKIV = c.upload.CustomerDEK, c.upload.CustomerDEKIV
 	}
-	object.takeStoredHeaders(multipart.Metadata)
+	object.takeStoredHeaders(c.upload.Metadata)
 
-	object.Retention, object.LegalHold, err = completedObjectLock(multipart.Metadata, bucketMeta)
-	if err != nil {
+	if object.Retention, object.LegalHold, err = completedObjectLock(c.upload.Metadata, c.bucketMeta); err != nil {
 		return nil, err
 	}
-	if err := om.saveLockInSidecar(ctx, objectRef, object.Retention, object.LegalHold); err != nil {
+	if err := c.om.saveLockInSidecar(c.ctx, c.ref, object.Retention, object.LegalHold); err != nil {
 		return nil, fmt.Errorf("failed to keep the object lock in the sidecar: %w", err)
 	}
+	return object, nil
+}
 
-	// From this point on PutObjectVersion/PutObject handle cleanup on failure.
-	needsCombinedFileCleanup = false
-
+// saveEntry commits the entry of the completed object, and returns the null
+// version a completion without versioning replaced while another was current.
+func (c *completion) saveEntry(object *Object) (*metadata.ObjectMetadata, error) {
 	metaObj := toMetadataObject(object)
-	var replacedNull *metadata.ObjectMetadata
-	if !versioningEnabled {
-		replacedNull = om.replacedNullVersion(ctx, multipart.Bucket, multipart.Key, "", existingObj)
-	}
-	if versioningEnabled {
+	if c.versioned {
 		version := &metadata.ObjectVersion{
-			VersionID:    versionID,
+			VersionID:    c.versionID,
 			IsLatest:     true,
-			Key:          multipart.Key,
-			Size:         originalSize,
-			ETag:         multipartETag,
+			Key:          object.Key,
+			Size:         object.Size,
+			ETag:         object.ETag,
 			LastModified: object.LastModified,
-			StorageClass: multipart.StorageClass,
+			StorageClass: c.upload.StorageClass,
 		}
-		if err := om.metadataStore.PutObjectVersion(ctx, metaObj, version); err != nil {
+		if err := c.om.metadataStore.PutObjectVersion(c.ctx, metaObj, version); err != nil {
 			logrus.WithError(err).Warn("Failed to save final multipart object version metadata")
-			// Remove the orphaned combined file so it does not consume storage indefinitely.
-			if delErr := om.storage.Delete(ctx, objectRef); delErr != nil {
-				logrus.WithError(delErr).Warn("Failed to remove orphaned combined object after metadata write failure")
-			}
 			return nil, fmt.Errorf("failed to save final multipart object version metadata: %w", err)
 		}
-	} else if err := om.metadataStore.PutObject(ctx, metaObj); err != nil {
+		return nil, nil
+	}
+	replacedNull := c.om.replacedNullVersion(c.ctx, object.Bucket, object.Key, "", c.existing)
+	if err := c.om.metadataStore.PutObject(c.ctx, metaObj); err != nil {
 		logrus.WithError(err).Warn("Failed to save final multipart object metadata")
-		if restorePreviousFinal != nil {
-			err = errors.Join(err, restorePreviousFinal())
-		} else if delErr := om.storage.Delete(ctx, objectRef); delErr != nil {
-			logrus.WithError(delErr).Warn("Failed to remove orphaned combined object after metadata write failure")
-		}
 		return nil, fmt.Errorf("failed to save final multipart object metadata: %w", err)
-	} else {
-		om.dropStaleShards(ctx, metaObj, objectRef)
 	}
+	c.om.dropStaleShards(c.ctx, metaObj, c.ref)
+	return replacedNull, nil
+}
 
+// finish counts the completed object as a PUT of it, and removes the upload.
+func (c *completion) finish(object *Object, parts []Part, replacedNull *metadata.ObjectMetadata) {
 	fields := logrus.Fields{
-		"bucket":   multipart.Bucket,
-		"key":      multipart.Key,
+		"bucket":   object.Bucket,
+		"key":      object.Key,
 		"parts":    len(parts),
-		"uploadID": uploadID,
-		"size":     originalSize,
-		"etag":     originalETag,
+		"uploadID": c.uploadID,
+		"size":     object.Size,
+		"etag":     c.storedETag,
 	}
-	if versionID != "" {
-		fields["versionID"] = versionID
+	if c.versionID != "" {
+		fields["versionID"] = c.versionID
 	}
 	logrus.WithFields(fields).Info("Multipart upload completed successfully")
 
-	releaseQuota()
-
-	// Update bucket metrics and clean up multipart data
-	om.updateMetricsAndCleanupMultipart(ctx, multipart.Bucket, uploadID, object, isNewObject, existingObj, parts, versioningEnabled)
-	om.uploadEnded(uploadID)
-	om.freeReplacedNullVersion(ctx, multipart.Bucket, replacedNull)
-
-	return object, nil
+	c.om.updateMetricsAndCleanupMultipart(c.ctx, object.Bucket, c.uploadID, object, c.existing, parts, c.versioned)
+	c.om.uploadEnded(c.uploadID)
+	c.om.freeReplacedNullVersion(c.ctx, object.Bucket, replacedNull)
 }
 
 // backupStorageObject retains the stored bytes of an object about to be
@@ -3435,52 +3517,12 @@ func (om *objectManager) computeMultipartETag(ctx context.Context, uploadID stri
 	return fmt.Sprintf("%s-%d", hex.EncodeToString(digest[:]), len(parts)), nil
 }
 
-// updateMetricsAndCleanupMultipart updates bucket/tenant metrics and cleans up multipart data
-func (om *objectManager) updateMetricsAndCleanupMultipart(ctx context.Context, bucket, uploadID string, completed *Object, isNewObject bool, existingObj *metadata.ObjectMetadata, parts []Part, versioningEnabledArg ...bool) {
-	versioningEnabled := len(versioningEnabledArg) > 0 && versioningEnabledArg[0]
-	originalSize := completed.Size
+// updateMetricsAndCleanupMultipart counts a completed upload as a PUT of its
+// object, and removes the upload's parts and its record.
+func (om *objectManager) updateMetricsAndCleanupMultipart(ctx context.Context, bucket, uploadID string, completed *Object, existing *metadata.ObjectMetadata, parts []Part, versioned bool) {
 	tenantID, bucketName := om.parseBucketPath(bucket)
-
-	// Update bucket metrics
-	if om.bucketManager != nil {
-		if versioningEnabled {
-			wasVisible := existingObj != nil && !isMetadataDeleteMarker(existingObj)
-			if !wasVisible {
-				if err := om.bucketManager.IncrementObjectCount(ctx, tenantID, bucketName, originalSize); err != nil {
-					logrus.WithError(err).Warn("Failed to increment bucket metrics after versioned multipart upload")
-				}
-			} else if err := om.bucketManager.AdjustBucketSize(ctx, tenantID, bucketName, originalSize); err != nil {
-				logrus.WithError(err).Warn("Failed to adjust bucket size after versioned multipart upload")
-			}
-		} else if isNewObject {
-			if err := om.bucketManager.IncrementObjectCount(ctx, tenantID, bucketName, originalSize); err != nil {
-				logrus.WithError(err).Warn("Failed to increment bucket metrics after multipart upload")
-			}
-		} else {
-			// Overwrite via multipart — adjust size only, do NOT increment object count
-			sizeDiff := originalSize - existingObj.Size
-			if sizeDiff != 0 {
-				if err := om.bucketManager.AdjustBucketSize(ctx, tenantID, bucketName, sizeDiff); err != nil {
-					logrus.WithError(err).Warn("Failed to adjust bucket size after multipart overwrite")
-				}
-			}
-		}
-
-		// Update tenant storage quota
-		if om.authManager != nil && tenantID != "" {
-			var sizeToAdd int64
-			if versioningEnabled || isNewObject {
-				sizeToAdd = originalSize
-			} else {
-				sizeToAdd = originalSize - existingObj.Size
-			}
-			if sizeToAdd != 0 {
-				if err := om.authManager.IncrementTenantStorage(ctx, tenantID, sizeToAdd); err != nil {
-					logrus.WithError(err).Warn("Failed to increment tenant storage after multipart upload")
-				}
-			}
-		}
-	}
+	om.updateBucketMetricsAfterPut(ctx, tenantID, bucketName, bucket, completed.Key, completed.Size, versioned, existing)
+	om.updateTenantQuotaAfterPut(ctx, tenantID, completed.Key, completed.Size, versioned, existing)
 
 	if failed := om.deletePartFiles(ctx, uploadID, partNumbersOf(parts)); failed > 0 {
 		logrus.WithFields(logrus.Fields{

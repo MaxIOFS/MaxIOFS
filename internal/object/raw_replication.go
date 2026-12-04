@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 
 	"github.com/maxiofs/maxiofs/internal/metadata"
+	"github.com/maxiofs/maxiofs/internal/storage"
 	"github.com/sirupsen/logrus"
 )
 
@@ -88,115 +90,130 @@ func (om *objectManager) PutObjectRaw(ctx context.Context, bucket, key string, d
 	if err := om.checkDiskSpace(); err != nil {
 		return err
 	}
-
-	tenantID, bucketName := om.parseBucketPath(bucket)
-	versioned := metaObj.VersionID != ""
-
-	objectRef := om.objectRef(bucket, key)
-	if versioned {
-		objectRef = om.versionRef(bucket, key, metaObj.VersionID)
-	}
-
+	ref := om.versionRef(bucket, key, metaObj.VersionID)
 	sidecarCopy := make(map[string]string, len(sidecar))
-	for k, v := range sidecar {
-		sidecarCopy[k] = v
-	}
+	maps.Copy(sidecarCopy, sidecar)
 	// The entry's Object Lock state is the one the copy keeps.
 	setLockFieldsOf(sidecarCopy, metaObj)
+
 	defer om.lockKey(bucket, key)()
-	existingObjBeforeSave, err := om.metadataStore.GetObject(ctx, bucket, key)
-	if err != nil && !errors.Is(err, metadata.ErrObjectNotFound) {
+	existing, err := om.currentEntry(ctx, bucket, key)
+	if err != nil {
 		return fmt.Errorf("failed to read replica destination metadata: %w", err)
 	}
-	if !versioned && laterWriteHere(existingObjBeforeSave, metaObj.LastModified, metaObj.WrittenAt) {
-		return nil
+	entry, err := om.rawEntry(ctx, bucket, key, metaObj, existing)
+	if entry == nil {
+		return err
 	}
-	// Normalise ownership fields the primary set for its own store.
-	replicaMeta := *metaObj
-	replicaMeta.Bucket = bucket
-	replicaMeta.Key = key
-	metaObj = &replicaMeta
-	// A copy keeps the newest locations of its write, those it carries or those
-	// here, and its data is stored only where they name this node.
-	here, err := om.writeHere(ctx, bucket, key, metaObj.VersionID, existingObjBeforeSave,
-		metaObj.ETag, metaObj.LastModified.Unix(), metaObj.WrittenAt)
+	previous, err := om.keepRawPrevious(ctx, ref, entry, existing)
 	if err != nil {
 		return err
 	}
-	if here != nil && compareLocations(metaObj.LocationsGen, metaObj.Locations, here.LocationsGen, here.Locations) < 0 {
-		takePlacement(metaObj, here)
-	}
-	if !om.holdsData(metaObj) {
-		return nil
-	}
-	exists, err := om.storage.Exists(ctx, objectRef)
-	if err != nil {
-		return fmt.Errorf("failed to check replica destination: %w", err)
-	}
-	var restorePrevious func() error
-	if exists {
-		previous := existingObjBeforeSave
-		if versioned {
-			previous, err = om.metadataStore.GetObject(ctx, bucket, key, metaObj.VersionID)
-			if err != nil && !errors.Is(err, metadata.ErrObjectNotFound) && !errors.Is(err, metadata.ErrVersionNotFound) {
-				return fmt.Errorf("failed to read replica version metadata: %w", err)
-			}
-		}
-		restore, cleanup, err := om.backupStorageObject(ctx, objectRef, previous)
-		if err != nil {
-			return fmt.Errorf("failed to back up replica destination: %w", err)
-		}
-		defer cleanup()
-		restorePrevious = restore
-	}
-	committed := false
-	defer func() {
-		if !committed && restorePrevious != nil {
-			resultErr = errors.Join(resultErr, restorePrevious())
-		}
-	}()
-	if err := om.storage.Put(ctx, objectRef, data, sidecarCopy); err != nil {
+	defer previous.settle(&resultErr)
+	if err := om.storage.Put(ctx, ref, data, sidecarCopy); err != nil {
 		return fmt.Errorf("failed to store raw replica: %w", err)
 	}
-
-	landing := versionLanding{latest: true}
-	if versioned {
-		if landing, err = om.landReplicatedVersion(ctx, bucket, key, metaObj.VersionID, metaObj.LastModified, metaObj.WrittenAt, existingObjBeforeSave); err != nil {
-			return err
-		}
-		metaObj.IsLatest = landing.latest
-		version := &metadata.ObjectVersion{
-			VersionID:    metaObj.VersionID,
-			IsLatest:     landing.latest,
-			Key:          key,
-			Size:         metaObj.Size,
-			ETag:         metaObj.ETag,
-			LastModified: metaObj.LastModified,
-			StorageClass: metaObj.StorageClass,
-		}
-		if err := om.metadataStore.PutObjectVersion(ctx, metaObj, version); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{"bucket": bucket, "key": key}).
-				Error("Raw replica: failed to save object version metadata")
-			return fmt.Errorf("failed to save replica metadata: %w", err)
-		}
-	} else {
-		if err := om.metadataStore.PutObject(ctx, metaObj); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{"bucket": bucket, "key": key}).
-				Error("Raw replica: failed to save object metadata")
-			return fmt.Errorf("failed to save replica metadata: %w", err)
-		}
-		if !sameWrite(existingObjBeforeSave, metaObj) {
-			om.dropStaleShards(ctx, metaObj, objectRef)
-		}
+	landing, err := om.saveRawEntry(ctx, ref, entry, existing)
+	if err != nil {
+		return err
 	}
-	committed = true
-
-	if versioned {
-		om.updateUsageAfterReplicatedVersion(ctx, bucket, key, metaObj.Size, landing, existingObjBeforeSave)
-		return nil
-	}
-	om.updateBucketMetricsAfterPut(ctx, tenantID, bucketName, bucket, key, metaObj.Size, versioned, existingObjBeforeSave)
-	om.updateTenantQuotaAfterPut(ctx, tenantID, key, metaObj.Size, versioned, existingObjBeforeSave)
-
+	previous.committed = true
+	om.settleRawUsage(ctx, entry, landing, existing)
 	return nil
+}
+
+// rawEntry is the entry a raw copy of metaObj lands with here: nil when it
+// lands no data here, older than the write here or with its data on other
+// nodes. A copy keeps the newest locations of its write, those it carries or
+// those here.
+func (om *objectManager) rawEntry(ctx context.Context, bucket, key string, metaObj, existing *metadata.ObjectMetadata) (*metadata.ObjectMetadata, error) {
+	if metaObj.VersionID == "" && laterWriteHere(existing, metaObj.LastModified, metaObj.WrittenAt) {
+		return nil, nil
+	}
+	// Normalise ownership fields the primary set for its own store.
+	entry := *metaObj
+	entry.Bucket, entry.Key = bucket, key
+	here, err := om.writeHere(ctx, bucket, key, entry.VersionID, existing,
+		entry.ETag, entry.LastModified.Unix(), entry.WrittenAt)
+	if err != nil {
+		return nil, err
+	}
+	if here != nil && compareLocations(entry.LocationsGen, entry.Locations, here.LocationsGen, here.Locations) < 0 {
+		takePlacement(&entry, here)
+	}
+	if !om.holdsData(&entry) {
+		return nil, nil
+	}
+	return &entry, nil
+}
+
+// keepRawPrevious backs up the file a raw copy lands on, where there is one.
+// The entry it is of decides, at the next start, whether to put it back.
+func (om *objectManager) keepRawPrevious(ctx context.Context, ref storage.ObjectRef, entry, existing *metadata.ObjectMetadata) (*overwrite, error) {
+	exists, err := om.storage.Exists(ctx, ref)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check replica destination: %w", err)
+	}
+	if !exists {
+		return &overwrite{}, nil
+	}
+	previous := existing
+	if entry.VersionID != "" {
+		previous, err = om.metadataStore.GetObject(ctx, entry.Bucket, entry.Key, entry.VersionID)
+		if err != nil && !errors.Is(err, metadata.ErrObjectNotFound) && !errors.Is(err, metadata.ErrVersionNotFound) {
+			return nil, fmt.Errorf("failed to read replica version metadata: %w", err)
+		}
+	}
+	restore, cleanup, err := om.backupStorageObject(ctx, ref, previous)
+	if err != nil {
+		return nil, fmt.Errorf("failed to back up replica destination: %w", err)
+	}
+	return &overwrite{restore: restore, cleanup: cleanup}, nil
+}
+
+// saveRawEntry commits the entry of a raw copy, and returns where a version
+// landed; nothing for an object without one.
+func (om *objectManager) saveRawEntry(ctx context.Context, ref storage.ObjectRef, entry, existing *metadata.ObjectMetadata) (versionLanding, error) {
+	if entry.VersionID == "" {
+		if err := om.metadataStore.PutObject(ctx, entry); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{"bucket": entry.Bucket, "key": entry.Key}).
+				Error("Raw replica: failed to save object metadata")
+			return versionLanding{}, fmt.Errorf("failed to save replica metadata: %w", err)
+		}
+		if !sameWrite(existing, entry) {
+			om.dropStaleShards(ctx, entry, ref)
+		}
+		return versionLanding{}, nil
+	}
+	landing, err := om.landReplicatedVersion(ctx, entry.Bucket, entry.Key, entry.VersionID, entry.LastModified, entry.WrittenAt, existing)
+	if err != nil {
+		return landing, err
+	}
+	entry.IsLatest = landing.latest
+	version := &metadata.ObjectVersion{
+		VersionID:    entry.VersionID,
+		IsLatest:     landing.latest,
+		Key:          entry.Key,
+		Size:         entry.Size,
+		ETag:         entry.ETag,
+		LastModified: entry.LastModified,
+		StorageClass: entry.StorageClass,
+	}
+	if err := om.metadataStore.PutObjectVersion(ctx, entry, version); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{"bucket": entry.Bucket, "key": entry.Key}).
+			Error("Raw replica: failed to save object version metadata")
+		return landing, fmt.Errorf("failed to save replica metadata: %w", err)
+	}
+	return landing, nil
+}
+
+// settleRawUsage counts what a raw copy added to its bucket and its tenant.
+func (om *objectManager) settleRawUsage(ctx context.Context, entry *metadata.ObjectMetadata, landing versionLanding, existing *metadata.ObjectMetadata) {
+	if entry.VersionID != "" {
+		om.updateUsageAfterReplicatedVersion(ctx, entry.Bucket, entry.Key, entry.Size, landing, existing)
+		return
+	}
+	tenantID, bucketName := om.parseBucketPath(entry.Bucket)
+	om.updateBucketMetricsAfterPut(ctx, tenantID, bucketName, entry.Bucket, entry.Key, entry.Size, false, existing)
+	om.updateTenantQuotaAfterPut(ctx, tenantID, entry.Key, entry.Size, false, existing)
 }

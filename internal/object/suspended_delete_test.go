@@ -1,13 +1,16 @@
 package object
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/maxiofs/maxiofs/internal/metadata"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -106,4 +109,33 @@ func TestSuspendedDeleteKeepsTheVersionsFromBefore(t *testing.T) {
 		require.ErrorIs(t, err, ErrObjectNotFound, "the node that sent the marker removed the object too")
 		assertAccountingAgrees(t, m, s, "sus-copy")
 	})
+}
+
+// A delete marker has no data: a read of it finds no object, even when a
+// delete that stopped before removing the file it replaced, as after a crash,
+// left that file where the null version keeps its data.
+func TestADeleteMarkerIsNotServedFromAFileLeftBehind(t *testing.T) {
+	om, store, cleanup := setupTestManagerWithStore(t)
+	defer cleanup()
+	ctx := context.Background()
+	suspendedBucket(t, om, store, "s", func() {})
+	_, err := om.PutObject(ctx, "s", "k", strings.NewReader("deleted data"), http.Header{})
+	require.NoError(t, err)
+	ref := om.objectRef("s", "k")
+	sidecar, err := om.storage.GetMetadata(ctx, ref)
+	require.NoError(t, err)
+	file, _, err := om.storage.Get(ctx, ref)
+	require.NoError(t, err)
+	data, err := io.ReadAll(file)
+	file.Close()
+	require.NoError(t, err)
+
+	_, err = om.DeleteObject(ctx, "s", "k", false)
+	require.NoError(t, err)
+	require.NoError(t, om.storage.Put(ctx, ref, bytes.NewReader(data), sidecar))
+
+	for _, version := range [][]string{nil, {"null"}} {
+		_, _, err := om.GetObject(ctx, "s", "k", version...)
+		assert.ErrorIs(t, err, ErrObjectNotFound, "version %v", version)
+	}
 }

@@ -2,6 +2,7 @@ package object
 
 import (
 	"context"
+	"io"
 	"math/rand"
 	"net/http"
 	"strings"
@@ -166,4 +167,62 @@ func TestAccounting_AReplacedNullVersionGivesItsBytesBack(t *testing.T) {
 	put(10)
 	status("Suspended")
 	put(7)
+}
+
+// A multipart write is counted as a PUT of the same object: while versioning
+// is suspended, over a delete marker the key is seen again, and over a version
+// kept from before the bytes of that version stay.
+func TestAccounting_AMultipartWriteCountsAsAPut(t *testing.T) {
+	ctx := context.Background()
+	om, store := setupAccountingManager(t)
+
+	const name = "acct-multipart"
+	require.NoError(t, store.CreateBucket(ctx, &metadata.BucketMetadata{Name: name, OwnerID: "u"}))
+	status := func(s string) {
+		t.Helper()
+		meta, err := store.GetBucket(ctx, "", name)
+		require.NoError(t, err)
+		meta.Versioning = &metadata.VersioningMetadata{Status: s}
+		require.NoError(t, store.UpdateBucket(ctx, meta))
+	}
+	put := func(size int) {
+		t.Helper()
+		_, err := om.PutObject(ctx, name, "k", strings.NewReader(strings.Repeat("p", size)), http.Header{})
+		require.NoError(t, err)
+		assertAccountingAgrees(t, om, store, name)
+	}
+	multipart := func(size int) {
+		t.Helper()
+		upload, err := om.CreateMultipartUpload(ctx, name, "k", http.Header{})
+		require.NoError(t, err)
+		content := strings.Repeat("m", size)
+		part, err := om.UploadPart(ctx, upload.UploadID, 1, strings.NewReader(content))
+		require.NoError(t, err)
+		_, err = om.CompleteMultipartUpload(ctx, upload.UploadID, []Part{{PartNumber: 1, ETag: part.ETag}})
+		require.NoError(t, err)
+		_, body, err := om.GetObject(ctx, name, "k")
+		require.NoError(t, err)
+		read, err := io.ReadAll(body)
+		body.Close()
+		require.NoError(t, err)
+		require.Equal(t, content, string(read), "a read gives the object completed")
+		assertAccountingAgrees(t, om, store, name)
+	}
+
+	status("Enabled")
+	put(10)
+	_, err := om.DeleteObject(ctx, name, "k", false)
+	require.NoError(t, err)
+	status("Suspended")
+	multipart(7)
+
+	status("Enabled")
+	put(20)
+	status("Suspended")
+	multipart(5)
+
+	multipart(3)
+
+	status("Enabled")
+	multipart(9)
 }
