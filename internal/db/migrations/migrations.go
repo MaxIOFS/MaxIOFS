@@ -209,6 +209,17 @@ func (m *MigrationManager) runMigration(migration Migration) error {
 	return nil
 }
 
+// execAll runs the statements of a migration in order, and stops at the first
+// that fails.
+func execAll(tx *sql.Tx, stmts ...string) error {
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // GetMigrationHistory returns the list of applied migrations
 func (m *MigrationManager) GetMigrationHistory() ([]MigrationRecord, error) {
 	rows, err := m.db.Query(`

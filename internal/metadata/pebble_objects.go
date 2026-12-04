@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -36,15 +37,7 @@ func (s *PebbleStore) PutObject(ctx context.Context, obj *ObjectMetadata) (err e
 		return err
 	}
 
-	now := time.Now()
-	if obj.CreatedAt.IsZero() {
-		obj.CreatedAt = now
-	}
-	obj.UpdatedAt = now
-	if obj.LastModified.IsZero() || obj.LastModified.Unix() <= 0 {
-		obj.LastModified = now
-	}
-
+	stampWrite(obj, time.Now())
 	data, err := json.Marshal(obj)
 	if err != nil {
 		return fmt.Errorf("failed to marshal object: %w", err)
@@ -52,44 +45,8 @@ func (s *PebbleStore) PutObject(ctx context.Context, obj *ObjectMetadata) (err e
 
 	batch := s.db.NewBatch()
 	defer batch.Close() //nolint:errcheck
-
-	if existingData, err := s.pebbleGet(objectKey(obj.Bucket, obj.Key)); err == nil {
-		var existing ObjectMetadata
-		if err := json.Unmarshal(existingData, &existing); err == nil {
-			for tagKey, tagValue := range existing.Tags {
-				idxKey := tagIndexKey(obj.Bucket, tagKey, tagValue, obj.Key)
-				if err := batch.Delete(idxKey, nil); err != nil {
-					return fmt.Errorf("failed to delete old tag index: %w", err)
-				}
-			}
-			if obj.VersionID == "" || obj.IsLatest {
-				if err := replaceCurrent(batch, obj.Bucket, obj.Key, obj.VersionID, &existing); err != nil {
-					return err
-				}
-			}
-		}
-	} else if err != pebble.ErrNotFound {
-		return fmt.Errorf("failed to get existing object: %w", err)
-	}
-
-	if obj.VersionID != "" {
-		vKey := objectVersionKey(obj.Bucket, obj.Key, obj.VersionID)
-		if err := batch.Set(vKey, data, nil); err != nil {
-			return fmt.Errorf("failed to set versioned object in batch: %w", err)
-		}
-	}
-	if obj.VersionID == "" || obj.IsLatest {
-		key := objectKey(obj.Bucket, obj.Key)
-		if err := batch.Set(key, data, nil); err != nil {
-			return fmt.Errorf("failed to set object in batch: %w", err)
-		}
-	}
-
-	for tagKey, tagValue := range obj.Tags {
-		idxKey := tagIndexKey(obj.Bucket, tagKey, tagValue, obj.Key)
-		if err := batch.Set(idxKey, []byte{}, nil); err != nil {
-			return fmt.Errorf("failed to set tag index in batch: %w", err)
-		}
+	if err := s.stageObject(batch, obj, data); err != nil {
+		return err
 	}
 
 	// Publish under the bucket lock; wait for durability after releasing it.
@@ -103,6 +60,74 @@ func (s *PebbleStore) PutObject(ctx context.Context, obj *ObjectMetadata) (err e
 		"size":   obj.Size,
 	}).Debug("Object metadata stored in Pebble")
 
+	return nil
+}
+
+// stampWrite sets the times of a write: when it was created, unless set, and
+// its Last-Modified, unless set, as now.
+func stampWrite(obj *ObjectMetadata, now time.Time) {
+	if obj.CreatedAt.IsZero() {
+		obj.CreatedAt = now
+	}
+	obj.UpdatedAt = now
+	if obj.LastModified.Unix() <= 0 {
+		obj.LastModified = now
+	}
+}
+
+// stageObject adds obj, marshalled as data, to batch: as a version when it has
+// an ID, and as the current entry of its key when it is one.
+func (s *PebbleStore) stageObject(batch *pebble.Batch, obj *ObjectMetadata, data []byte) error {
+	if obj.VersionID != "" {
+		if err := batch.Set(objectVersionKey(obj.Bucket, obj.Key, obj.VersionID), data, nil); err != nil {
+			return fmt.Errorf("failed to set versioned object in batch: %w", err)
+		}
+	}
+	if obj.VersionID != "" && !obj.IsLatest {
+		return nil
+	}
+	return s.setCurrent(batch, obj, data)
+}
+
+// setCurrent adds to batch obj as the current entry of its key, in place of
+// the one there: the versions as replaceCurrent keeps them, and the tag index,
+// which is of the current entry.
+func (s *PebbleStore) setCurrent(batch *pebble.Batch, obj *ObjectMetadata, data []byte) error {
+	key := objectKey(obj.Bucket, obj.Key)
+	existingData, err := s.pebbleGet(key)
+	if err != nil && err != pebble.ErrNotFound {
+		return fmt.Errorf("failed to get existing object: %w", err)
+	}
+	var replacedTags map[string]string
+	var existing ObjectMetadata
+	if err == nil && json.Unmarshal(existingData, &existing) == nil {
+		replacedTags = existing.Tags
+		if err := replaceCurrent(batch, obj.Bucket, obj.Key, obj.VersionID, &existing); err != nil {
+			return err
+		}
+	}
+	if err := reindexTags(batch, obj.Bucket, obj.Key, replacedTags, obj.Tags); err != nil {
+		return err
+	}
+	if err := batch.Set(key, data, nil); err != nil {
+		return fmt.Errorf("failed to set object in batch: %w", err)
+	}
+	return nil
+}
+
+// reindexTags adds to batch the tag index of a key going from the tags from to
+// the tags to.
+func reindexTags(batch *pebble.Batch, bucket, key string, from, to map[string]string) error {
+	for tagKey, tagValue := range from {
+		if err := batch.Delete(tagIndexKey(bucket, tagKey, tagValue, key), nil); err != nil {
+			return fmt.Errorf("failed to delete old tag index: %w", err)
+		}
+	}
+	for tagKey, tagValue := range to {
+		if err := batch.Set(tagIndexKey(bucket, tagKey, tagValue, key), []byte{}, nil); err != nil {
+			return fmt.Errorf("failed to set tag index in batch: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -249,70 +274,45 @@ func (s *PebbleStore) ListObjects(ctx context.Context, bucket, prefix, marker st
 	if bucket == "" {
 		return nil, "", fmt.Errorf("bucket name is required")
 	}
-	if maxKeys <= 0 {
-		maxKeys = 1000
-	}
+	return s.scanPage(bucket, prefix, marker, maxKeys, math.MaxInt, func(*ObjectMetadata) bool { return true })
+}
 
-	var lower []byte
-	if prefix != "" {
-		lower = objectPrefixKey(bucket, prefix)
-	} else {
-		lower = objectListPrefix(bucket)
-	}
-
-	iter, err := s.pebbleIter(lower)
+// scanPage reads, after marker, the current entries of bucket under prefix
+// that keep takes, up to maxKeys of them, reading scanLimit entries at most. A
+// page that stops short of the end gives as next marker the last key it read,
+// so the next page resumes strictly after it.
+func (s *PebbleStore) scanPage(bucket, prefix, marker string, maxKeys, scanLimit int, keep func(*ObjectMetadata) bool) ([]*ObjectMetadata, string, error) {
+	maxKeys = pageSize(maxKeys)
+	iter, err := s.pebbleIter(objectPrefixKey(bucket, prefix))
 	if err != nil {
 		return nil, "", err
 	}
 	defer iter.Close() //nolint:errcheck
 
 	var objects []*ObjectMetadata
-	var nextMarker string
-	count := 0
-	started := marker == ""
-
-	var valid bool
-	if marker != "" {
-		valid = iter.SeekGE(objectKey(bucket, marker))
-	} else {
-		valid = iter.First()
-	}
-
-	// lastKey tracks the last key consumed by this page.
-	var lastKey string
-	for ; valid; valid = iter.Next() {
-		objKeyStr := extractObjectKeyFromKey(string(iter.Key()))
-
-		if !started {
-			if objKeyStr == marker {
-				// Found the marker key — skip it (exclusive lower bound).
-				started = true
-				continue
-			}
-			started = true
-		}
-
-		if count >= maxKeys {
+	var lastKey, nextMarker string
+	// A seek below the prefix starts at its first entry.
+	for valid, scanned := iter.SeekGE(objectKey(bucket, marker)), 0; valid; valid, scanned = iter.Next(), scanned+1 {
+		if scanned >= scanLimit || len(objects) >= maxKeys {
 			nextMarker = lastKey
 			break
 		}
-
-		val := iter.Value()
-		valCopy := make([]byte, len(val))
-		copy(valCopy, val)
-
+		objKey := extractObjectKeyFromKey(string(iter.Key()))
+		if objKey == marker {
+			continue // the marker is an exclusive lower bound
+		}
 		var obj ObjectMetadata
-		if err := json.Unmarshal(valCopy, &obj); err != nil {
+		if err := json.Unmarshal(iter.Value(), &obj); err != nil {
 			s.logger.WithError(err).Warn("Failed to unmarshal object metadata")
 			continue
 		}
-		objects = append(objects, &obj)
-		lastKey = objKeyStr
-		count++
+		if keep(&obj) {
+			objects = append(objects, &obj)
+		}
+		lastKey = objKey
 	}
-
 	if err := iter.Error(); err != nil {
-		return nil, "", fmt.Errorf("failed during object list: %w", err)
+		return nil, "", fmt.Errorf("failed during object scan: %w", err)
 	}
 	return objects, nextMarker, nil
 }
@@ -331,9 +331,7 @@ func (s *PebbleStore) ListObjectsDelimited(ctx context.Context, bucket, prefix, 
 	if bucket == "" {
 		return nil, fmt.Errorf("bucket name is required")
 	}
-	if maxKeys <= 0 {
-		maxKeys = 1000
-	}
+	maxKeys = pageSize(maxKeys)
 
 	var lower []byte
 	if prefix != "" {
@@ -601,43 +599,12 @@ func (s *PebbleStore) PutObjectVersion(ctx context.Context, obj *ObjectMetadata,
 
 // GetObjectVersions retrieves all versions of an object sorted newest-first.
 func (s *PebbleStore) GetObjectVersions(ctx context.Context, bucket, key string) ([]*ObjectVersion, error) {
-	prefix := []byte(fmt.Sprintf("version:%s:%s:", bucket, key))
-	iter, err := s.pebbleIter(prefix)
+	// A key that goes on after a colon shares the prefix.
+	versions, err := s.collectVersions(nil, objectVersionKey(bucket, key, ""), 0, func(v *ObjectVersion) bool {
+		return v.Key == key
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer iter.Close() //nolint:errcheck
-
-	var versions []*ObjectVersion
-	for iter.First(); iter.Valid(); iter.Next() {
-		val := iter.Value()
-		valCopy := make([]byte, len(val))
-		copy(valCopy, val)
-
-		// Version entries are stored as ObjectMetadata (with a subset of fields
-		// matching ObjectVersion).  Older entries may be plain ObjectVersion JSON
-		// — both formats share the same JSON field names for these fields.
-		var obj ObjectMetadata
-		if err := json.Unmarshal(valCopy, &obj); err != nil {
-			s.logger.WithError(err).Warn("Failed to unmarshal version metadata")
-			continue
-		}
-		if obj.Key != key {
-			continue
-		}
-		versions = append(versions, &ObjectVersion{
-			VersionID:    obj.VersionID,
-			IsLatest:     obj.IsLatest,
-			Key:          obj.Key,
-			Size:         obj.Size,
-			ETag:         obj.ETag,
-			LastModified: obj.LastModified,
-			WrittenAt:    obj.WrittenAt,
-			StorageClass: obj.StorageClass,
-		})
-	}
-	if err := iter.Error(); err != nil {
-		return nil, fmt.Errorf("failed during version list: %w", err)
 	}
 	// While a null object is current no version is the latest, whatever an
 	// entry written before that was kept says.
@@ -646,11 +613,34 @@ func (s *PebbleStore) GetObjectVersions(ctx context.Context, bucket, key string)
 			v.IsLatest = false
 		}
 	}
-
-	sort.Slice(versions, func(i, j int) bool {
-		return versions[i].LastModified.After(versions[j].LastModified)
-	})
+	sort.Slice(versions, func(i, j int) bool { return newerListed(versions[i], versions[j]) })
 	return versions, nil
+}
+
+// collectVersions appends to into the entries under prefix that keep takes,
+// as versions, until into holds limit of them; a limit of 0 is none. Version
+// and current entries are both ObjectMetadata; older version entries may be
+// plain ObjectVersion JSON, which shares the field names.
+func (s *PebbleStore) collectVersions(into []*ObjectVersion, prefix []byte, limit int, keep func(*ObjectVersion) bool) ([]*ObjectVersion, error) {
+	iter, err := s.pebbleIter(prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close() //nolint:errcheck
+	for iter.First(); iter.Valid() && (limit <= 0 || len(into) < limit); iter.Next() {
+		var obj ObjectMetadata
+		if err := json.Unmarshal(iter.Value(), &obj); err != nil {
+			s.logger.WithError(err).Warn("Failed to unmarshal version")
+			continue
+		}
+		if v := versionEntry(&obj); keep(v) {
+			into = append(into, v)
+		}
+	}
+	if err := iter.Error(); err != nil {
+		return nil, fmt.Errorf("failed iterating versions: %w", err)
+	}
+	return into, nil
 }
 
 // ListObjectVersionsPage reads one page of the versions of a bucket, as S3 lists
@@ -662,9 +652,7 @@ func (s *PebbleStore) GetObjectVersions(ctx context.Context, bucket, key string)
 // keyMarker and versionIDMarker are the last entry returned: the page starts
 // after them. keyMarker alone starts after that key, or after that common prefix.
 func (s *PebbleStore) ListObjectVersionsPage(ctx context.Context, bucket, prefix, delimiter, keyMarker, versionIDMarker string, maxKeys int) (*VersionsPage, error) {
-	if maxKeys <= 0 {
-		maxKeys = 1000
-	}
+	maxKeys = pageSize(maxKeys)
 	current, err := s.pebbleIter(objectPrefixKey(bucket, prefix))
 	if err != nil {
 		return nil, err
@@ -772,16 +760,7 @@ func (s *PebbleStore) versionsOfKey(iter *pebble.Iterator, bucket, key string, h
 	case len(found) == 0:
 		found = append(found, versionEntry(head))
 	}
-	sort.Slice(found, func(i, j int) bool {
-		a, b := found[i], found[j]
-		if !a.LastModified.Equal(b.LastModified) {
-			return a.LastModified.After(b.LastModified)
-		}
-		if a.WrittenAt != b.WrittenAt {
-			return a.WrittenAt > b.WrittenAt
-		}
-		return a.VersionID > b.VersionID
-	})
+	sort.Slice(found, func(i, j int) bool { return newerListed(found[i], found[j]) })
 	return found, nil
 }
 
@@ -825,116 +804,48 @@ func versionsAfter(entries []*ObjectVersion, marker string) []*ObjectVersion {
 // ListAllObjectVersions lists all versions of all objects in a bucket. It holds
 // them all in memory: a client's listing goes through ListObjectVersionsPage.
 func (s *PebbleStore) ListAllObjectVersions(ctx context.Context, bucket, prefix string, maxKeys int) ([]*ObjectVersion, error) {
-	var allVersions []*ObjectVersion
-	keysWithVersions := make(map[string]bool)
-
-	// First pass: collect versioned entries
-	versionPrefix := []byte(fmt.Sprintf("version:%s:%s", bucket, prefix))
-	vIter, err := s.pebbleIter(versionPrefix)
+	versioned := make(map[string]bool)
+	all, err := s.collectVersions(nil, []byte(fmt.Sprintf("version:%s:%s", bucket, prefix)), maxKeys, func(v *ObjectVersion) bool {
+		versioned[v.Key] = true
+		return true
+	})
 	if err != nil {
 		return nil, err
 	}
-	for vIter.First(); vIter.Valid(); vIter.Next() {
-		val := vIter.Value()
-		valCopy := make([]byte, len(val))
-		copy(valCopy, val)
-
-		// Version entries stored as ObjectMetadata; older entries may be plain
-		// ObjectVersion JSON — both share the same JSON field names here.
-		var obj ObjectMetadata
-		if err := json.Unmarshal(valCopy, &obj); err != nil {
-			s.logger.WithError(err).Warn("Failed to unmarshal version")
-			continue
-		}
-		if prefix != "" && !strings.HasPrefix(obj.Key, prefix) {
-			continue
-		}
-		allVersions = append(allVersions, &ObjectVersion{
-			VersionID:    obj.VersionID,
-			IsLatest:     obj.IsLatest,
-			Key:          obj.Key,
-			Size:         obj.Size,
-			ETag:         obj.ETag,
-			LastModified: obj.LastModified,
-			WrittenAt:    obj.WrittenAt,
-			StorageClass: obj.StorageClass,
-		})
-		keysWithVersions[obj.Key] = true
-		if maxKeys > 0 && len(allVersions) >= maxKeys {
-			break
-		}
-	}
-	vIterErr := vIter.Error()
-	_ = vIter.Close()
-	if vIterErr != nil {
-		return nil, fmt.Errorf("failed iterating versions: %w", vIterErr)
+	// A key with versions is listed by them, but for a current null object,
+	// which is no version entry. A current entry is the latest.
+	all, err = s.collectVersions(all, objectPrefixKey(bucket, prefix), maxKeys, func(v *ObjectVersion) bool {
+		v.IsLatest = true
+		return v.VersionID == "" || !versioned[v.Key]
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	// Second pass: non-versioned objects (no version entry, just an obj: entry)
-	if maxKeys <= 0 || len(allVersions) < maxKeys {
-		oIter, err := s.pebbleIter(objectPrefixKey(bucket, prefix))
-		if err != nil {
-			return nil, err
+	behindNullObjects(all)
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].Key != all[j].Key {
+			return all[i].Key < all[j].Key
 		}
-		for oIter.First(); oIter.Valid(); oIter.Next() {
-			val := oIter.Value()
-			valCopy := make([]byte, len(val))
-			copy(valCopy, val)
+		return newerListed(all[i], all[j])
+	})
+	return all, nil
+}
 
-			var obj ObjectMetadata
-			if err := json.Unmarshal(valCopy, &obj); err != nil {
-				s.logger.WithError(err).Warn("Failed to unmarshal object")
-				continue
-			}
-			// A key with versions is listed by them, but for a current null
-			// object, which is no version entry.
-			if keysWithVersions[obj.Key] && obj.VersionID != "" {
-				continue
-			}
-			if prefix != "" && !strings.HasPrefix(obj.Key, prefix) {
-				continue
-			}
-			allVersions = append(allVersions, &ObjectVersion{
-				Key:          obj.Key,
-				VersionID:    "",
-				IsLatest:     true,
-				LastModified: obj.LastModified,
-				WrittenAt:    obj.WrittenAt,
-				ETag:         obj.ETag,
-				Size:         obj.Size,
-				StorageClass: obj.StorageClass,
-			})
-			if maxKeys > 0 && len(allVersions) >= maxKeys {
-				break
-			}
-		}
-		oIterErr := oIter.Error()
-		_ = oIter.Close()
-		if oIterErr != nil {
-			return nil, fmt.Errorf("failed iterating objects: %w", oIterErr)
-		}
-	}
-
-	// While a null object is current no version of its key is the latest.
+// behindNullObjects marks as not the latest the versions of each key whose
+// current object is the null one.
+func behindNullObjects(versions []*ObjectVersion) {
 	nullCurrent := make(map[string]bool)
-	for _, v := range allVersions {
+	for _, v := range versions {
 		if v.VersionID == "" {
 			nullCurrent[v.Key] = true
 		}
 	}
-	for _, v := range allVersions {
+	for _, v := range versions {
 		if v.VersionID != "" && nullCurrent[v.Key] {
 			v.IsLatest = false
 		}
 	}
-
-	sort.Slice(allVersions, func(i, j int) bool {
-		if allVersions[i].Key != allVersions[j].Key {
-			return allVersions[i].Key < allVersions[j].Key
-		}
-		return allVersions[i].LastModified.After(allVersions[j].LastModified)
-	})
-	return allVersions, nil
 }
 
 // HasActiveComplianceRetention returns true if any object or version in the bucket
@@ -1087,18 +998,34 @@ func (s *PebbleStore) DeleteObjectVersion(ctx context.Context, bucket, key, vers
 	return s.commitNoSync(batch)
 }
 
-// newerVersion orders two versions of a key as writes are ordered: by the
-// second of their Last-Modified, which is all a write keeps, then by when each
-// was written, then by ID. A delete marker's fraction of a second counts for
+// versionStamp is what orders the versions of a key, as writes are ordered:
+// the second of their Last-Modified, which is all a write keeps, then when each
+// was written, then the ID. A delete marker's fraction of a second counts for
 // nothing.
-func newerVersion(a, b *ObjectMetadata) bool {
-	if as, bs := a.LastModified.Unix(), b.LastModified.Unix(); as != bs {
+type versionStamp struct {
+	lastModified time.Time
+	writtenAt    int64
+	versionID    string
+}
+
+func (a versionStamp) after(b versionStamp) bool {
+	if as, bs := a.lastModified.Unix(), b.lastModified.Unix(); as != bs {
 		return as > bs
 	}
-	if a.WrittenAt != b.WrittenAt {
-		return a.WrittenAt > b.WrittenAt
+	if a.writtenAt != b.writtenAt {
+		return a.writtenAt > b.writtenAt
 	}
-	return a.VersionID > b.VersionID
+	return a.versionID > b.versionID
+}
+
+// newerVersion reports whether version a of a key was written after b.
+func newerVersion(a, b *ObjectMetadata) bool {
+	return versionStamp{a.LastModified, a.WrittenAt, a.VersionID}.after(versionStamp{b.LastModified, b.WrittenAt, b.VersionID})
+}
+
+// newerListed is newerVersion for listed versions.
+func newerListed(a, b *ObjectVersion) bool {
+	return versionStamp{a.LastModified, a.WrittenAt, a.VersionID}.after(versionStamp{b.LastModified, b.WrittenAt, b.VersionID})
 }
 
 // newestRemainingVersion returns the newest version of an object other than the
@@ -1158,24 +1085,11 @@ func (s *PebbleStore) PutObjectTags(ctx context.Context, bucket, key string, tag
 	batch := s.db.NewBatch()
 	defer batch.Close() //nolint:errcheck
 
-	// Remove old tag indices
-	for tagKey, tagValue := range obj.Tags {
-		idxKey := tagIndexKey(bucket, tagKey, tagValue, key)
-		if err := batch.Delete(idxKey, nil); err != nil {
-			return fmt.Errorf("failed to delete tag index %s=%s: %w", tagKey, tagValue, err)
-		}
+	if err := reindexTags(batch, bucket, key, obj.Tags, tags); err != nil {
+		return err
 	}
-
 	obj.Tags = tags
 	obj.UpdatedAt = time.Now()
-
-	// Create new tag indices
-	for tagKey, tagValue := range tags {
-		idxKey := tagIndexKey(bucket, tagKey, tagValue, key)
-		if err := batch.Set(idxKey, []byte{}, nil); err != nil {
-			return fmt.Errorf("failed to set tag index: %w", err)
-		}
-	}
 
 	newData, err := json.Marshal(&obj)
 	if err != nil {
@@ -1259,9 +1173,7 @@ func (s *PebbleStore) SearchObjects(ctx context.Context, bucket, prefix, marker 
 	if bucket == "" {
 		return nil, "", fmt.Errorf("bucket name is required")
 	}
-	if maxKeys <= 0 {
-		maxKeys = 1000
-	}
+	maxKeys = pageSize(maxKeys)
 
 	if filter != nil && len(filter.Tags) > 0 {
 		return s.searchObjectsWithTags(ctx, bucket, prefix, marker, maxKeys, filter)
@@ -1270,83 +1182,7 @@ func (s *PebbleStore) SearchObjects(ctx context.Context, bucket, prefix, marker 
 }
 
 func (s *PebbleStore) searchObjectsByScan(ctx context.Context, bucket, prefix, marker string, maxKeys int, filter *ObjectFilter) ([]*ObjectMetadata, string, error) {
-	if maxKeys <= 0 {
-		maxKeys = 1000
-	}
-	var lower []byte
-	if prefix != "" {
-		lower = objectPrefixKey(bucket, prefix)
-	} else {
-		lower = objectListPrefix(bucket)
-	}
-
-	iter, err := s.pebbleIter(lower)
-	if err != nil {
-		return nil, "", err
-	}
-	defer iter.Close() //nolint:errcheck
-
-	var objects []*ObjectMetadata
-	var nextMarker string
-	count := 0
-	scanned := 0
-	scanLimit := 100000
-	started := marker == ""
-
-	var valid bool
-	if marker != "" {
-		valid = iter.SeekGE(objectKey(bucket, marker))
-	} else {
-		valid = iter.First()
-	}
-
-	// lastKey tracks the last key fully consumed by the scan. NextMarker must
-	// point at it (S3 semantics: resume strictly after the marker) so the key
-	// where the scan stopped is not silently skipped on the next page.
-	var lastKey string
-	for ; valid; valid = iter.Next() {
-		if scanned >= scanLimit {
-			nextMarker = lastKey
-			break
-		}
-		scanned++
-
-		objKeyStr := extractObjectKeyFromKey(string(iter.Key()))
-
-		if !started {
-			if objKeyStr == marker {
-				started = true
-				continue
-			}
-			// objKeyStr > marker (SeekGE guarantee): marker not in store, start here.
-			started = true
-		}
-
-		if count >= maxKeys {
-			nextMarker = lastKey
-			break
-		}
-
-		val := iter.Value()
-		valCopy := make([]byte, len(val))
-		copy(valCopy, val)
-
-		var obj ObjectMetadata
-		if err := json.Unmarshal(valCopy, &obj); err != nil {
-			s.logger.WithError(err).Warn("Failed to unmarshal object during search")
-			continue
-		}
-		if matchesFilter(&obj, filter) {
-			objects = append(objects, &obj)
-			count++
-		}
-		lastKey = objKeyStr
-	}
-
-	if err := iter.Error(); err != nil {
-		return nil, "", fmt.Errorf("failed during object search: %w", err)
-	}
-	return objects, nextMarker, nil
+	return s.scanPage(bucket, prefix, marker, maxKeys, 100000, func(obj *ObjectMetadata) bool { return matchesFilter(obj, filter) })
 }
 
 func (s *PebbleStore) searchObjectsWithTags(ctx context.Context, bucket, prefix, marker string, maxKeys int, filter *ObjectFilter) ([]*ObjectMetadata, string, error) {

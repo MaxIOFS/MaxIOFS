@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -75,9 +76,7 @@ func (s *PebbleStore) GetMultipartUpload(ctx context.Context, uploadID string) (
 
 // ListMultipartUploads lists in-progress uploads for a bucket with optional prefix filter.
 func (s *PebbleStore) ListMultipartUploads(ctx context.Context, bucket, prefix string, maxUploads int) ([]*MultipartUploadMetadata, error) {
-	if maxUploads <= 0 {
-		maxUploads = 1000
-	}
+	maxUploads = pageSize(maxUploads)
 
 	lower := multipartListPrefix(bucket)
 	iter, err := s.pebbleIter(lower)
@@ -417,47 +416,9 @@ func (s *PebbleStore) runMultipartCleanup() {
 }
 
 func (s *PebbleStore) cleanupStaleMultipartUploads() {
-	cutoff := time.Now().Add(-7 * 24 * time.Hour)
-	ctx := context.Background()
-
-	// Iterate all multipart_idx: keys to find all upload IDs
-	prefix := []byte("multipart_idx:")
-	iter, err := s.pebbleIter(prefix)
-	if err != nil {
-		s.logger.WithError(err).Warn("Failed to create iterator for multipart cleanup")
-		return
-	}
-
-	var staleUploadIDs []string
-	for iter.First(); iter.Valid(); iter.Next() {
-		k := string(iter.Key())
-		keySuffix := k[len("multipart_idx:"):]
-		// keySuffix = "{bucket}:{uploadID}"
-		colonIdx := -1
-		for i := len(keySuffix) - 1; i >= 0; i-- {
-			if keySuffix[i] == ':' {
-				colonIdx = i
-				break
-			}
-		}
-		if colonIdx < 0 {
-			continue
-		}
-		uploadID := keySuffix[colonIdx+1:]
-
-		upload, err := s.GetMultipartUpload(ctx, uploadID)
-		if err != nil {
-			continue
-		}
-		if upload.Initiated.Before(cutoff) {
-			staleUploadIDs = append(staleUploadIDs, uploadID)
-		}
-	}
-	_ = iter.Error()
-	_ = iter.Close()
-
-	for _, uploadID := range staleUploadIDs {
-		if err := s.AbortMultipartUpload(ctx, uploadID); err != nil {
+	stale := s.uploadsStartedBefore(time.Now().Add(-7 * 24 * time.Hour))
+	for _, uploadID := range stale {
+		if err := s.AbortMultipartUpload(context.Background(), uploadID); err != nil {
 			s.logger.WithFields(logrus.Fields{
 				"upload_id": uploadID,
 			}).WithError(err).Warn("Failed to clean up stale multipart upload")
@@ -465,12 +426,32 @@ func (s *PebbleStore) cleanupStaleMultipartUploads() {
 			s.logger.WithField("upload_id", uploadID).Debug("Cleaned up stale multipart upload")
 		}
 	}
-
-	if len(staleUploadIDs) > 0 {
-		s.logger.WithField("count", len(staleUploadIDs)).Info("Cleaned up stale multipart uploads")
+	if len(stale) > 0 {
+		s.logger.WithField("count", len(stale)).Info("Cleaned up stale multipart uploads")
 	}
 
 	s.dropFinishedUploads(time.Now().Add(-finishedUploadRetention))
+}
+
+// uploadsStartedBefore lists the IDs of the uploads started before cutoff, by
+// their index entries, multipart_idx:{bucket}:{uploadID}.
+func (s *PebbleStore) uploadsStartedBefore(cutoff time.Time) []string {
+	iter, err := s.pebbleIter([]byte("multipart_idx:"))
+	if err != nil {
+		s.logger.WithError(err).Warn("Failed to create iterator for multipart cleanup")
+		return nil
+	}
+	defer iter.Close() //nolint:errcheck
+	var stale []string
+	for iter.First(); iter.Valid(); iter.Next() {
+		k := string(iter.Key())
+		uploadID := k[strings.LastIndexByte(k, ':')+1:]
+		upload, err := s.GetMultipartUpload(context.Background(), uploadID)
+		if err == nil && upload.Initiated.Before(cutoff) {
+			stale = append(stale, uploadID)
+		}
+	}
+	return stale
 }
 
 // finishedUploadRetention is how long a finished upload is kept for a

@@ -259,30 +259,7 @@ func (w *Worker) replicateDelete(ctx context.Context, rule *ReplicationRule, ite
 
 // getRule retrieves a replication rule and decrypts the destination secret key
 func (w *Worker) getRule(ctx context.Context, ruleID string) (*ReplicationRule, error) {
-	query := `
-		SELECT id, tenant_id, source_bucket, destination_endpoint, destination_bucket,
-			   destination_access_key, destination_secret_key, destination_region, prefix, enabled,
-			   priority, mode, schedule_interval, conflict_resolution, replicate_deletes,
-			   replicate_metadata, created_at, updated_at
-		FROM replication_rules WHERE id = ?
-	`
-
-	rule := &ReplicationRule{}
-	err := w.db.QueryRowContext(ctx, query, ruleID).Scan(
-		&rule.ID, &rule.TenantID, &rule.SourceBucket, &rule.DestinationEndpoint, &rule.DestinationBucket,
-		&rule.DestinationAccessKey, &rule.DestinationSecretKey, &rule.DestinationRegion, &rule.Prefix, &rule.Enabled,
-		&rule.Priority, &rule.Mode, &rule.ScheduleInterval, &rule.ConflictResolution, &rule.ReplicateDeletes,
-		&rule.ReplicateMetadata, &rule.CreatedAt, &rule.UpdatedAt,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	// Decrypt and validate the destination secret key before use.
-	rule.DestinationSecretKey, err = decryptAndValidateCredential(rule.DestinationSecretKey, currentKey(w.credentialEncryptionKey))
-	return rule, err
+	return loadRule(ctx, w.db, ruleID, currentKey(w.credentialEncryptionKey))
 }
 
 // updateItemStatus updates the status of a queue item

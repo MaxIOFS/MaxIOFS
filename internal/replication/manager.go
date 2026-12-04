@@ -220,110 +220,93 @@ func (m *Manager) CreateRule(ctx context.Context, rule *ReplicationRule) error {
 	return nil
 }
 
-// GetRule retrieves a replication rule by ID
-func (m *Manager) GetRule(ctx context.Context, ruleID string) (*ReplicationRule, error) {
-	query := `
-		SELECT id, tenant_id, source_bucket, destination_endpoint, destination_bucket,
-			   destination_access_key, destination_secret_key, destination_region, prefix, enabled,
-			   priority, mode, schedule_interval, conflict_resolution, replicate_deletes,
-			   replicate_metadata, created_at, updated_at
-		FROM replication_rules WHERE id = ?
-	`
+// ruleColumns are the columns of a rule scanRule reads, in its order.
+const ruleColumns = `id, tenant_id, source_bucket, destination_endpoint, destination_bucket,
+	destination_access_key, destination_secret_key, destination_region, prefix, enabled,
+	priority, mode, schedule_interval, conflict_resolution, replicate_deletes,
+	replicate_metadata, created_at, updated_at`
 
+const (
+	ruleByIDQuery           = `SELECT ` + ruleColumns + ` FROM replication_rules WHERE id = ?`
+	rulesOfTenantQuery      = `SELECT ` + ruleColumns + ` FROM replication_rules WHERE tenant_id = ? ORDER BY priority DESC, created_at ASC`
+	rulesOfBucketQuery      = `SELECT ` + ruleColumns + ` FROM replication_rules WHERE source_bucket = ? ORDER BY priority DESC, created_at ASC`
+	enabledRulesQuery       = `SELECT ` + ruleColumns + ` FROM replication_rules WHERE tenant_id = ? AND source_bucket = ? AND enabled = 1 ORDER BY priority DESC`
+	enabledRulesOfModeQuery = `SELECT ` + ruleColumns + ` FROM replication_rules WHERE tenant_id = ? AND source_bucket = ? AND enabled = 1 AND mode = ? ORDER BY priority DESC`
+)
+
+// scanRule reads a row of ruleColumns. The secret key stays as stored.
+func scanRule(row interface{ Scan(...any) error }) (*ReplicationRule, error) {
 	rule := &ReplicationRule{}
-	err := m.db.QueryRowContext(ctx, query, ruleID).Scan(
+	err := row.Scan(
 		&rule.ID, &rule.TenantID, &rule.SourceBucket, &rule.DestinationEndpoint, &rule.DestinationBucket,
 		&rule.DestinationAccessKey, &rule.DestinationSecretKey, &rule.DestinationRegion, &rule.Prefix, &rule.Enabled,
 		&rule.Priority, &rule.Mode, &rule.ScheduleInterval, &rule.ConflictResolution, &rule.ReplicateDeletes,
 		&rule.ReplicateMetadata, &rule.CreatedAt, &rule.UpdatedAt,
 	)
+	return rule, err
+}
+
+// loadRule reads the rule ruleID, its secret key decrypted with key; nil when
+// there is none.
+func loadRule(ctx context.Context, db *sql.DB, ruleID, key string) (*ReplicationRule, error) {
+	rule, err := scanRule(db.QueryRowContext(ctx, ruleByIDQuery, ruleID))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
-		return rule, err
+		return nil, err
 	}
-	// Decrypt and validate the destination secret key.
-	rule.DestinationSecretKey, err = decryptAndValidateCredential(rule.DestinationSecretKey, currentKey(m.config.CredentialEncryptionKey))
+	rule.DestinationSecretKey, err = decryptAndValidateCredential(rule.DestinationSecretKey, key)
 	return rule, err
+}
+
+// queryRules reads the rules query selects. Their secret keys stay as stored.
+func (m *Manager) queryRules(ctx context.Context, query string, args ...any) ([]*ReplicationRule, error) {
+	rows, err := m.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var rules []*ReplicationRule
+	for rows.Next() {
+		rule, err := scanRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	return rules, rows.Err()
+}
+
+// decryptedRules reads the rules query selects, their secret keys decrypted.
+func (m *Manager) decryptedRules(ctx context.Context, query string, arg any) ([]*ReplicationRule, error) {
+	rules, err := m.queryRules(ctx, query, arg)
+	if err != nil {
+		return nil, err
+	}
+	key := currentKey(m.config.CredentialEncryptionKey)
+	for _, rule := range rules {
+		if rule.DestinationSecretKey, err = decryptAndValidateCredential(rule.DestinationSecretKey, key); err != nil {
+			return nil, fmt.Errorf("failed to decrypt secret key for rule %s: %w", rule.ID, err)
+		}
+	}
+	return rules, nil
+}
+
+// GetRule retrieves a replication rule by ID
+func (m *Manager) GetRule(ctx context.Context, ruleID string) (*ReplicationRule, error) {
+	return loadRule(ctx, m.db, ruleID, currentKey(m.config.CredentialEncryptionKey))
 }
 
 // ListRules lists all replication rules for a tenant
 func (m *Manager) ListRules(ctx context.Context, tenantID string) ([]*ReplicationRule, error) {
-	query := `
-		SELECT id, tenant_id, source_bucket, destination_endpoint, destination_bucket,
-			   destination_access_key, destination_secret_key, destination_region, prefix, enabled,
-			   priority, mode, schedule_interval, conflict_resolution, replicate_deletes,
-			   replicate_metadata, created_at, updated_at
-		FROM replication_rules
-		WHERE tenant_id = ?
-		ORDER BY priority DESC, created_at ASC
-	`
-
-	rows, err := m.db.QueryContext(ctx, query, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var rules []*ReplicationRule
-	for rows.Next() {
-		rule := &ReplicationRule{}
-		err := rows.Scan(
-			&rule.ID, &rule.TenantID, &rule.SourceBucket, &rule.DestinationEndpoint, &rule.DestinationBucket,
-			&rule.DestinationAccessKey, &rule.DestinationSecretKey, &rule.DestinationRegion, &rule.Prefix, &rule.Enabled,
-			&rule.Priority, &rule.Mode, &rule.ScheduleInterval, &rule.ConflictResolution, &rule.ReplicateDeletes,
-			&rule.ReplicateMetadata, &rule.CreatedAt, &rule.UpdatedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		// Decrypt and validate the destination secret key.
-		if rule.DestinationSecretKey, err = decryptAndValidateCredential(rule.DestinationSecretKey, currentKey(m.config.CredentialEncryptionKey)); err != nil {
-			return nil, fmt.Errorf("failed to decrypt secret key for rule %s: %w", rule.ID, err)
-		}
-		rules = append(rules, rule)
-	}
-	return rules, rows.Err()
+	return m.decryptedRules(ctx, rulesOfTenantQuery, tenantID)
 }
 
 // GetRulesForBucket returns all replication rules for a specific bucket
 func (m *Manager) GetRulesForBucket(ctx context.Context, bucketName string) ([]*ReplicationRule, error) {
-	query := `
-		SELECT id, tenant_id, source_bucket, destination_endpoint, destination_bucket,
-			   destination_access_key, destination_secret_key, destination_region, prefix, enabled,
-			   priority, mode, schedule_interval, conflict_resolution, replicate_deletes,
-			   replicate_metadata, created_at, updated_at
-		FROM replication_rules
-		WHERE source_bucket = ?
-		ORDER BY priority DESC, created_at ASC
-	`
-
-	rows, err := m.db.QueryContext(ctx, query, bucketName)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var rules []*ReplicationRule
-	for rows.Next() {
-		rule := &ReplicationRule{}
-		err := rows.Scan(
-			&rule.ID, &rule.TenantID, &rule.SourceBucket, &rule.DestinationEndpoint, &rule.DestinationBucket,
-			&rule.DestinationAccessKey, &rule.DestinationSecretKey, &rule.DestinationRegion, &rule.Prefix, &rule.Enabled,
-			&rule.Priority, &rule.Mode, &rule.ScheduleInterval, &rule.ConflictResolution, &rule.ReplicateDeletes,
-			&rule.ReplicateMetadata, &rule.CreatedAt, &rule.UpdatedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-		// Decrypt and validate the destination secret key.
-		if rule.DestinationSecretKey, err = decryptAndValidateCredential(rule.DestinationSecretKey, currentKey(m.config.CredentialEncryptionKey)); err != nil {
-			return nil, fmt.Errorf("failed to decrypt secret key for rule %s: %w", rule.ID, err)
-		}
-		rules = append(rules, rule)
-	}
-	return rules, rows.Err()
+	return m.decryptedRules(ctx, rulesOfBucketQuery, bucketName)
 }
 
 // UpdateRule updates an existing replication rule
@@ -494,55 +477,21 @@ func (m *Manager) GetMetrics(ctx context.Context, ruleID string) (*ReplicationMe
 // findMatchingRules finds replication rules that match the object.
 // If modeFilter is non-empty, only rules with that mode are returned.
 func (m *Manager) findMatchingRules(ctx context.Context, tenantID, bucket, objectKey, modeFilter string) ([]*ReplicationRule, error) {
-	query := `
-		SELECT id, tenant_id, source_bucket, destination_endpoint, destination_bucket,
-			   destination_access_key, destination_secret_key, destination_region, prefix, enabled,
-			   priority, mode, schedule_interval, conflict_resolution, replicate_deletes,
-			   replicate_metadata, created_at, updated_at
-		FROM replication_rules
-		WHERE tenant_id = ? AND source_bucket = ? AND enabled = 1
-		ORDER BY priority DESC
-	`
-	args := []interface{}{tenantID, bucket}
-
+	query, args := enabledRulesQuery, []any{tenantID, bucket}
 	if modeFilter != "" {
-		query = `
-		SELECT id, tenant_id, source_bucket, destination_endpoint, destination_bucket,
-			   destination_access_key, destination_secret_key, destination_region, prefix, enabled,
-			   priority, mode, schedule_interval, conflict_resolution, replicate_deletes,
-			   replicate_metadata, created_at, updated_at
-		FROM replication_rules
-		WHERE tenant_id = ? AND source_bucket = ? AND enabled = 1 AND mode = ?
-		ORDER BY priority DESC
-		`
-		args = append(args, modeFilter)
+		query, args = enabledRulesOfModeQuery, append(args, modeFilter)
 	}
-
-	rows, err := m.db.QueryContext(ctx, query, args...)
+	enabled, err := m.queryRules(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
 	var rules []*ReplicationRule
-	for rows.Next() {
-		rule := &ReplicationRule{}
-		err := rows.Scan(
-			&rule.ID, &rule.TenantID, &rule.SourceBucket, &rule.DestinationEndpoint, &rule.DestinationBucket,
-			&rule.DestinationAccessKey, &rule.DestinationSecretKey, &rule.DestinationRegion, &rule.Prefix, &rule.Enabled,
-			&rule.Priority, &rule.Mode, &rule.ScheduleInterval, &rule.ConflictResolution, &rule.ReplicateDeletes,
-			&rule.ReplicateMetadata, &rule.CreatedAt, &rule.UpdatedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// Check prefix match
+	for _, rule := range enabled {
 		if rule.Prefix == "" || matchesPrefix(objectKey, rule.Prefix) {
 			rules = append(rules, rule)
 		}
 	}
-	return rules, rows.Err()
+	return rules, nil
 }
 
 // queueLoader periodically loads pending items from database to queue

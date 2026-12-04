@@ -134,6 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Listing a folder `dir/` that holds a folder object `dir/`, with the delimiter `/`, lost every key after a page that ended on that object, and a `start-after`, `marker` or `key-marker` equal to the prefix, or shorter and ending in the delimiter, listed nothing. They list what follows it.
 - `CompleteMultipartUpload` without parts answers `MalformedXML`, as AWS does, not `InvalidRequest`.
 - A syslog logging target whose server stopped reading held every log line in memory, and could take the node down; one that failed to reconnect once was never connected again, and one down when MaxIOFS started was not created. A write waits 5 seconds at most, at most 1,000 lines wait per target, and the server is connected again every 30 seconds.
+- A first start stopped before it opened the metadata store left its directory empty, and every start after failed with `Pebble v1→v2 migration failed`: it opens a new store.
+- Versions written in the same second were listed in no set order, and a delete marker before a version written after it: listings follow the order of the writes, as the latest version does.
+- Setting the tags or the ACL of an older version left the object out of a search by the tags of its current version.
 
 ## [1.11.0] - 2026-11-22
 

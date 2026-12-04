@@ -81,12 +81,7 @@ func migration24_v1111_AuthGeneration() Migration {
 						` BEGIN UPDATE auth_generation SET n = n + 1 WHERE id = 1; END`)
 				}
 			}
-			for _, stmt := range stmts {
-				if _, err := tx.Exec(stmt); err != nil {
-					return err
-				}
-			}
-			return nil
+			return execAll(tx, stmts...)
 		},
 	}
 }
@@ -114,7 +109,7 @@ func migration22_v190_ConsoleSessions() Migration {
 		Version:     22,
 		Description: "v1.9.0 - Create console_sessions table",
 		Up: func(tx *sql.Tx) error {
-			for _, stmt := range []string{`
+			return execAll(tx, `
 				CREATE TABLE IF NOT EXISTS console_sessions (
 					id TEXT PRIMARY KEY,
 					user_id TEXT NOT NULL,
@@ -132,12 +127,7 @@ func migration22_v190_ConsoleSessions() Migration {
 				)`,
 				`CREATE INDEX IF NOT EXISTS idx_console_sessions_user ON console_sessions(user_id)`,
 				`CREATE INDEX IF NOT EXISTS idx_console_sessions_idp ON console_sessions(provider_id, idp_subject, idp_session)`,
-			} {
-				if _, err := tx.Exec(stmt); err != nil {
-					return err
-				}
-			}
-			return nil
+			)
 		},
 		Down: func(tx *sql.Tx) error {
 			return nil
@@ -317,13 +307,7 @@ func migration18_v160_IAMSTS() Migration {
 				)`,
 				`CREATE INDEX IF NOT EXISTS idx_iam_roles_tenant ON iam_roles(tenant_id)`,
 			}
-			for _, stmt := range stmts {
-				if _, err := tx.Exec(stmt); err != nil {
-					return err
-				}
-			}
-
-			return nil
+			return execAll(tx, stmts...)
 		},
 		Down: func(tx *sql.Tx) error {
 			return nil
@@ -612,8 +596,9 @@ func migration4_v050_Replication() Migration {
 		Version:     4,
 		Description: "v0.5.0 - Add replication tables (rules, queue, status)",
 		Up: func(tx *sql.Tx) error {
-			// Replication rules table
-			if _, err := tx.Exec(`
+			return execAll(tx,
+				// Replication rules table
+				`
 				CREATE TABLE IF NOT EXISTS replication_rules (
 					id TEXT PRIMARY KEY,
 					tenant_id TEXT NOT NULL,
@@ -634,22 +619,12 @@ func migration4_v050_Replication() Migration {
 					created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 					updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_rules_tenant ON replication_rules(tenant_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_rules_source ON replication_rules(source_bucket)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_rules_enabled ON replication_rules(enabled)`); err != nil {
-				return err
-			}
-
-			// Replication queue table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_rules_tenant ON replication_rules(tenant_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_rules_source ON replication_rules(source_bucket)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_rules_enabled ON replication_rules(enabled)`,
+				// Replication queue table
+				`
 				CREATE TABLE IF NOT EXISTS replication_queue (
 					id INTEGER PRIMARY KEY AUTOINCREMENT,
 					rule_id TEXT NOT NULL,
@@ -668,28 +643,14 @@ func migration4_v050_Replication() Migration {
 					bytes_replicated INTEGER NOT NULL DEFAULT 0,
 					FOREIGN KEY (rule_id) REFERENCES replication_rules(id) ON DELETE CASCADE
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_queue_status ON replication_queue(status)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_queue_rule ON replication_queue(rule_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_queue_tenant ON replication_queue(tenant_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_queue_scheduled ON replication_queue(scheduled_at)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_queue_bucket_key ON replication_queue(bucket, object_key)`); err != nil {
-				return err
-			}
-
-			// Replication status table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_queue_status ON replication_queue(status)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_queue_rule ON replication_queue(rule_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_queue_tenant ON replication_queue(tenant_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_queue_scheduled ON replication_queue(scheduled_at)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_queue_bucket_key ON replication_queue(bucket, object_key)`,
+				// Replication status table
+				`
 				CREATE TABLE IF NOT EXISTS replication_status (
 					id INTEGER PRIMARY KEY AUTOINCREMENT,
 					rule_id TEXT NOT NULL,
@@ -705,24 +666,12 @@ func migration4_v050_Replication() Migration {
 					error_message TEXT DEFAULT '',
 					FOREIGN KEY (rule_id) REFERENCES replication_rules(id) ON DELETE CASCADE
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_replication_status_unique ON replication_status(rule_id, source_bucket, source_key, source_version_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_status_tenant ON replication_status(tenant_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_status_status ON replication_status(status)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_replication_status_destination ON replication_status(destination_bucket, destination_key)`); err != nil {
-				return err
-			}
-
-			return nil
+			`,
+				`CREATE UNIQUE INDEX IF NOT EXISTS idx_replication_status_unique ON replication_status(rule_id, source_bucket, source_key, source_version_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_status_tenant ON replication_status(tenant_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_status_status ON replication_status(status)`,
+				`CREATE INDEX IF NOT EXISTS idx_replication_status_destination ON replication_status(destination_bucket, destination_key)`,
+			)
 		},
 		Down: func(tx *sql.Tx) error {
 			return nil
@@ -737,8 +686,9 @@ func migration5_v060_ClusterAndMetrics() Migration {
 		Version:     5,
 		Description: "v0.6.0 - Add cluster and metrics tables",
 		Up: func(tx *sql.Tx) error {
-			// Cluster config table
-			if _, err := tx.Exec(`
+			return execAll(tx,
+				// Cluster config table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_config (
 					node_id TEXT PRIMARY KEY,
 					node_name TEXT NOT NULL,
@@ -747,12 +697,9 @@ func migration5_v060_ClusterAndMetrics() Migration {
 					region TEXT DEFAULT '',
 					created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 				)
-			`); err != nil {
-				return err
-			}
-
-			// Cluster nodes table
-			if _, err := tx.Exec(`
+			`,
+				// Cluster nodes table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_nodes (
 					id TEXT PRIMARY KEY,
 					name TEXT NOT NULL,
@@ -771,22 +718,12 @@ func migration5_v060_ClusterAndMetrics() Migration {
 					created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 					updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_nodes_region ON cluster_nodes(region)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_nodes_health ON cluster_nodes(health_status)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_nodes_priority ON cluster_nodes(priority)`); err != nil {
-				return err
-			}
-
-			// Cluster health history table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_nodes_region ON cluster_nodes(region)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_nodes_health ON cluster_nodes(health_status)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_nodes_priority ON cluster_nodes(priority)`,
+				// Cluster health history table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_health_history (
 					id INTEGER PRIMARY KEY AUTOINCREMENT,
 					node_id TEXT NOT NULL,
@@ -796,22 +733,12 @@ func migration5_v060_ClusterAndMetrics() Migration {
 					error_message TEXT DEFAULT '',
 					FOREIGN KEY (node_id) REFERENCES cluster_nodes(id) ON DELETE CASCADE
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_health_node ON cluster_health_history(node_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_health_timestamp ON cluster_health_history(timestamp)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_health_status ON cluster_health_history(health_status)`); err != nil {
-				return err
-			}
-
-			// Cluster migrations table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_health_node ON cluster_health_history(node_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_health_timestamp ON cluster_health_history(timestamp)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_health_status ON cluster_health_history(health_status)`,
+				// Cluster migrations table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_migrations (
 					id INTEGER PRIMARY KEY AUTOINCREMENT,
 					bucket_name TEXT NOT NULL,
@@ -832,28 +759,14 @@ func migration5_v060_ClusterAndMetrics() Migration {
 					FOREIGN KEY (source_node_id) REFERENCES cluster_nodes(id),
 					FOREIGN KEY (target_node_id) REFERENCES cluster_nodes(id)
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_bucket ON cluster_migrations(bucket_name)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_status ON cluster_migrations(status)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_source ON cluster_migrations(source_node_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_target ON cluster_migrations(target_node_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_created ON cluster_migrations(created_at)`); err != nil {
-				return err
-			}
-
-			// Metrics tables
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_bucket ON cluster_migrations(bucket_name)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_status ON cluster_migrations(status)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_source ON cluster_migrations(source_node_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_target ON cluster_migrations(target_node_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_migrations_created ON cluster_migrations(created_at)`,
+				// Metrics tables
+				`
 				CREATE TABLE IF NOT EXISTS metric_snapshots (
 					id INTEGER PRIMARY KEY AUTOINCREMENT,
 					timestamp DATETIME NOT NULL,
@@ -861,21 +774,11 @@ func migration5_v060_ClusterAndMetrics() Migration {
 					data TEXT NOT NULL,
 					created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_metric_snapshots_timestamp ON metric_snapshots(timestamp)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_metric_snapshots_type ON metric_snapshots(type)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_metric_snapshots_type_timestamp ON metric_snapshots(type, timestamp)`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_metric_snapshots_timestamp ON metric_snapshots(timestamp)`,
+				`CREATE INDEX IF NOT EXISTS idx_metric_snapshots_type ON metric_snapshots(type)`,
+				`CREATE INDEX IF NOT EXISTS idx_metric_snapshots_type_timestamp ON metric_snapshots(type, timestamp)`,
+				`
 				CREATE TABLE IF NOT EXISTS metric_aggregates (
 					id INTEGER PRIMARY KEY AUTOINCREMENT,
 					hour DATETIME NOT NULL,
@@ -883,18 +786,10 @@ func migration5_v060_ClusterAndMetrics() Migration {
 					data TEXT NOT NULL,
 					created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_metric_aggregates_hour ON metric_aggregates(hour)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_metric_aggregates_type ON metric_aggregates(type)`); err != nil {
-				return err
-			}
-
-			return nil
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_metric_aggregates_hour ON metric_aggregates(hour)`,
+				`CREATE INDEX IF NOT EXISTS idx_metric_aggregates_type ON metric_aggregates(type)`,
+			)
 		},
 		Down: func(tx *sql.Tx) error {
 			return nil
@@ -909,8 +804,9 @@ func migration6_v061_ClusterReplication() Migration {
 		Version:     6,
 		Description: "v0.6.1 - Add cluster replication and sync tables",
 		Up: func(tx *sql.Tx) error {
-			// Cluster bucket replication table
-			if _, err := tx.Exec(`
+			return execAll(tx,
+				// Cluster bucket replication table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_bucket_replication (
 					id TEXT PRIMARY KEY,
 					tenant_id TEXT NOT NULL DEFAULT '',
@@ -931,25 +827,13 @@ func migration6_v061_ClusterReplication() Migration {
 					updated_at TIMESTAMP NOT NULL,
 					FOREIGN KEY (destination_node_id) REFERENCES cluster_nodes(id) ON DELETE CASCADE
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_repl_source ON cluster_bucket_replication(source_bucket)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_repl_dest ON cluster_bucket_replication(destination_node_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_repl_tenant ON cluster_bucket_replication(tenant_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_repl_enabled ON cluster_bucket_replication(enabled)`); err != nil {
-				return err
-			}
-
-			// Cluster replication queue table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_repl_source ON cluster_bucket_replication(source_bucket)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_repl_dest ON cluster_bucket_replication(destination_node_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_repl_tenant ON cluster_bucket_replication(tenant_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_repl_enabled ON cluster_bucket_replication(enabled)`,
+				// Cluster replication queue table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_replication_queue (
 					id TEXT PRIMARY KEY,
 					replication_rule_id TEXT NOT NULL,
@@ -971,25 +855,13 @@ func migration6_v061_ClusterReplication() Migration {
 					completed_at TIMESTAMP,
 					FOREIGN KEY (replication_rule_id) REFERENCES cluster_bucket_replication(id) ON DELETE CASCADE
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_repl_queue_rule ON cluster_replication_queue(replication_rule_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_repl_queue_status ON cluster_replication_queue(status)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_repl_queue_scheduled ON cluster_replication_queue(scheduled_at)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_repl_queue_object ON cluster_replication_queue(source_bucket, object_key)`); err != nil {
-				return err
-			}
-
-			// Cluster replication status table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_repl_queue_rule ON cluster_replication_queue(replication_rule_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_repl_queue_status ON cluster_replication_queue(status)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_repl_queue_scheduled ON cluster_replication_queue(scheduled_at)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_repl_queue_object ON cluster_replication_queue(source_bucket, object_key)`,
+				// Cluster replication status table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_replication_status (
 					id TEXT PRIMARY KEY,
 					replication_rule_id TEXT NOT NULL,
@@ -1012,22 +884,12 @@ func migration6_v061_ClusterReplication() Migration {
 					FOREIGN KEY (replication_rule_id) REFERENCES cluster_bucket_replication(id) ON DELETE CASCADE,
 					UNIQUE(replication_rule_id, object_key)
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_repl_status_rule ON cluster_replication_status(replication_rule_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_repl_status_object ON cluster_replication_status(source_bucket, object_key)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_repl_status_status ON cluster_replication_status(status)`); err != nil {
-				return err
-			}
-
-			// Cluster tenant sync table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_repl_status_rule ON cluster_replication_status(replication_rule_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_repl_status_object ON cluster_replication_status(source_bucket, object_key)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_repl_status_status ON cluster_replication_status(status)`,
+				// Cluster tenant sync table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_tenant_sync (
 					id TEXT PRIMARY KEY,
 					tenant_id TEXT NOT NULL,
@@ -1041,22 +903,12 @@ func migration6_v061_ClusterReplication() Migration {
 					updated_at TIMESTAMP NOT NULL,
 					UNIQUE(tenant_id, destination_node_id)
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_tenant_sync_tenant ON cluster_tenant_sync(tenant_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_tenant_sync_dest ON cluster_tenant_sync(destination_node_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_tenant_sync_status ON cluster_tenant_sync(status)`); err != nil {
-				return err
-			}
-
-			// Cluster user sync table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_tenant_sync_tenant ON cluster_tenant_sync(tenant_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_tenant_sync_dest ON cluster_tenant_sync(destination_node_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_tenant_sync_status ON cluster_tenant_sync(status)`,
+				// Cluster user sync table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_user_sync (
 					id TEXT PRIMARY KEY,
 					user_id TEXT NOT NULL,
@@ -1070,22 +922,12 @@ func migration6_v061_ClusterReplication() Migration {
 					updated_at TIMESTAMP NOT NULL,
 					UNIQUE(user_id, destination_node_id)
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_user_sync_user ON cluster_user_sync(user_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_user_sync_dest ON cluster_user_sync(destination_node_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_user_sync_status ON cluster_user_sync(status)`); err != nil {
-				return err
-			}
-
-			// Cluster access key sync table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_user_sync_user ON cluster_user_sync(user_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_user_sync_dest ON cluster_user_sync(destination_node_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_user_sync_status ON cluster_user_sync(status)`,
+				// Cluster access key sync table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_access_key_sync (
 					id TEXT PRIMARY KEY,
 					access_key_id TEXT NOT NULL,
@@ -1099,22 +941,12 @@ func migration6_v061_ClusterReplication() Migration {
 					updated_at TIMESTAMP NOT NULL,
 					UNIQUE(access_key_id, destination_node_id)
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_access_key_sync_key ON cluster_access_key_sync(access_key_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_access_key_sync_dest ON cluster_access_key_sync(destination_node_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_access_key_sync_status ON cluster_access_key_sync(status)`); err != nil {
-				return err
-			}
-
-			// Cluster bucket permission sync table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_access_key_sync_key ON cluster_access_key_sync(access_key_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_access_key_sync_dest ON cluster_access_key_sync(destination_node_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_access_key_sync_status ON cluster_access_key_sync(status)`,
+				// Cluster bucket permission sync table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_bucket_permission_sync (
 					id TEXT PRIMARY KEY,
 					permission_id TEXT NOT NULL,
@@ -1128,22 +960,12 @@ func migration6_v061_ClusterReplication() Migration {
 					updated_at TIMESTAMP NOT NULL,
 					UNIQUE(permission_id, destination_node_id)
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_perm_sync_perm ON cluster_bucket_permission_sync(permission_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_perm_sync_dest ON cluster_bucket_permission_sync(destination_node_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_perm_sync_status ON cluster_bucket_permission_sync(status)`); err != nil {
-				return err
-			}
-
-			// Cluster global config table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_perm_sync_perm ON cluster_bucket_permission_sync(permission_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_perm_sync_dest ON cluster_bucket_permission_sync(destination_node_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_cluster_bucket_perm_sync_status ON cluster_bucket_permission_sync(status)`,
+				// Cluster global config table
+				`
 				CREATE TABLE IF NOT EXISTS cluster_global_config (
 					key TEXT PRIMARY KEY,
 					value TEXT NOT NULL,
@@ -1151,11 +973,8 @@ func migration6_v061_ClusterReplication() Migration {
 					created_at TIMESTAMP NOT NULL,
 					updated_at TIMESTAMP NOT NULL
 				)
-			`); err != nil {
-				return err
-			}
-
-			return nil
+			`,
+			)
 		},
 		Down: func(tx *sql.Tx) error {
 			return nil
@@ -1170,8 +989,9 @@ func migration7_v062_BucketInventoryAndPermissions() Migration {
 		Version:     7,
 		Description: "v0.6.2 - Add bucket_permissions and bucket_inventory tables",
 		Up: func(tx *sql.Tx) error {
-			// Bucket permissions table
-			if _, err := tx.Exec(`
+			return execAll(tx,
+				// Bucket permissions table
+				`
 				CREATE TABLE IF NOT EXISTS bucket_permissions (
 					id TEXT PRIMARY KEY,
 					bucket_name TEXT NOT NULL,
@@ -1186,22 +1006,12 @@ func migration7_v062_BucketInventoryAndPermissions() Migration {
 					UNIQUE(bucket_name, user_id),
 					UNIQUE(bucket_name, tenant_id)
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_bucket ON bucket_permissions(bucket_name)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_user ON bucket_permissions(user_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_tenant ON bucket_permissions(tenant_id)`); err != nil {
-				return err
-			}
-
-			// Bucket inventory configs table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_bucket ON bucket_permissions(bucket_name)`,
+				`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_user ON bucket_permissions(user_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_tenant ON bucket_permissions(tenant_id)`,
+				// Bucket inventory configs table
+				`
 				CREATE TABLE IF NOT EXISTS bucket_inventory_configs (
 					id TEXT PRIMARY KEY,
 					bucket_name TEXT NOT NULL,
@@ -1220,25 +1030,13 @@ func migration7_v062_BucketInventoryAndPermissions() Migration {
 					FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
 					UNIQUE(bucket_name, tenant_id)
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inventory_configs_bucket ON bucket_inventory_configs(bucket_name)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inventory_configs_tenant ON bucket_inventory_configs(tenant_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inventory_configs_enabled ON bucket_inventory_configs(enabled)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inventory_configs_next_run ON bucket_inventory_configs(next_run_at)`); err != nil {
-				return err
-			}
-
-			// Bucket inventory reports table
-			if _, err := tx.Exec(`
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_inventory_configs_bucket ON bucket_inventory_configs(bucket_name)`,
+				`CREATE INDEX IF NOT EXISTS idx_inventory_configs_tenant ON bucket_inventory_configs(tenant_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_inventory_configs_enabled ON bucket_inventory_configs(enabled)`,
+				`CREATE INDEX IF NOT EXISTS idx_inventory_configs_next_run ON bucket_inventory_configs(next_run_at)`,
+				// Bucket inventory reports table
+				`
 				CREATE TABLE IF NOT EXISTS bucket_inventory_reports (
 					id TEXT PRIMARY KEY,
 					config_id TEXT NOT NULL,
@@ -1253,24 +1051,12 @@ func migration7_v062_BucketInventoryAndPermissions() Migration {
 					created_at INTEGER NOT NULL,
 					FOREIGN KEY (config_id) REFERENCES bucket_inventory_configs(id) ON DELETE CASCADE
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inventory_reports_config ON bucket_inventory_reports(config_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inventory_reports_bucket ON bucket_inventory_reports(bucket_name)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inventory_reports_status ON bucket_inventory_reports(status)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_inventory_reports_created ON bucket_inventory_reports(created_at)`); err != nil {
-				return err
-			}
-
-			return nil
+			`,
+				`CREATE INDEX IF NOT EXISTS idx_inventory_reports_config ON bucket_inventory_reports(config_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_inventory_reports_bucket ON bucket_inventory_reports(bucket_name)`,
+				`CREATE INDEX IF NOT EXISTS idx_inventory_reports_status ON bucket_inventory_reports(status)`,
+				`CREATE INDEX IF NOT EXISTS idx_inventory_reports_created ON bucket_inventory_reports(created_at)`,
+			)
 		},
 		Down: func(tx *sql.Tx) error {
 			return nil

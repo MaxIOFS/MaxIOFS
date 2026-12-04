@@ -124,55 +124,30 @@ func migrateSchema(db *sql.DB) error {
 	return nil
 }
 
-// migrateFromOldSchema migrates from old schema (with destination_tenant) to new schema
+// migrateFromOldSchema drops the tables of the old schema, which named a
+// destination tenant, so the start creates them anew. Their rules are lost.
 func migrateFromOldSchema(db *sql.DB) error {
-	// Start transaction
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	// Check if there are any existing rules
 	var count int
-	err = tx.QueryRow("SELECT COUNT(*) FROM replication_rules").Scan(&count)
-	if err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM replication_rules").Scan(&count); err != nil {
 		return err
 	}
-
 	if count > 0 {
 		logrus.WithFields(logrus.Fields{
 			"existing_rules": count,
 		}).Warning("Replication: Dropping existing replication rules due to schema change. Please recreate your replication rules with new S3 parameters.")
-
-		_, err = tx.Exec("DROP TABLE IF EXISTS replication_status")
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("DROP TABLE IF EXISTS replication_queue")
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("DROP TABLE IF EXISTS replication_rules")
-		if err != nil {
-			return err
-		}
 	} else {
-		// No existing rules, safe to drop and recreate
 		logrus.Info("Replication: Creating new schema tables")
-		_, err = tx.Exec("DROP TABLE IF EXISTS replication_status")
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("DROP TABLE IF EXISTS replication_queue")
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("DROP TABLE IF EXISTS replication_rules")
-		if err != nil {
+	}
+	for _, table := range []string{"replication_status", "replication_queue", "replication_rules"} {
+		if _, err := tx.Exec("DROP TABLE IF EXISTS " + table); err != nil {
 			return err
 		}
 	}
-
 	return tx.Commit()
 }

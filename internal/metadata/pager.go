@@ -15,6 +15,15 @@ type pager struct {
 	truncated bool
 }
 
+// pageSize is the size of a page a listing asks for, or S3's 1000 when it
+// asks for none.
+func pageSize(asked int) int {
+	if asked <= 0 {
+		return 1000
+	}
+	return asked
+}
+
 func newPager(maxKeys int) *pager {
 	return &pager{maxKeys: maxKeys}
 }

@@ -492,6 +492,20 @@ func (s *PebbleStore) bucketNameTaken(name string) (bool, error) {
 
 // DeleteBucket deletes a bucket from the store.
 func (s *PebbleStore) DeleteBucket(ctx context.Context, tenantID, name string) error {
+	return s.deleteBucket(tenantID, name, nil)
+}
+
+// DeleteBucketIfEmpty deletes the bucket only if it has no object or version metadata.
+// Returns ErrBucketNotFound if the bucket does not exist, ErrBucketNotEmpty if objects remain.
+func (s *PebbleStore) DeleteBucketIfEmpty(ctx context.Context, tenantID, name string) error {
+	return s.deleteBucket(tenantID, name, s.checkBucketEmpty)
+}
+
+// deleteBucket removes the entry of a bucket under its lock; allowed, when
+// given, decides first whether it can go. The removal record outlives the
+// entry, so a directory that survives the delete is finished off at the next
+// start instead of being stranded.
+func (s *PebbleStore) deleteBucket(tenantID, name string, allowed func(bucketPath string) error) error {
 	key := bucketKey(tenantID, name)
 	bucketPath := bucketPathForMutation(tenantID, name)
 
@@ -506,9 +520,12 @@ func (s *PebbleStore) DeleteBucket(ctx context.Context, tenantID, name string) e
 	} else {
 		_ = closer.Close()
 	}
+	if allowed != nil {
+		if err := allowed(bucketPath); err != nil {
+			return err
+		}
+	}
 
-	// The removal record outlives the entry, so a directory that survives the
-	// delete is finished off at the next start instead of being stranded.
 	batch := s.db.NewBatch()
 	defer batch.Close() //nolint:errcheck
 	if err := batch.Delete(key, nil); err != nil {
@@ -530,68 +547,24 @@ func (s *PebbleStore) DeleteBucket(ctx context.Context, tenantID, name string) e
 	return nil
 }
 
-// DeleteBucketIfEmpty deletes the bucket only if it has no object or version metadata.
-// Returns ErrBucketNotFound if the bucket does not exist, ErrBucketNotEmpty if objects remain.
-func (s *PebbleStore) DeleteBucketIfEmpty(ctx context.Context, tenantID, name string) error {
-	key := bucketKey(tenantID, name)
-	bucketPath := bucketPathForMutation(tenantID, name)
-
-	mu := s.getBucketMutationMutex(bucketPath)
-	mu.Lock()
-	defer mu.Unlock()
-
-	if _, closer, err := s.db.Get(key); err == pebble.ErrNotFound {
-		return ErrBucketNotFound
-	} else if err != nil {
-		return fmt.Errorf("failed to check bucket existence: %w", err)
-	} else {
-		_ = closer.Close()
+// checkBucketEmpty returns ErrBucketNotEmpty while the bucket holds an object
+// or a version entry.
+func (s *PebbleStore) checkBucketEmpty(bucketPath string) error {
+	for _, prefix := range []string{"obj:", "version:"} {
+		iter, err := s.pebbleIter([]byte(prefix + bucketPath + ":"))
+		if err != nil {
+			return fmt.Errorf("failed to create iterator: %w", err)
+		}
+		found := iter.First()
+		iterErr := iter.Error()
+		_ = iter.Close()
+		if found {
+			return ErrBucketNotEmpty
+		}
+		if iterErr != nil {
+			return fmt.Errorf("failed while checking bucket emptiness: %w", iterErr)
+		}
 	}
-
-	objPrefix := []byte(fmt.Sprintf("obj:%s:", bucketPath))
-	objIter, err := s.pebbleIter(objPrefix)
-	if err != nil {
-		return fmt.Errorf("failed to create object iterator: %w", err)
-	}
-	if objIter.First() {
-		_ = objIter.Close()
-		return ErrBucketNotEmpty
-	}
-	if err := objIter.Error(); err != nil {
-		_ = objIter.Close()
-		return fmt.Errorf("failed during object scan while checking bucket emptiness: %w", err)
-	}
-	_ = objIter.Close()
-
-	verPrefix := []byte(fmt.Sprintf("version:%s:", bucketPath))
-	verIter, err := s.pebbleIter(verPrefix)
-	if err != nil {
-		return fmt.Errorf("failed to create version iterator: %w", err)
-	}
-	hasVersions := verIter.First()
-	_ = verIter.Close()
-	if hasVersions {
-		return ErrBucketNotEmpty
-	}
-
-	batch := s.db.NewBatch()
-	defer batch.Close() //nolint:errcheck
-	if err := batch.Delete(key, nil); err != nil {
-		return fmt.Errorf("failed to delete bucket: %w", err)
-	}
-	if err := batch.Set(bucketDeletedKey(bucketPath), []byte(time.Now().UTC().Format(time.RFC3339)), nil); err != nil {
-		return fmt.Errorf("failed to record the bucket removal: %w", err)
-	}
-	if err := batch.Commit(pebble.Sync); err != nil {
-		return fmt.Errorf("failed to commit bucket deletion: %w", err)
-	}
-	s.deletedBuckets.Store(bucketPath, struct{}{})
-
-	s.logger.WithFields(logrus.Fields{
-		"bucket":    name,
-		"tenant_id": tenantID,
-	}).Debug("Bucket deleted from Pebble metadata store")
-
 	return nil
 }
 
