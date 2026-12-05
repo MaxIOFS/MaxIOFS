@@ -151,55 +151,76 @@ func (s *SQLiteStore) GetUserPermissions(userID string) (*UserPermissions, error
 
 // SetUserPermissions replaces a user's selection with the one given.
 func (s *SQLiteStore) SetUserPermissions(userID string, permissions *UserPermissions) error {
-	if permissions == nil {
-		return fmt.Errorf("%w: no permissions given", ErrIAMInvalidInput)
+	if err := s.validateSelection(permissions); err != nil {
+		return err
 	}
-
-	for _, action := range permissions.Global {
-		if _, err := s.IsResourceScopedAction(action); err != nil {
-			return err
-		}
-	}
-	for _, grant := range permissions.Buckets {
-		if grant.Bucket == "" {
-			return fmt.Errorf("%w: a bucket grant needs a bucket", ErrIAMInvalidInput)
-		}
-		for _, action := range grant.Actions {
-			if _, err := s.IsResourceScopedAction(action); err != nil {
-				return err
-			}
-		}
-	}
-
 	inherited, err := s.inheritedActions(userID)
 	if err != nil {
 		return err
 	}
 	permissions = subtractInherited(permissions, inherited)
+	if err := s.clearSelection(userID); err != nil {
+		return err
+	}
+	return s.writeSelection(userID, permissions)
+}
 
+// validateSelection refuses a selection that is missing, a bucket grant
+// without a bucket, and an action that is not one.
+func (s *SQLiteStore) validateSelection(permissions *UserPermissions) error {
+	if permissions == nil {
+		return fmt.Errorf("%w: no permissions given", ErrIAMInvalidInput)
+	}
+	if err := s.validateActions(permissions.Global); err != nil {
+		return err
+	}
+	for _, grant := range permissions.Buckets {
+		if grant.Bucket == "" {
+			return fmt.Errorf("%w: a bucket grant needs a bucket", ErrIAMInvalidInput)
+		}
+		if err := s.validateActions(grant.Actions); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) validateActions(actions []string) error {
+	for _, action := range actions {
+		if _, err := s.IsResourceScopedAction(action); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// clearSelection removes the policies a user's selection is written in.
+func (s *SQLiteStore) clearSelection(userID string) error {
 	existing, err := s.ListIAMInlinePolicies(IAMTargetUser, userID)
 	if err != nil {
 		return err
 	}
 	for _, inline := range existing {
-		if inline.Name == selectionPolicyName || strings.HasPrefix(inline.Name, bucketPolicyPrefix) {
-			if err := s.DeleteIAMInlinePolicy(IAMTargetUser, userID, inline.Name); err != nil && !isNoSuchEntity(err) {
-				return err
-			}
+		if inline.Name != selectionPolicyName && !strings.HasPrefix(inline.Name, bucketPolicyPrefix) {
+			continue
+		}
+		if err := s.DeleteIAMInlinePolicy(IAMTargetUser, userID, inline.Name); err != nil && !isNoSuchEntity(err) {
+			return err
 		}
 	}
+	return nil
+}
 
+// writeSelection writes a user's selection: what they hold everywhere in one
+// policy, and what they hold on each bucket in one per bucket.
+func (s *SQLiteStore) writeSelection(userID string, permissions *UserPermissions) error {
 	if len(permissions.Global) > 0 {
 		if err := s.PutIAMInlinePolicy(IAMTargetUser, userID,
 			selectionPolicyName, allowDocument(permissions.Global)); err != nil {
 			return err
 		}
 	}
-
 	for _, grant := range permissions.Buckets {
-		if len(grant.Actions) == 0 {
-			continue
-		}
 		document := bucketGrantDocument(grant.Bucket, grant.Actions)
 		if document == "" {
 			continue

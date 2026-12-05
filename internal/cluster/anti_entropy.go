@@ -665,13 +665,7 @@ func (s *AntiEntropyScrubber) processBatch(
 	cp *ScrubCheckpoint,
 	perObjectDelay time.Duration,
 ) {
-	keys := make([]string, 0, len(localObjects))
-	localByKey := make(map[string]*object.Object, len(localObjects))
-	for i := range localObjects {
-		keys = append(keys, localObjects[i].Key)
-		localByKey[localObjects[i].Key] = &localObjects[i]
-	}
-
+	keys, localByKey := objectsByKey(localObjects)
 	for _, peer := range peers {
 		if ctx.Err() != nil {
 			return
@@ -689,125 +683,195 @@ func (s *AntiEntropyScrubber) processBatch(
 		for i := range entries {
 			peerByKey[entries[i].Key] = &entries[i]
 		}
-
+		t := scrubTarget{client: client, peer: peer, localID: localID, bucketPath: bucketPath}
 		for _, key := range keys {
 			if ctx.Err() != nil {
 				return
 			}
-			cp.ObjectsCompared++
-
-			local := localByKey[key]
-			peerEntry := peerByKey[key]
-			deletedAt := int64(0)
-			if peerEntry == nil || !peerEntry.Found {
-				// A key whose deletion cannot be told is left for the next round:
-				// neither copied back nor removed.
-				var err error
-				if deletedAt, err = DeletedAt(ctx, s.mgr.db, EntityTypeObject, ObjectTombstoneID(bucketPath, key)); err != nil {
-					logrus.WithError(err).WithFields(logrus.Fields{"bucket": bucketPath, "key": key}).
-						Warn("AntiEntropyScrubber: deletion check failed, key left for the next round")
-					cp.Unreconciled++
-					continue
-				}
-			}
-			divergence, action := classifyDivergence(local, peerEntry, deletedAt)
-			// The versions and delete markers held here that the peer lacks
-			// are sent to it, and the data it is to hold and lacks; the peer
-			// sends those it holds alone.
-			var missing, lost, behind []object.ObjectVersion
-			fixed := true
-			if listed {
-				if missing, lost, behind, err = s.versionsToSend(ctx, bucketPath, key, localID, peer.ID, peerEntry); err != nil {
-					logrus.WithError(err).WithFields(logrus.Fields{
-						"bucket": bucketPath, "key": key,
-					}).Warn("AntiEntropyScrubber: cannot list the versions of a key")
-					fixed = false
-				}
-			}
-			// The current version, when the peer lacks it, goes with them.
-			if action == actPushToPeer && slices.ContainsFunc(missing, func(v object.ObjectVersion) bool { return v.VersionID == local.VersionID }) {
-				action = actNone
-			}
-			// The same current object without a version, whose data the peer
-			// is to hold and lacks.
-			lostCurrent := listed && divergence == divNone && local.VersionID == "" && peerEntry != nil && peerEntry.Found &&
-				!peerEntry.HoldsCurrent && slices.Contains(local.Locations, peer.ID) && slices.Contains(local.Locations, localID)
-			if lostCurrent {
-				lost = append(lost, object.ObjectVersion{Object: *local})
-			}
-			// The current object without a version pushed to the peer goes as
-			// its entry alone when cut in shards: the shard the peer is to hold
-			// is made for it.
-			if action == actPushToPeer && local.VersionID == "" && isSharded(object.ObjectVersion{Object: *local}) &&
-				slices.Contains(local.Locations, peer.ID) {
-				lost = append(lost, object.ObjectVersion{Object: *local})
-			}
-			// The same current object without a version, whose locations the
-			// peer has older: a node that was away missed their change.
-			if listed && !lostCurrent && divergence == divNone && local.VersionID == "" && peerEntry != nil && peerEntry.Found &&
-				local.LocationsGen > peerEntry.LocationsGen {
-				behind = append(behind, object.ObjectVersion{Object: *local})
-			}
-			// A shard a peer lacks is made again by one node only: the first
-			// of the write's other holders in service.
-			lost = slices.DeleteFunc(lost, func(v object.ObjectVersion) bool {
-				return isSharded(v) && !s.rebuildsFor(ctx, v, peer.ID, localID)
-			})
-			if divergence != divNone || len(missing) > 0 || len(lost) > 0 || len(behind) > 0 || !fixed {
-				cp.DivergencesFound++
-				if action != actNone {
-					fixed = s.applyAction(ctx, client, peer, localID, bucketPath, key, local, peerEntry, action) && fixed
-				}
-				if len(missing) > 0 {
-					if _, err := sendVersions(ctx, client, s.objMgr, peer, localID, bucketPath, key, missing, peerEntry); err != nil {
-						logrus.WithError(err).WithFields(logrus.Fields{
-							"peer": peer.ID, "bucket": bucketPath, "key": key,
-						}).Warn("AntiEntropyScrubber: versions not sent")
-						fixed = false
-					}
-				}
-				for _, v := range lost {
-					if isSharded(v) {
-						if err := s.rebuildShardFor(ctx, client, peer, localID, v); err != nil {
-							logrus.WithError(err).WithFields(logrus.Fields{
-								"peer": peer.ID, "bucket": bucketPath, "key": key,
-							}).Warn("AntiEntropyScrubber: a shard was not made again for a node that is to hold it")
-							fixed = false
-						}
-						continue
-					}
-					if err := sendObjectVersion(ctx, client, s.objMgr, peer, localID, bucketPath, key, v.VersionID); err != nil {
-						logrus.WithError(err).WithFields(logrus.Fields{
-							"peer": peer.ID, "bucket": bucketPath, "key": key,
-						}).Warn("AntiEntropyScrubber: data not sent to a node that is to hold it")
-						fixed = false
-					}
-				}
-				for _, v := range behind {
-					if err := sendEntryOf(ctx, client, s.objMgr, peer, localID, bucketPath, key, v.VersionID); err != nil {
-						logrus.WithError(err).WithFields(logrus.Fields{
-							"peer": peer.ID, "bucket": bucketPath, "key": key,
-						}).Warn("AntiEntropyScrubber: newer locations not sent")
-						fixed = false
-					}
-				}
-				if fixed {
-					cp.DivergencesFixed++
-				} else {
-					cp.Unreconciled++
-				}
-			}
+			s.compareKey(ctx, t, key, localByKey[key], peerByKey[key], listed, cp)
 			s.publishCheckpoint(cp)
-
-			if perObjectDelay > 0 {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(perObjectDelay):
-				}
-			}
+			pause(ctx, perObjectDelay)
 		}
 	}
+}
+
+// objectsByKey lists the keys of objects, in order, and finds each object by
+// its key.
+func objectsByKey(objects []object.Object) ([]string, map[string]*object.Object) {
+	keys := make([]string, 0, len(objects))
+	byKey := make(map[string]*object.Object, len(objects))
+	for i := range objects {
+		keys = append(keys, objects[i].Key)
+		byKey[objects[i].Key] = &objects[i]
+	}
+	return keys, byKey
+}
+
+// pause waits d, or until ctx ends.
+func pause(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+// scrubTarget is the peer one bucket is compared with.
+type scrubTarget struct {
+	client     *ProxyClient
+	peer       *Node
+	localID    string
+	bucketPath string
+}
+
+// repairPlan is what a peer lacks of one key, or holds older, and how it is
+// set right.
+type repairPlan struct {
+	divergence divergenceKind
+	action     reconcileAction
+	// The versions and delete markers held here that the peer lacks, the data
+	// it is to hold and lacks, and the entries it holds older.
+	missing, lost, behind []object.ObjectVersion
+	// unlisted reports that the key's versions could not be listed.
+	unlisted bool
+}
+
+func (p repairPlan) diverges() bool {
+	return p.divergence != divNone || len(p.missing) > 0 || len(p.lost) > 0 || len(p.behind) > 0 || p.unlisted
+}
+
+// compareKey compares key with the peer's entry and sets right what differs.
+func (s *AntiEntropyScrubber) compareKey(ctx context.Context, t scrubTarget, key string, local *object.Object, peerEntry *ChecksumEntry, listed bool, cp *ScrubCheckpoint) {
+	cp.ObjectsCompared++
+	var deletedAt int64
+	if peerEntry == nil || !peerEntry.Found {
+		// A key whose deletion cannot be told is left for the next round:
+		// neither copied back nor removed.
+		var err error
+		if deletedAt, err = DeletedAt(ctx, s.mgr.db, EntityTypeObject, ObjectTombstoneID(t.bucketPath, key)); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{"bucket": t.bucketPath, "key": key}).
+				Warn("AntiEntropyScrubber: deletion check failed, key left for the next round")
+			cp.Unreconciled++
+			return
+		}
+	}
+	plan := s.planRepair(ctx, t, key, local, peerEntry, listed, deletedAt)
+	if !plan.diverges() {
+		return
+	}
+	cp.DivergencesFound++
+	if s.repair(ctx, t, key, local, peerEntry, plan) {
+		cp.DivergencesFixed++
+	} else {
+		cp.Unreconciled++
+	}
+}
+
+// planRepair finds what the peer lacks of key, or holds older.
+func (s *AntiEntropyScrubber) planRepair(ctx context.Context, t scrubTarget, key string, local *object.Object, peerEntry *ChecksumEntry, listed bool, deletedAt int64) repairPlan {
+	var p repairPlan
+	p.divergence, p.action = classifyDivergence(local, peerEntry, deletedAt)
+	// The versions and delete markers held here that the peer lacks are sent
+	// to it, and the data it is to hold and lacks; the peer sends those it
+	// holds alone.
+	if listed {
+		var err error
+		if p.missing, p.lost, p.behind, err = s.versionsToSend(ctx, t.bucketPath, key, t.localID, t.peer.ID, peerEntry); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"bucket": t.bucketPath, "key": key,
+			}).Warn("AntiEntropyScrubber: cannot list the versions of a key")
+			p.unlisted = true
+		}
+	}
+	// The current version, when the peer lacks it, goes with them.
+	if p.action == actPushToPeer && slices.ContainsFunc(p.missing, func(v object.ObjectVersion) bool { return v.VersionID == local.VersionID }) {
+		p.action = actNone
+	}
+	if local.VersionID == "" {
+		p.addCurrent(local, peerEntry, t, listed)
+	}
+	// A shard a peer lacks is made again by one node only: the first of the
+	// write's other holders in service.
+	p.lost = slices.DeleteFunc(p.lost, func(v object.ObjectVersion) bool {
+		return isSharded(v) && !s.rebuildsFor(ctx, v, t.peer.ID, t.localID)
+	})
+	return p
+}
+
+// addCurrent adds what the peer lacks of the current object without a
+// version, local: when the peer holds the same, the data it is to hold or the
+// newer locations; when it is pushed to the peer cut in shards, the shard the
+// peer is to hold, made for it, as the push sends the entry alone.
+func (p *repairPlan) addCurrent(local *object.Object, peerEntry *ChecksumEntry, t scrubTarget, listed bool) {
+	current := object.ObjectVersion{Object: *local}
+	switch {
+	case listed && p.divergence == divNone: // the peer holds the key
+		if lacksCurrentData(local, peerEntry, t.localID, t.peer.ID) {
+			p.lost = append(p.lost, current)
+		} else if holdsOlderLocations(local, peerEntry) {
+			// A node that was away missed their change.
+			p.behind = append(p.behind, current)
+		}
+	case p.action == actPushToPeer && isSharded(current) && slices.Contains(local.Locations, t.peer.ID):
+		p.lost = append(p.lost, current)
+	}
+}
+
+// lacksCurrentData reports that the peer, holding the current object, lacks
+// the data it is to hold.
+func lacksCurrentData(local *object.Object, peer *ChecksumEntry, localID, peerID string) bool {
+	return !peer.HoldsCurrent && slices.Contains(local.Locations, peerID) && slices.Contains(local.Locations, localID)
+}
+
+// holdsOlderLocations reports that the peer, holding the current object,
+// holds it with older locations.
+func holdsOlderLocations(local *object.Object, peer *ChecksumEntry) bool {
+	return local.LocationsGen > peer.LocationsGen
+}
+
+// repair sends the peer what plan finds it lacks, and reports whether all of
+// it went.
+func (s *AntiEntropyScrubber) repair(ctx context.Context, t scrubTarget, key string, local *object.Object, peerEntry *ChecksumEntry, plan repairPlan) bool {
+	fixed := !plan.unlisted
+	if plan.action != actNone {
+		fixed = s.applyAction(ctx, t.client, t.peer, t.localID, t.bucketPath, key, local, peerEntry, plan.action) && fixed
+	}
+	fields := logrus.Fields{"peer": t.peer.ID, "bucket": t.bucketPath, "key": key}
+	if _, err := sendVersions(ctx, t.client, s.objMgr, t.peer, t.localID, t.bucketPath, key, plan.missing, peerEntry); err != nil {
+		logrus.WithError(err).WithFields(fields).Warn("AntiEntropyScrubber: versions not sent")
+		fixed = false
+	}
+	for _, v := range plan.lost {
+		if !s.sendLost(ctx, t, key, v, fields) {
+			fixed = false
+		}
+	}
+	for _, v := range plan.behind {
+		if err := sendEntryOf(ctx, t.client, s.objMgr, t.peer, t.localID, t.bucketPath, key, v.VersionID); err != nil {
+			logrus.WithError(err).WithFields(fields).Warn("AntiEntropyScrubber: newer locations not sent")
+			fixed = false
+		}
+	}
+	return fixed
+}
+
+// sendLost sends the peer data of v it is to hold and lacks: its shard, made
+// again, or its data.
+func (s *AntiEntropyScrubber) sendLost(ctx context.Context, t scrubTarget, key string, v object.ObjectVersion, fields logrus.Fields) bool {
+	if isSharded(v) {
+		if err := s.rebuildShardFor(ctx, t.client, t.peer, t.localID, v); err != nil {
+			logrus.WithError(err).WithFields(fields).Warn("AntiEntropyScrubber: a shard was not made again for a node that is to hold it")
+			return false
+		}
+		return true
+	}
+	if err := sendObjectVersion(ctx, t.client, s.objMgr, t.peer, t.localID, t.bucketPath, key, v.VersionID); err != nil {
+		logrus.WithError(err).WithFields(fields).Warn("AntiEntropyScrubber: data not sent to a node that is to hold it")
+		return false
+	}
+	return true
 }
 
 // ChecksumEntry is the per-key payload returned by /api/internal/cluster/ha/checksum-batch.

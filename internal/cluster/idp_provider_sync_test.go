@@ -450,37 +450,3 @@ func TestIDPProviderSyncManager_Start(t *testing.T) {
 		syncManager.Stop()
 	})
 }
-
-func TestIDPProviderSyncManager_SendDeletionToNode(t *testing.T) {
-	db, cleanup := setupTestDB(t)
-	defer cleanup()
-
-	ctx := context.Background()
-
-	receivedID := make(chan string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/api/internal/cluster/idp-provider-delete-sync", r.URL.Path)
-
-		var data map[string]string
-		json.NewDecoder(r.Body).Decode(&data)
-		receivedID <- data["id"]
-
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	node := &Node{ID: "remote-node", Endpoint: server.URL, HealthStatus: "healthy"}
-
-	clusterManager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
-	syncManager := NewIDPProviderSyncManager(db, clusterManager)
-
-	err := syncManager.sendDeletionToNode(ctx, "idp-1", time.Now().Unix(), node, "local-node", "test-token")
-	require.NoError(t, err)
-
-	select {
-	case id := <-receivedID:
-		assert.Equal(t, "idp-1", id)
-	case <-time.After(2 * time.Second):
-		t.Fatal("Timeout waiting for deletion data")
-	}
-}

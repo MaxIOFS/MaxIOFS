@@ -137,6 +137,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A first start stopped before it opened the metadata store left its directory empty, and every start after failed with `Pebble v1→v2 migration failed`: it opens a new store.
 - Versions written in the same second were listed in no set order, and a delete marker before a version written after it: listings follow the order of the writes, as the latest version does.
 - Setting the tags or the ACL of an older version left the object out of a search by the tags of its current version.
+- A 2FA backup code sent by several sign-ins at the same time let them all in: it lets one in.
+- A 2FA backup code used before was answered with an internal error, and did not count as a failed sign-in: it is a wrong code.
+- A node joined to a cluster at an IPv6 address had its addresses written without brackets, and the other nodes could not reach it.
+- A temporary credential's request to a bucket subresource with a value, such as `?policy=1`, was checked against its session as a bucket listing.
+- A temporary credential asked for without a duration was refused when the server or the role allowed less than an hour: it now lasts the most they allow.
 
 ## [1.11.0] - 2026-11-22
 

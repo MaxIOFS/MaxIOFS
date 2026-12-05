@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/maxiofs/maxiofs/internal/audit"
 )
@@ -134,39 +133,11 @@ func (am *authManager) AssumeIAMRole(ctx context.Context, user *User, roleARN, r
 	if err != nil {
 		return nil, err
 	}
-
-	if role.TenantID != "" && role.TenantID != user.TenantID {
-		return nil, ErrIAMTrustDenied
+	if err := roleTrusts(role, user); err != nil {
+		return nil, err
 	}
-
-	// A role people are assigned carries no trust policy; there is nothing that
-	// says who may assume it, so nobody may.
-	if strings.TrimSpace(role.AssumeRolePolicy) == "" {
-		return nil, fmt.Errorf("%w: role %q is assigned to users, not assumed", ErrIAMTrustDenied, role.Name)
-	}
-
-	trust, err := ParseTrustPolicy(role.AssumeRolePolicy)
-	if err != nil {
-		// A stored trust policy that no longer parses cannot be evaluated, and
-		// assuming the role anyway would ignore the only control protecting it.
-		return nil, ErrIAMTrustDenied
-	}
-	if !EvaluateTrustPolicy(trust, callerPrincipals(user)) {
-		return nil, ErrIAMTrustDenied
-	}
-
-	if durationSeconds == 0 {
-		durationSeconds = STSDefaultSessionDuration
-	}
-	maxDuration := role.MaxSessionDuration
-	if maxDuration <= 0 {
-		maxDuration = IAMDefaultMaxSessionDuration
-	}
-	if serverMax := am.stsMaxSessionDuration(); maxDuration > serverMax {
-		maxDuration = serverMax
-	}
-	if durationSeconds < STSMinSessionDuration || durationSeconds > maxDuration {
-		return nil, ErrSTSInvalidDuration
+	if durationSeconds, err = sessionDuration(durationSeconds, am.roleSessionMax(role)); err != nil {
+		return nil, err
 	}
 
 	sessionPolicy = strings.TrimSpace(sessionPolicy)
@@ -174,45 +145,14 @@ func (am *authManager) AssumeIAMRole(ctx context.Context, user *User, roleARN, r
 		return nil, err
 	}
 
-	now := time.Now().Unix()
-	active, err := am.store.CountActiveSTSSessionsByUser(user.ID, now)
-	if err != nil {
-		return nil, fmt.Errorf("failed to count sts sessions: %w", err)
-	}
-	if active >= STSMaxSessionsPerUser {
-		return nil, ErrSTSTooManySessions
-	}
-
-	tempKeyID, err := am.generateSTSAccessKeyID()
-	if err != nil {
-		return nil, err
-	}
-	secret, err := am.generateSecretAccessKey()
-	if err != nil {
-		return nil, err
-	}
-	token, err := generateSessionToken()
-	if err != nil {
-		return nil, err
-	}
-	encryptedSecret, err := am.encryptSecret(secret)
-	if err != nil {
-		return nil, fmt.Errorf("failed to encrypt sts session secret: %w", err)
-	}
-
-	stored := &STSSession{
-		TempAccessKeyID: tempKeyID,
-		SecretAccessKey: encryptedSecret,
-		SessionToken:    token,
+	session, err := am.newSTSSession(STSSession{
 		UserID:          user.ID,
 		SessionPolicy:   sessionPolicy,
 		RoleARN:         role.ARN,
 		RoleSessionName: roleSessionName,
 		PolicyMode:      STSPolicyModeRole,
-		CreatedAt:       now,
-		ExpiresAt:       now + int64(durationSeconds),
-	}
-	if err := am.store.CreateSTSSession(stored); err != nil {
+	}, durationSeconds)
+	if err != nil {
 		return nil, err
 	}
 
@@ -222,30 +162,54 @@ func (am *authManager) AssumeIAMRole(ctx context.Context, user *User, roleARN, r
 		Username:     user.Username,
 		EventType:    audit.EventTypeSTSSessionIssued,
 		ResourceType: audit.ResourceTypeSTSSession,
-		ResourceID:   tempKeyID,
-		ResourceName: tempKeyID,
+		ResourceID:   session.TempAccessKeyID,
+		ResourceName: session.TempAccessKeyID,
 		Action:       audit.ActionCreate,
 		Status:       audit.StatusSuccess,
 		Details: map[string]interface{}{
 			"role_arn":           role.ARN,
 			"role_session_name":  roleSessionName,
 			"duration_seconds":   durationSeconds,
-			"expires_at":         stored.ExpiresAt,
+			"expires_at":         session.ExpiresAt,
 			"has_session_policy": sessionPolicy != "",
 		},
 	})
+	return session, nil
+}
 
-	return &STSSession{
-		TempAccessKeyID: tempKeyID,
-		SecretAccessKey: secret,
-		SessionToken:    token,
-		UserID:          user.ID,
-		RoleARN:         role.ARN,
-		RoleSessionName: roleSessionName,
-		PolicyMode:      STSPolicyModeRole,
-		CreatedAt:       now,
-		ExpiresAt:       stored.ExpiresAt,
-	}, nil
+// roleTrusts refuses user a role of another tenant, one assigned to users and
+// not assumed, and one whose trust policy does not name them.
+func roleTrusts(role *IAMRole, user *User) error {
+	if role.TenantID != "" && role.TenantID != user.TenantID {
+		return ErrIAMTrustDenied
+	}
+
+	// A role people are assigned carries no trust policy; there is nothing that
+	// says who may assume it, so nobody may.
+	if strings.TrimSpace(role.AssumeRolePolicy) == "" {
+		return fmt.Errorf("%w: role %q is assigned to users, not assumed", ErrIAMTrustDenied, role.Name)
+	}
+
+	trust, err := ParseTrustPolicy(role.AssumeRolePolicy)
+	if err != nil {
+		// A stored trust policy that no longer parses cannot be evaluated, and
+		// assuming the role anyway would ignore the only control protecting it.
+		return ErrIAMTrustDenied
+	}
+	if !EvaluateTrustPolicy(trust, callerPrincipals(user)) {
+		return ErrIAMTrustDenied
+	}
+	return nil
+}
+
+// roleSessionMax is the longest a session of role may last: the role's
+// maximum, an hour when it sets none, and never above the server's.
+func (am *authManager) roleSessionMax(role *IAMRole) int {
+	maxDuration := role.MaxSessionDuration
+	if maxDuration <= 0 {
+		maxDuration = IAMDefaultMaxSessionDuration
+	}
+	return min(maxDuration, am.stsMaxSessionDuration())
 }
 
 // resolveRole finds the role an AssumeRole call named.

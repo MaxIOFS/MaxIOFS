@@ -295,76 +295,19 @@ func (m *GroupSyncManager) updateSyncStatus(ctx context.Context, groupID, source
 	return err
 }
 
-// syncDeletions sends group deletion tombstones to all target nodes.
-// Tombstones already delivered (checksum == "DELETED") are skipped.
+// syncDeletions sends the group deletions to targetNodes.
 func (m *GroupSyncManager) syncDeletions(ctx context.Context, targetNodes []*Node, localNodeID string) {
-	deletions, err := ListDeletions(ctx, m.db, EntityTypeGroup)
-	if err != nil {
-		m.log.WithError(err).Error("Failed to list group deletion tombstones")
-		return
-	}
-	if len(deletions) == 0 {
-		return
-	}
-
-	nodeToken, err := m.clusterManager.GetLocalNodeToken(ctx)
-	if err != nil {
-		m.log.WithError(err).Error("Failed to get node token for group deletion sync")
-		return
-	}
-
-	for _, deletion := range deletions {
-		for _, node := range targetNodes {
-			if m.isDeletionDelivered(ctx, deletion.EntityID, node.ID) {
-				continue
-			}
-			if err := m.sendDeletionToNode(ctx, deletion.EntityID, deletion.DeletedAt, node, localNodeID, nodeToken); err != nil {
-				m.log.WithFields(logrus.Fields{
-					"group_id": deletion.EntityID,
-					"node_id":  node.ID,
-					"error":    err,
-				}).Warn("Failed to send group deletion to node")
-				continue
-			}
-			if err := m.updateSyncStatus(ctx, deletion.EntityID, localNodeID, node.ID, "DELETED"); err != nil {
-				m.log.WithError(err).Warn("Failed to record group tombstone delivery status")
-			}
-		}
-	}
-}
-
-func (m *GroupSyncManager) isDeletionDelivered(ctx context.Context, groupID, destNodeID string) bool {
-	var checksum string
-	err := m.db.QueryRowContext(ctx, `
-		SELECT group_checksum FROM cluster_group_sync
-		WHERE group_id = ? AND destination_node_id = ?
-	`, groupID, destNodeID).Scan(&checksum)
-	return err == nil && checksum == "DELETED"
-}
-
-func (m *GroupSyncManager) sendDeletionToNode(ctx context.Context, groupID string, deletedAt int64, node *Node, sourceNodeID, nodeToken string) error {
-	payload, _ := json.Marshal(map[string]interface{}{"id": groupID, "deleted_at": deletedAt})
-
-	url := fmt.Sprintf("%s/api/internal/cluster/group-delete-sync", node.Endpoint)
-
-	req, err := m.proxyClient.CreateAuthenticatedRequest(ctx, "POST", url, bytes.NewReader(payload), sourceNodeID, nodeToken)
-	if err != nil {
-		return fmt.Errorf("failed to create deletion request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := m.proxyClient.DoAuthenticatedRequest(req)
-	if err != nil {
-		return fmt.Errorf("failed to execute deletion request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, string(bodyBytes))
-	}
-
-	return nil
+	deletionSync{
+		db:             m.db,
+		clusterManager: m.clusterManager,
+		proxyClient:    m.proxyClient,
+		log:            m.log,
+		entityType:     EntityTypeGroup,
+		noun:           "group",
+		path:           "group-delete-sync",
+		idField:        "group_id",
+		taken:          m,
+	}.run(ctx, targetNodes, localNodeID)
 }
 
 // TriggerSync runs a full group sync immediately in a goroutine.

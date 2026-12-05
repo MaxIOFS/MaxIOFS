@@ -2815,43 +2815,39 @@ func (m *authManager) Disable2FA(ctx context.Context, userID, requestingUserID s
 // Verify2FACode verifies a TOTP code or backup code for a user
 // Returns true if valid, false otherwise
 func (m *authManager) Verify2FACode(ctx context.Context, userID, code string) (bool, error) {
-	// Get user with 2FA data
 	user, err := m.store.GetUserWith2FA(ctx, userID)
 	if err != nil {
 		return false, fmt.Errorf("failed to get user: %w", err)
 	}
-
 	if !user.TwoFactorEnabled {
 		return false, fmt.Errorf("2FA is not enabled for this user")
 	}
-
-	// Check if it's a backup code format
-	if IsBackupCode(code) {
-		// Verify against backup codes
-		for i, hashedCode := range user.BackupCodes {
-			if VerifyBackupCode(code, hashedCode) {
-				// Check if already used
-				for _, usedCode := range user.BackupCodesUsed {
-					if usedCode == hashedCode {
-						return false, fmt.Errorf("backup code already used")
-					}
-				}
-
-				// Mark as used
-				err = m.store.MarkBackupCodeUsed(ctx, userID, i)
-				if err != nil {
-					return false, fmt.Errorf("failed to mark backup code as used: %w", err)
-				}
-				m.usersChanged()
-
-				return true, nil
-			}
-		}
-		return false, nil
+	if !IsBackupCode(code) {
+		return VerifyTOTPCode(user.TwoFactorSecret, code), nil
 	}
 
-	// Verify TOTP code
-	return VerifyTOTPCode(user.TwoFactorSecret, code), nil
+	hashed, ok := matchingBackupCode(user.BackupCodes, code)
+	if !ok {
+		return false, nil
+	}
+	switch err := m.store.MarkBackupCodeUsed(ctx, userID, hashed); {
+	case errors.Is(err, errBackupCodeSpent):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	m.usersChanged()
+	return true, nil
+}
+
+// matchingBackupCode returns the hash among hashes that code matches.
+func matchingBackupCode(hashes []string, code string) (string, bool) {
+	for _, hashed := range hashes {
+		if VerifyBackupCode(code, hashed) {
+			return hashed, true
+		}
+	}
+	return "", false
 }
 
 // RegenerateBackupCodes generates new backup codes for a user

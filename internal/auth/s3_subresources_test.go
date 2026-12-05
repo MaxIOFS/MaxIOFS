@@ -2,6 +2,7 @@ package auth
 
 import (
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -62,5 +63,34 @@ func TestS3ActionPrecedenceAndTrailingSlashes(t *testing.T) {
 			require.Equal(t, tc.action, S3ActionForRequest(req))
 			require.Equal(t, tc.resource, ResourceARNForRequest(req))
 		})
+	}
+}
+
+// A bucket subresource is the same request whatever value it is given, as the
+// router reads it: ?policy=1 is GetBucketPolicy, as ?policy is.
+func TestABucketSubresourceWithAValue(t *testing.T) {
+	for _, op := range bucketSubresourceActions {
+		if op.value != "" {
+			continue
+		}
+		for method, want := range map[string]string{http.MethodGet: op.get, http.MethodPut: op.put, http.MethodDelete: op.delete} {
+			if want == "" {
+				continue
+			}
+			r := httptest.NewRequest(method, "/b?"+op.query+"=1", nil)
+			require.Equal(t, want, S3ActionForRequest(r), "%s ?%s=1", method, op.query)
+		}
+	}
+}
+
+// A ListObjectsV2 request is one whatever other subresource it names, as the
+// router sends it; a list-type other than 2 is not one.
+func TestAListObjectsV2RequestNamingAnotherSubresource(t *testing.T) {
+	for query, want := range map[string]string{
+		"list-type=2&uploads": ActionListBucket,
+		"list-type=1&uploads": ActionListBucketMultipartUploads,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/b?"+query, nil)
+		require.Equal(t, want, S3ActionForRequest(r), query)
 	}
 }

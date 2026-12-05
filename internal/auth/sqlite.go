@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -803,41 +804,6 @@ func (s *SQLiteStore) ListAccessKeysByUser(userID string) ([]*AccessKey, error) 
 	return keys, nil
 }
 
-// ListAllAccessKeys returns all active access keys
-func (s *SQLiteStore) ListAllAccessKeys() ([]*AccessKey, error) {
-	rows, err := s.db.Query(`
-		SELECT access_key_id, secret_access_key, user_id, status, created_at, last_used
-		FROM access_keys
-		WHERE status != 'deleted'
-		ORDER BY created_at DESC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var keys []*AccessKey
-	for rows.Next() {
-		var key AccessKey
-		var lastUsed sql.NullInt64
-
-		err := rows.Scan(
-			&key.AccessKeyID, &key.SecretAccessKey, &key.UserID, &key.Status, &key.CreatedAt, &lastUsed,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		if lastUsed.Valid {
-			key.LastUsed = lastUsed.Int64
-		}
-
-		keys = append(keys, &key)
-	}
-
-	return keys, nil
-}
-
 func (s *SQLiteStore) CountActiveAccessKeysByTenant(tenantID string) (int, error) {
 	var count int
 	err := s.db.QueryRow(`
@@ -1032,70 +998,40 @@ func (s *SQLiteStore) GetUserWith2FA(ctx context.Context, userID string) (*User,
 		return nil, fmt.Errorf("failed to get user: %w", err)
 	}
 
-	if tenantID.Valid {
-		user.TenantID = tenantID.String
-	}
-
-	// Parse JSON fields
-	if rolesJSON.Valid {
-		json.Unmarshal([]byte(rolesJSON.String), &user.Roles)
-	}
-	if policiesJSON.Valid {
-		json.Unmarshal([]byte(policiesJSON.String), &user.Policies)
-	}
-	if metadataJSON.Valid {
-		json.Unmarshal([]byte(metadataJSON.String), &user.Metadata)
-	}
-
-	// Parse 2FA fields
-	if twoFactorSecret.Valid {
-		user.TwoFactorSecret = twoFactorSecret.String
-	}
-	if twoFactorSetupAt.Valid {
-		user.TwoFactorSetupAt = twoFactorSetupAt.Int64
-	}
-	if backupCodesJSON.Valid {
-		json.Unmarshal([]byte(backupCodesJSON.String), &user.BackupCodes)
-	}
-	if backupCodesUsedJSON.Valid {
-		json.Unmarshal([]byte(backupCodesUsedJSON.String), &user.BackupCodesUsed)
-	}
+	// NULL is empty; JSON that does not parse leaves its field empty.
+	user.TenantID = tenantID.String
+	user.TwoFactorSecret = twoFactorSecret.String
+	user.TwoFactorSetupAt = twoFactorSetupAt.Int64
+	_ = json.Unmarshal([]byte(rolesJSON.String), &user.Roles)
+	_ = json.Unmarshal([]byte(policiesJSON.String), &user.Policies)
+	_ = json.Unmarshal([]byte(metadataJSON.String), &user.Metadata)
+	_ = json.Unmarshal([]byte(backupCodesJSON.String), &user.BackupCodes)
+	_ = json.Unmarshal([]byte(backupCodesUsedJSON.String), &user.BackupCodesUsed)
 
 	return &user, nil
 }
 
-// MarkBackupCodeUsed marks a backup code as used
-func (s *SQLiteStore) MarkBackupCodeUsed(ctx context.Context, userID string, codeIndex int) error {
-	// Get current backup codes
-	user, err := s.GetUserWith2FA(ctx, userID)
-	if err != nil {
-		return err
-	}
+// errBackupCodeSpent says a backup code was spent already, by a sign-in
+// before or at the same time.
+var errBackupCodeSpent = errors.New("backup code already used")
 
-	if codeIndex < 0 || codeIndex >= len(user.BackupCodes) {
-		return fmt.Errorf("invalid backup code index")
-	}
-
-	// Add to used codes
-	usedCodes := append(user.BackupCodesUsed, user.BackupCodes[codeIndex])
-	usedCodesJSON, err := json.Marshal(usedCodes)
-	if err != nil {
-		return fmt.Errorf("failed to marshal used codes: %w", err)
-	}
-
-	query := `
+// MarkBackupCodeUsed spends a backup code of a user, by its hash, once. The
+// check and the mark are one statement: two sign-ins with the same code
+// cannot both spend it, and two codes spent at once are both kept.
+func (s *SQLiteStore) MarkBackupCodeUsed(ctx context.Context, userID, hashedCode string) error {
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE users
-		SET backup_codes_used = ?,
+		SET backup_codes_used = json_insert(COALESCE(backup_codes_used, '[]'), '$[#]', ?),
 			updated_at = MAX(?, updated_at + 1)
-		WHERE id = ?
-	`
-
-	now := time.Now().Unix()
-	_, err = s.db.ExecContext(ctx, query, string(usedCodesJSON), now, userID)
+		WHERE id = ? AND NOT EXISTS (
+			SELECT 1 FROM json_each(COALESCE(users.backup_codes_used, '[]')) WHERE value = ?)
+	`, hashedCode, time.Now().Unix(), userID, hashedCode)
 	if err != nil {
 		return fmt.Errorf("failed to mark backup code as used: %w", err)
 	}
-
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errBackupCodeSpent
+	}
 	return nil
 }
 

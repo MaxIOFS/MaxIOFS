@@ -834,27 +834,6 @@ func (m *Manager) GetServerTLSConfig() (*tls.Config, error) {
 	return BuildServerTLSConfig(&m.currentCert)
 }
 
-// WaitForNodeReady polls the given health URL using the cluster TLS client until it
-// responds successfully or timeoutSeconds elapses. Used by Node A to confirm Node B's
-// 8082 TLS server is up after the async startup triggered by the join response.
-func (m *Manager) WaitForNodeReady(ctx context.Context, healthURL string, timeoutSeconds int) error {
-	deadline := time.Now().Add(time.Duration(timeoutSeconds) * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		resp, err := m.clusterHTTPClient.Load().Get(healthURL)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode < 500 {
-				return nil
-			}
-		}
-		time.Sleep(2 * time.Second)
-	}
-	return fmt.Errorf("node did not become ready within %d seconds", timeoutSeconds)
-}
-
 // GetCACertPEM returns the PEM-encoded CA certificate from the database.
 func (m *Manager) GetCACertPEM() string {
 	var caCert string

@@ -494,37 +494,23 @@ func clusterProxySignature(req *http.Request, clusterToken, nodeID, timestamp, n
 	})
 }
 
-// buildInternalS3URL derives the inter-node S3 API URL from node.Endpoint.
+// buildInternalS3URL is the base URL of a node's S3 API: its API URL without
+// a path, or, for a node without one, NodeS3URL of its endpoint.
 func buildInternalS3URL(node *Node) string {
-	if node.APIURL != "" {
-		apiParsed, err := url.Parse(node.APIURL)
-		if err == nil && apiParsed.Scheme != "" && apiParsed.Host != "" {
-			apiParsed.Path = ""
-			apiParsed.RawPath = ""
-			apiParsed.RawQuery = ""
-			apiParsed.Fragment = ""
-			return strings.TrimRight(apiParsed.String(), "/")
-		}
+	if api, err := url.Parse(node.APIURL); err == nil && api.Scheme != "" && api.Host != "" {
+		return api.Scheme + "://" + api.Host
 	}
-	if node.Endpoint == "" {
-		return ""
-	}
-	endpointParsed, err := url.Parse(node.Endpoint)
-	if err != nil || endpointParsed.Hostname() == "" {
-		return ""
-	}
-	host := endpointParsed.Hostname()
+	return NodeS3URL(node.Endpoint)
+}
 
-	// Determine S3 port: prefer explicit port from node.APIURL (skip default 80/443), otherwise 8080.
-	apiPort := "8080"
-	if node.APIURL != "" {
-		if apiParsed, err2 := url.Parse(node.APIURL); err2 == nil {
-			if p := apiParsed.Port(); p != "" && p != "80" && p != "443" {
-				apiPort = p
-			}
-		}
+// NodeS3URL is the URL of the S3 API of the node at endpoint: its host on port
+// 8080, where a node serves it; "" when endpoint names no host.
+func NodeS3URL(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" {
+		return ""
 	}
-	return "http://" + host + ":" + apiPort
+	return "http://" + net.JoinHostPort(u.Hostname(), "8080")
 }
 
 // ProxyToNodeAPIURL proxies an S3 request to a remote node's S3 API URL.

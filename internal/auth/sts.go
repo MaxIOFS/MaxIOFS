@@ -245,6 +245,19 @@ func (am *authManager) stsMaxSessionDuration() int {
 	return STSDefaultMaxSessionDuration
 }
 
+// sessionDuration is the lifetime of a session asked for requested seconds
+// under maxSeconds. Without one asked for, 0, it is an hour, or maxSeconds
+// when that is less.
+func sessionDuration(requested, maxSeconds int) (int, error) {
+	if requested == 0 {
+		requested = min(STSDefaultSessionDuration, maxSeconds)
+	}
+	if requested < STSMinSessionDuration || requested > maxSeconds {
+		return 0, ErrSTSInvalidDuration
+	}
+	return requested, nil
+}
+
 // IssueSTSSession creates a temporary credential set for userID.
 func (am *authManager) IssueSTSSession(ctx context.Context, userID string, durationSeconds int, sessionPolicy string) (*STSSession, error) {
 	user, err := am.store.GetUserByID(userID)
@@ -255,11 +268,8 @@ func (am *authManager) IssueSTSSession(ctx context.Context, userID string, durat
 		return nil, ErrUserInactive
 	}
 
-	if durationSeconds == 0 {
-		durationSeconds = STSDefaultSessionDuration
-	}
-	if durationSeconds < STSMinSessionDuration || durationSeconds > am.stsMaxSessionDuration() {
-		return nil, ErrSTSInvalidDuration
+	if durationSeconds, err = sessionDuration(durationSeconds, am.stsMaxSessionDuration()); err != nil {
+		return nil, err
 	}
 
 	// Reject a policy we cannot enforce exactly as written, while the caller
@@ -269,43 +279,8 @@ func (am *authManager) IssueSTSSession(ctx context.Context, userID string, durat
 		return nil, err
 	}
 
-	now := time.Now().Unix()
-	active, err := am.store.CountActiveSTSSessionsByUser(userID, now)
+	session, err := am.newSTSSession(STSSession{UserID: userID, SessionPolicy: sessionPolicy}, durationSeconds)
 	if err != nil {
-		return nil, fmt.Errorf("failed to count sts sessions: %w", err)
-	}
-	if active >= STSMaxSessionsPerUser {
-		return nil, ErrSTSTooManySessions
-	}
-
-	tempKeyID, err := am.generateSTSAccessKeyID()
-	if err != nil {
-		return nil, err
-	}
-	secret, err := am.generateSecretAccessKey()
-	if err != nil {
-		return nil, err
-	}
-	token, err := generateSessionToken()
-	if err != nil {
-		return nil, err
-	}
-
-	encryptedSecret, err := am.encryptSecret(secret)
-	if err != nil {
-		return nil, fmt.Errorf("failed to encrypt sts session secret: %w", err)
-	}
-
-	stored := &STSSession{
-		TempAccessKeyID: tempKeyID,
-		SecretAccessKey: encryptedSecret,
-		SessionToken:    token,
-		UserID:          userID,
-		SessionPolicy:   sessionPolicy,
-		CreatedAt:       now,
-		ExpiresAt:       now + int64(durationSeconds),
-	}
-	if err := am.store.CreateSTSSession(stored); err != nil {
 		return nil, err
 	}
 
@@ -315,26 +290,54 @@ func (am *authManager) IssueSTSSession(ctx context.Context, userID string, durat
 		Username:     user.Username,
 		EventType:    audit.EventTypeSTSSessionIssued,
 		ResourceType: audit.ResourceTypeSTSSession,
-		ResourceID:   tempKeyID,
-		ResourceName: tempKeyID,
+		ResourceID:   session.TempAccessKeyID,
+		ResourceName: session.TempAccessKeyID,
 		Action:       audit.ActionCreate,
 		Status:       audit.StatusSuccess,
 		Details: map[string]interface{}{
 			"duration_seconds":   durationSeconds,
-			"expires_at":         stored.ExpiresAt,
+			"expires_at":         session.ExpiresAt,
 			"has_session_policy": sessionPolicy != "",
 		},
 	})
 
 	// Return the plaintext credential set — shown once, like permanent keys.
-	return &STSSession{
-		TempAccessKeyID: tempKeyID,
-		SecretAccessKey: secret,
-		SessionToken:    token,
-		UserID:          userID,
-		CreatedAt:       now,
-		ExpiresAt:       stored.ExpiresAt,
-	}, nil
+	return session, nil
+}
+
+// newSTSSession stores s, lasting durationSeconds from now, with credentials of
+// its own, when its user may hold one more session. It returns s with them,
+// the secret in clear, and without its session policy.
+func (am *authManager) newSTSSession(s STSSession, durationSeconds int) (*STSSession, error) {
+	now := time.Now().Unix()
+	active, err := am.store.CountActiveSTSSessionsByUser(s.UserID, now)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count sts sessions: %w", err)
+	}
+	if active >= STSMaxSessionsPerUser {
+		return nil, ErrSTSTooManySessions
+	}
+
+	if s.TempAccessKeyID, err = am.generateSTSAccessKeyID(); err != nil {
+		return nil, err
+	}
+	secret, err := am.generateSecretAccessKey()
+	if err != nil {
+		return nil, err
+	}
+	if s.SessionToken, err = generateSessionToken(); err != nil {
+		return nil, err
+	}
+	if s.SecretAccessKey, err = am.encryptSecret(secret); err != nil {
+		return nil, fmt.Errorf("failed to encrypt sts session secret: %w", err)
+	}
+	s.CreatedAt, s.ExpiresAt = now, now+int64(durationSeconds)
+	if err := am.store.CreateSTSSession(&s); err != nil {
+		return nil, err
+	}
+
+	s.SecretAccessKey, s.SessionPolicy = secret, ""
+	return &s, nil
 }
 
 // RevokeSTSSession deletes a session. Non-admin callers can only revoke their
