@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/maxiofs/maxiofs/internal/bucket"
+	"github.com/maxiofs/maxiofs/internal/ssrf"
 	"github.com/sirupsen/logrus"
 )
 
@@ -20,26 +21,7 @@ import (
 func notifSSRFBlockingClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("webhook SSRF guard: invalid address %q: %w", addr, err)
-			}
-			ips, err := net.DefaultResolver.LookupHost(ctx, host)
-			if err != nil {
-				return nil, fmt.Errorf("webhook SSRF guard: DNS lookup failed for %q: %w", host, err)
-			}
-			for _, ipStr := range ips {
-				ip := net.ParseIP(ipStr)
-				if ip == nil {
-					continue
-				}
-				if bucket.BlockedNotificationIP(ip) {
-					return nil, fmt.Errorf("webhook SSRF guard: address %q resolves to blocked IP %s", host, ipStr)
-				}
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0], port))
-		},
+		DialContext: ssrf.DialContext(dialer),
 	}
 	return &http.Client{
 		Timeout:   10 * time.Second,

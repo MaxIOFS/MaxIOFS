@@ -39,6 +39,9 @@ func NewBadgerHistoryStore(store interface{}, retentionDays int) (*BadgerHistory
 	}, nil
 }
 
+// metricTypes are the kinds of snapshot kept.
+var metricTypes = []string{"system", "storage", "s3", "performance"}
+
 // Key formats:
 
 func (b *BadgerHistoryStore) snapshotKey(metricType string, timestamp time.Time) string {
@@ -123,71 +126,73 @@ func (b *BadgerHistoryStore) GetLatestSnapshot(metricType string) (*MetricSnapsh
 	return &snapshot, nil
 }
 
-// AggregateHourlyMetrics aggregates old snapshots into hourly summaries.
+// AggregateHourlyMetrics averages the snapshots older than a week into one
+// aggregate per hour, and removes them. Only whole hours are: the hour a week
+// ago is left until all of it is older.
 func (b *BadgerHistoryStore) AggregateHourlyMetrics() error {
-	cutoffTime := time.Now().Add(-7 * 24 * time.Hour)
-	types := []string{"system", "storage", "s3", "performance"}
+	cutoff := time.Now().Add(-7 * 24 * time.Hour).Truncate(time.Hour)
 	ctx := context.Background()
-
-	for _, metricType := range types {
-		// Pass 1: collect old snapshots grouped by hour
-		hourlyData := make(map[int64][]MetricSnapshot)
-
-		err := b.kvStore.RawScan(ctx, b.snapshotPrefix(metricType), "", func(_ string, val []byte) bool {
-			var snapshot MetricSnapshot
-			if err := json.Unmarshal(val, &snapshot); err != nil {
-				logrus.WithError(err).Error("Failed to unmarshal snapshot")
-				return true
-			}
-			if snapshot.Timestamp.After(cutoffTime) {
-				return true
-			}
-			hourTimestamp := snapshot.Timestamp.Truncate(time.Hour).Unix()
-			hourlyData[hourTimestamp] = append(hourlyData[hourTimestamp], snapshot)
-			return true
-		})
+	for _, metricType := range metricTypes {
+		hours, err := b.snapshotsByHour(ctx, metricType, cutoff)
 		if err != nil {
 			logrus.WithError(err).Errorf("Failed to read snapshots for aggregation: %s", metricType)
 			continue
 		}
-
-		if len(hourlyData) == 0 {
+		if len(hours) == 0 {
 			continue
 		}
-
-		// Pass 2: build batch (save aggregates + delete old snapshots)
-		sets := make(map[string][]byte)
+		sets := make(map[string][]byte, len(hours))
 		var deletes []string
-
-		for hourTimestamp, snapshots := range hourlyData {
-			if len(snapshots) == 0 {
-				continue
-			}
-			dataPoints := make([]map[string]interface{}, len(snapshots))
-			for i, s := range snapshots {
-				dataPoints[i] = s.Data
-			}
-			aggregate := MetricSnapshot{
-				Timestamp: time.Unix(hourTimestamp, 0),
+		for hour, snapshots := range hours {
+			aggregate, err := json.Marshal(MetricSnapshot{
+				Timestamp: time.Unix(hour, 0),
 				Type:      metricType,
-				Data:      b.aggregateDataPoints(dataPoints),
-			}
-			aggregateJSON, err := json.Marshal(aggregate)
+				Data:      b.aggregateDataPoints(snapshots.data),
+			})
 			if err != nil {
 				logrus.WithError(err).Error("Failed to marshal aggregate")
 				continue
 			}
-			sets[b.aggregateKey(metricType, time.Unix(hourTimestamp, 0))] = aggregateJSON
-			for _, snapshot := range snapshots {
-				deletes = append(deletes, b.snapshotKey(metricType, snapshot.Timestamp))
-			}
+			sets[b.aggregateKey(metricType, time.Unix(hour, 0))] = aggregate
+			deletes = append(deletes, snapshots.keys...)
 		}
-
 		if err := b.kvStore.RawBatch(ctx, sets, deletes); err != nil {
 			logrus.WithError(err).Error("Failed to save aggregates")
 		}
 	}
 	return nil
+}
+
+// hourOfSnapshots is the data of the snapshots taken in one hour, and their
+// keys.
+type hourOfSnapshots struct {
+	data []map[string]interface{}
+	keys []string
+}
+
+// snapshotsByHour groups the snapshots of metricType taken before cutoff by
+// the hour they were taken in.
+func (b *BadgerHistoryStore) snapshotsByHour(ctx context.Context, metricType string, cutoff time.Time) (map[int64]*hourOfSnapshots, error) {
+	hours := make(map[int64]*hourOfSnapshots)
+	end := b.snapshotKey(metricType, cutoff)
+	err := b.kvStore.RawScan(ctx, b.snapshotPrefix(metricType), "", func(key string, val []byte) bool {
+		if key >= end {
+			return false
+		}
+		var snapshot MetricSnapshot
+		if err := json.Unmarshal(val, &snapshot); err != nil {
+			logrus.WithError(err).Error("Failed to unmarshal snapshot")
+			return true
+		}
+		hour := snapshot.Timestamp.Truncate(time.Hour).Unix()
+		if hours[hour] == nil {
+			hours[hour] = &hourOfSnapshots{}
+		}
+		hours[hour].data = append(hours[hour].data, snapshot.Data)
+		hours[hour].keys = append(hours[hour].keys, key)
+		return true
+	})
+	return hours, err
 }
 
 // aggregateDataPoints computes averages of numeric fields across data points.
@@ -253,10 +258,9 @@ func (b *BadgerHistoryStore) GetAggregatedSnapshots(metricType string, start, en
 // CleanupOldMetrics removes metrics older than the retention period.
 func (b *BadgerHistoryStore) CleanupOldMetrics() error {
 	cutoffTime := time.Now().Add(-time.Duration(b.retentionDays) * 24 * time.Hour)
-	types := []string{"system", "storage", "s3", "performance"}
 	ctx := context.Background()
 
-	for _, metricType := range types {
+	for _, metricType := range metricTypes {
 		// Collect snapshot keys older than cutoff
 		cutoffKey := b.snapshotKey(metricType, cutoffTime)
 		var snapDeletes []string
@@ -333,14 +337,13 @@ func (b *BadgerHistoryStore) Close() error { return nil }
 // GetStats returns statistics about the stored metrics history.
 func (b *BadgerHistoryStore) GetStats() (map[string]interface{}, error) {
 	ctx := context.Background()
-	types := []string{"system", "storage", "s3", "performance"}
 
 	totalSnapshots := 0
 	totalAggregates := 0
 	var oldestSnapshot time.Time
 	var newestSnapshot time.Time
 
-	for _, metricType := range types {
+	for _, metricType := range metricTypes {
 		prefix := b.snapshotPrefix(metricType)
 		_ = b.kvStore.RawScan(ctx, prefix, "", func(key string, _ []byte) bool {
 			totalSnapshots++

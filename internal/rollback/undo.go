@@ -290,26 +290,10 @@ func etagsDisagree(committed, retained string) bool {
 	}
 	committed = strings.Trim(committed, "\"")
 	retained = strings.Trim(retained, "\"")
-	if isMultipartETag(committed) != isMultipartETag(retained) {
+	if metadata.IsMultipartETag(committed) != metadata.IsMultipartETag(retained) {
 		return false
 	}
 	return !strings.EqualFold(committed, retained)
-}
-
-// isMultipartETag reports the "<md5>-<parts>" shape S3 gives an object
-// assembled from parts. Only a trailing "-<digits>" counts: an ETag may carry
-// hyphens for other reasons.
-func isMultipartETag(etag string) bool {
-	dash := strings.LastIndex(etag, "-")
-	if dash <= 0 || dash == len(etag)-1 {
-		return false
-	}
-	for _, r := range etag[dash+1:] {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // sweepUnidentifiedCopies removes retained copies that have no manifest. The

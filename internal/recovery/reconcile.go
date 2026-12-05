@@ -170,26 +170,10 @@ func etagsDisagree(entryETag, sidecarETag string) bool {
 	}
 	entryETag = strings.Trim(entryETag, "\"")
 	sidecarETag = strings.Trim(sidecarETag, "\"")
-	if isMultipartETag(entryETag) != isMultipartETag(sidecarETag) {
+	if metadata.IsMultipartETag(entryETag) != metadata.IsMultipartETag(sidecarETag) {
 		return false
 	}
 	return !strings.EqualFold(entryETag, sidecarETag)
-}
-
-// isMultipartETag reports the "<md5>-<parts>" shape S3 gives an object
-// assembled from parts. Only a trailing "-<digits>" counts: an ETag may carry
-// hyphens for other reasons.
-func isMultipartETag(etag string) bool {
-	dash := strings.LastIndex(etag, "-")
-	if dash <= 0 || dash == len(etag)-1 {
-		return false
-	}
-	for _, r := range etag[dash+1:] {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // reconcileBucket walks one bucket root in the disk→store direction only.

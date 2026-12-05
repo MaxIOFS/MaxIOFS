@@ -142,6 +142,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A node joined to a cluster at an IPv6 address had its addresses written without brackets, and the other nodes could not reach it.
 - A temporary credential's request to a bucket subresource with a value, such as `?policy=1`, was checked against its session as a bucket listing.
 - A temporary credential asked for without a duration was refused when the server or the role allowed less than an hour: it now lasts the most they allow.
+- Running `maxiofs migrate-layout` again after it stopped could keep an object copied in part and remove the original: the object is moved again from the original.
+- The hourly averages of metrics older than a week covered only part of each hour.
+- In a cluster, a console session signed in through an identity provider could end after the encryption secret changed: a node could keep its provider token from before the change.
+- A replication destination at `::`, or at a name resolving to it, reached the server itself: it is refused as `127.0.0.1` is.
+- A replication rule with a destination secret key under 8 characters could not be read once saved, and the rules of its tenant could no longer be listed.
+- A replication rule to a destination the server may not reach was answered as a server error, without the reason: it is refused with `400` and the reason.
+- A browser that opened the S3 port at an IPv6 address was sent to an address without brackets instead of the console.
 
 ## [1.11.0] - 2026-11-22
 

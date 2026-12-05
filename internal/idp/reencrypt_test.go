@@ -77,6 +77,17 @@ func TestReencryptRewritesTheProviderSecrets(t *testing.T) {
 		return names
 	}
 
+	// A field this release does not know, as a newer node writes it.
+	_, err := store.db.ExecContext(ctx, `UPDATE identity_providers SET config = json_set(config, '$.future', 1) WHERE id = 'theirs'`)
+	require.NoError(t, err)
+	stored := func(id string) string {
+		t.Helper()
+		var config string
+		require.NoError(t, store.db.QueryRowContext(ctx, `SELECT config FROM identity_providers WHERE id = ?`, id).Scan(&config))
+		return config
+	}
+	untouched := stored("theirs")
+
 	before := config("mine").LDAP.BindPassword
 	assert.ElementsMatch(t, []string{"identity provider theirs (OAuth client secret)", "identity provider lost (LDAP bind password)"},
 		run("old", "old"))
@@ -91,6 +102,7 @@ func TestReencryptRewritesTheProviderSecrets(t *testing.T) {
 	assert.Equal(t, "ldap.example.com", mine.LDAP.Host, "the rest of the configuration is kept")
 	assert.Equal(t, "cn=readonly,dc=example,dc=com", mine.LDAP.BindDN)
 	assert.Equal(t, theirs, config("theirs").OAuth2.ClientSecret)
+	assert.Equal(t, untouched, stored("theirs"), "a provider whose secrets stay is left as stored")
 	assert.Equal(t, lost, config("lost").LDAP.BindPassword, "what no secret decrypts is left as it is")
 	assert.Empty(t, config("none").LDAP.BindPassword)
 
@@ -98,5 +110,7 @@ func TestReencryptRewritesTheProviderSecrets(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback() //nolint:errcheck
 	_, err = ReencryptSecrets(ctx, tx, "", "new")
+	assert.Error(t, err)
+	_, err = ReencryptSecrets(ctx, tx, "old", "")
 	assert.Error(t, err)
 }

@@ -936,7 +936,7 @@ func classifyDivergence(local *object.Object, peer *ChecksumEntry, deletedAt int
 		return divPeerMissing, actPushToPeer
 	}
 
-	multipart := isMultipartETag(local.ETag) || isMultipartETag(peer.ETag)
+	multipart := metadata.IsMultipartETag(local.ETag) || metadata.IsMultipartETag(peer.ETag)
 
 	if multipart {
 		// Existence + size + ~1s mtime tolerance.
@@ -970,16 +970,6 @@ func lwwClassify(local *object.Object, peer *ChecksumEntry) (divergenceKind, rec
 // cannot be told apart.
 func compareWrites(aSec, aWritten, bSec, bWritten int64) int {
 	return object.CompareWrites(aSec, aWritten, bSec, bWritten)
-}
-
-func isMultipartETag(etag string) bool {
-	// Multipart S3 ETags have the form "<md5>-<N>" with N >= 1.
-	idx := strings.LastIndex(etag, "-")
-	if idx <= 0 || idx == len(etag)-1 {
-		return false
-	}
-	_, err := strconv.Atoi(etag[idx+1:])
-	return err == nil
 }
 
 func abs64(x int64) int64 {

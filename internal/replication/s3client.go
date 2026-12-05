@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/maxiofs/maxiofs/internal/ssrf"
 	"github.com/maxiofs/maxiofs/internal/transfer"
 	"github.com/sirupsen/logrus"
 )
@@ -38,53 +39,17 @@ func validateReplicationEndpoint(rawURL string, allowInternal bool) error {
 	// Static check on the hostname as supplied (catches literal IPs and obvious names).
 	host := u.Hostname()
 	if ip := net.ParseIP(host); ip != nil {
-		if isBlockedIP(ip) {
+		if ssrf.Blocked(ip) {
 			return fmt.Errorf("replication destination endpoint resolves to a private/internal address: %s", host)
 		}
 	}
 	return nil
 }
 
-// ssrfBlockingDialer returns a DialContext function that resolves hostnames before
-// connecting and rejects any IP in loopback, private, link-local, or unspecified ranges.
+// ssrfBlockingReplicationDialer dials only a replication endpoint none of
+// whose addresses is private or internal.
 func ssrfBlockingReplicationDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid replication address %q: %w", addr, err)
-		}
-		ips, err := net.DefaultResolver.LookupHost(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve replication host %q: %w", host, err)
-		}
-		for _, ipStr := range ips {
-			ip := net.ParseIP(ipStr)
-			if isBlockedIP(ip) {
-				return nil, fmt.Errorf("replication endpoint resolves to a private/internal address: %s", ipStr)
-			}
-		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0], port))
-	}
-}
-
-// isBlockedIP returns true if ip falls within loopback, unspecified, link-local, private,
-// or cloud-metadata ranges that must never be reachable from user-supplied endpoints.
-func isBlockedIP(ip net.IP) bool {
-	privateRanges := []string{
-		"127.0.0.0/8", "::1/128",
-		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
-		"fc00::/7", "fe80::/10",
-		"169.254.0.0/16", // AWS/GCP metadata
-		"0.0.0.0/8",
-	}
-	for _, cidr := range privateRanges {
-		_, network, _ := net.ParseCIDR(cidr)
-		if network != nil && network.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	return ssrf.DialContext(&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second})
 }
 
 // S3Client is an interface for S3 operations (for testing)
@@ -156,18 +121,13 @@ func (c *S3RemoteClient) PutObject(ctx context.Context, bucket, key string, data
 		"size":     size,
 	}).Debug("Uploading object to remote S3")
 
-	awsMetadata := make(map[string]string)
-	for k, v := range metadata {
-		awsMetadata[k] = v
-	}
-
 	input := &s3.PutObjectInput{
 		Bucket:        aws.String(bucket),
 		Key:           aws.String(key),
 		Body:          data,
 		ContentLength: aws.Int64(size),
 		ContentType:   aws.String(contentType),
-		Metadata:      awsMetadata,
+		Metadata:      metadata,
 	}
 
 	_, err := c.client.PutObject(ctx, input)

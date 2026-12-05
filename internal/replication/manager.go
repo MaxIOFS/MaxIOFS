@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -13,6 +14,10 @@ import (
 	"github.com/sirupsen/logrus"
 	_ "modernc.org/sqlite"
 )
+
+// ErrInvalidEndpoint refuses a rule whose destination is not an http or https
+// URL, or is one the server may not reach.
+var ErrInvalidEndpoint = errors.New("invalid destination endpoint")
 
 // Manager handles replication operations
 type Manager struct {
@@ -183,7 +188,7 @@ func (m *Manager) Stop() {
 // CreateRule creates a new replication rule
 func (m *Manager) CreateRule(ctx context.Context, rule *ReplicationRule) error {
 	if err := validateReplicationEndpoint(rule.DestinationEndpoint, m.config.AllowInternalEndpoints); err != nil {
-		return fmt.Errorf("invalid destination endpoint: %w", err)
+		return fmt.Errorf("%w: %v", ErrInvalidEndpoint, err)
 	}
 
 	if rule.ID == "" {
@@ -312,7 +317,7 @@ func (m *Manager) GetRulesForBucket(ctx context.Context, bucketName string) ([]*
 // UpdateRule updates an existing replication rule
 func (m *Manager) UpdateRule(ctx context.Context, rule *ReplicationRule) error {
 	if err := validateReplicationEndpoint(rule.DestinationEndpoint, m.config.AllowInternalEndpoints); err != nil {
-		return fmt.Errorf("invalid destination endpoint: %w", err)
+		return fmt.Errorf("%w: %v", ErrInvalidEndpoint, err)
 	}
 
 	rule.UpdatedAt = time.Now()

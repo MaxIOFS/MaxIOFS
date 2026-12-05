@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -373,28 +374,19 @@ func (h *Handler) effectiveConsoleRedirectURL(r *http.Request) string {
 }
 
 // fallbackConsoleURLFromRequest builds a redirect URL for direct (non-proxy) access:
-// same host as the incoming request, but on the console listen port.
+// same host as the incoming request, but on the console listen port, 8081
+// when it names none.
 func (h *Handler) fallbackConsoleURLFromRequest(r *http.Request) string {
 	proto := "http"
 	if r.TLS != nil {
 		proto = "https"
 	}
-
-	// Extract just the hostname (strip any port from the Host header).
-	hostname := r.Host
-	if host, _, err := net.SplitHostPort(r.Host); err == nil {
-		hostname = host
+	port := (&url.URL{Host: h.consoleListen}).Port()
+	if port == "" {
+		port = "8081"
 	}
-
-	// Derive the console port from consoleListen (e.g. ":8081" → "8081").
-	consolePort := "8081"
-	if h.consoleListen != "" {
-		if _, p, err := net.SplitHostPort(h.consoleListen); err == nil && p != "" {
-			consolePort = p
-		}
-	}
-
-	return proto + "://" + hostname + ":" + consolePort + "/"
+	host := (&url.URL{Host: r.Host}).Hostname()
+	return proto + "://" + net.JoinHostPort(host, port) + "/"
 }
 
 // isS3Client detects whether the request is from an S3 client (CLI, SDK, GUI) vs browser/curl.

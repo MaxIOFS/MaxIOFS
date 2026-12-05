@@ -167,26 +167,6 @@ func TestClassifyDivergence_Multipart_MtimeDiffersBeyondTolerance_LWW(t *testing
 	assert.Equal(t, actPullFromPeer, act)
 }
 
-// ── isMultipartETag ───────────────────────────────────────────────────────────
-
-func TestIsMultipartETag(t *testing.T) {
-	cases := []struct {
-		etag     string
-		expected bool
-	}{
-		{"abc-5", true},
-		{"deadbeef-100", true},
-		{"abc", false},
-		{"abc-", false},
-		{"-5", false},
-		{"abc-foo", false},
-		{"", false},
-	}
-	for _, c := range cases {
-		assert.Equal(t, c.expected, isMultipartETag(c.etag), "etag=%q", c.etag)
-	}
-}
-
 // ── Checkpoint persistence ────────────────────────────────────────────────────
 
 func TestScrubCheckpoint_SaveAndLoad(t *testing.T) {

@@ -367,55 +367,12 @@ type outputWithFilter struct {
 	filterLevel string
 }
 
-// targetConfigChanged checks if a target config has changed in a way that requires reconnection
+// targetConfigChanged reports whether new configures the target's output
+// differently from old: its ID, name, state and times do not count.
 func targetConfigChanged(old, new *TargetConfig) bool {
-	if old.Type != new.Type {
-		return true
+	a, b := *old, *new
+	for _, c := range []*TargetConfig{&a, &b} {
+		c.ID, c.Name, c.Enabled, c.CreatedAt, c.UpdatedAt = "", "", false, time.Time{}, time.Time{}
 	}
-	if old.Protocol != new.Protocol {
-		return true
-	}
-	if old.Host != new.Host {
-		return true
-	}
-	if old.Port != new.Port {
-		return true
-	}
-	if old.Tag != new.Tag {
-		return true
-	}
-	if old.Format != new.Format {
-		return true
-	}
-	if old.TLSEnabled != new.TLSEnabled {
-		return true
-	}
-	if old.TLSCert != new.TLSCert {
-		return true
-	}
-	if old.TLSKey != new.TLSKey {
-		return true
-	}
-	if old.TLSCA != new.TLSCA {
-		return true
-	}
-	if old.TLSSkipVerify != new.TLSSkipVerify {
-		return true
-	}
-	if old.FilterLevel != new.FilterLevel {
-		return true
-	}
-	if old.URL != new.URL {
-		return true
-	}
-	if old.AuthToken != new.AuthToken {
-		return true
-	}
-	if old.BatchSize != new.BatchSize {
-		return true
-	}
-	if old.FlushInterval != new.FlushInterval {
-		return true
-	}
-	return false
+	return a != b
 }

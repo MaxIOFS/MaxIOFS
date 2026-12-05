@@ -145,59 +145,84 @@ func v1Path(ref storage.ObjectRef) string {
 // movePair puts one object and its sidecar in their new place and only then
 // removes the old pair. Returns false when the object was already migrated.
 func movePair(oldFull, newFull string, ref storage.ObjectRef, dryRun bool) (bool, int64, error) {
-	oldInfo, err := os.Stat(oldFull)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, 0, nil
-		}
+	oldInfo, err := objectAt(oldFull)
+	if oldInfo == nil || err != nil {
 		return false, 0, err
 	}
-	if oldInfo.IsDir() {
-		return false, 0, fmt.Errorf("a directory occupies the path of the object")
+	if moved, err := finishMove(oldFull, newFull, dryRun); moved || err != nil {
+		return false, 0, err
 	}
-
-	if _, err := os.Stat(newFull); err == nil {
-		if !dryRun {
-			return false, 0, removeOldPair(oldFull)
-		}
-		return false, 0, nil
-	}
-
 	sidecar, err := sidecarFor(oldFull, ref)
 	if err != nil {
 		return false, 0, err
 	}
-
 	if dryRun {
 		return true, oldInfo.Size(), nil
 	}
-
-	if err := os.MkdirAll(filepath.Dir(newFull), 0750); err != nil {
+	if err := placeObject(oldFull, newFull, oldInfo.Size(), sidecar); err != nil {
 		return false, 0, err
 	}
-
-	linked := true
-	if err := os.Link(oldFull, newFull); err != nil {
-		linked = false
-		if copyErr := copyFile(oldFull, newFull); copyErr != nil {
-			return false, 0, copyErr
-		}
-	}
-
-	if err := verifyMoved(oldFull, newFull, oldInfo.Size(), linked); err != nil {
-		os.Remove(newFull) //nolint:errcheck
-		return false, 0, err
-	}
-
-	if err := writeSidecar(newFull+sidecarSuffix, sidecar); err != nil {
-		os.Remove(newFull) //nolint:errcheck
-		return false, 0, err
-	}
-
 	if err := removeOldPair(oldFull); err != nil {
 		return false, 0, err
 	}
 	return true, oldInfo.Size(), nil
+}
+
+// objectAt is the object file at full, nil when there is none.
+func objectAt(full string) (os.FileInfo, error) {
+	info, err := os.Stat(full)
+	switch {
+	case os.IsNotExist(err):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case info.IsDir():
+		return nil, fmt.Errorf("a directory occupies the path of the object")
+	}
+	return info, nil
+}
+
+// finishMove reports whether the object is already moved: its sidecar, written
+// last, is in the new place. A move stopped then has only the old pair left to
+// remove, which a dry run leaves.
+func finishMove(oldFull, newFull string, dryRun bool) (bool, error) {
+	_, err := os.Stat(newFull + sidecarSuffix)
+	switch {
+	case os.IsNotExist(err):
+		return false, nil
+	case err != nil:
+		return false, err
+	case dryRun:
+		return true, nil
+	}
+	return true, removeOldPair(oldFull)
+}
+
+// placeObject puts at newFull a link to oldFull, or a copy of it, and the
+// sidecar next to it. What a stopped move left there goes first: copying over
+// a link to the original would empty the original.
+func placeObject(oldFull, newFull string, size int64, sidecar map[string]string) error {
+	if err := os.MkdirAll(filepath.Dir(newFull), 0750); err != nil {
+		return err
+	}
+	if err := os.Remove(newFull); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	linked := os.Link(oldFull, newFull) == nil
+	var err error
+	if !linked {
+		err = copyFile(oldFull, newFull)
+	}
+	if err == nil {
+		err = verifyMoved(oldFull, newFull, size, linked)
+	}
+	if err == nil {
+		err = writeSidecar(newFull+sidecarSuffix, sidecar)
+	}
+	if err != nil {
+		os.Remove(newFull) //nolint:errcheck
+	}
+	return err
 }
 
 // verifyMoved confirms the replacement before the original is removed. A hard

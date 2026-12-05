@@ -261,15 +261,6 @@ func NewManagerWithStore(cfg config.MetricsConfig, dataDir string, metadataStore
 				logrus.WithError(err).Warn("Failed to restore persisted counters, starting fresh")
 			}
 		}
-	} else if dataDir != "" {
-		// Fallback to SQLite for backward compatibility
-		historyStore, err := NewHistoryStore(dataDir, 365)
-		if err != nil {
-			logrus.WithError(err).Warn("Failed to initialize SQLite metrics history store")
-		} else {
-			manager.historyStore = historyStore
-			logrus.Warn("Metrics history store using SQLite (deprecated, switch to metadata RawKV backend)")
-		}
 	}
 
 	manager.initializeMetrics()

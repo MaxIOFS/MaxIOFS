@@ -1,7 +1,6 @@
 package bucket
 
 import (
-	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,10 +17,6 @@ func TestANotificationEndpointIsCheckedWhereItIsSet(t *testing.T) {
 		"http://169.254.169.254/latest", "http://0.0.0.0/", "http://[::1]/", "http://[fd00::1]/", "http://[fe80::1]/"} {
 		assert.Error(t, ValidateNotificationEndpoint(refused), refused)
 	}
-	assert.False(t, BlockedNotificationIP(net.ParseIP("172.32.0.1")), "outside 172.16/12")
-	assert.True(t, BlockedNotificationIP(net.ParseIP("100.100.100.200")), "shared address space: overlays, some clouds' metadata")
-	assert.False(t, BlockedNotificationIP(net.ParseIP("100.128.0.1")), "the address after 100.64/10")
-	assert.False(t, BlockedNotificationIP(net.ParseIP("100.63.255.255")), "the address before it")
 }
 
 // What S3 does not carry, a target's state and headers, stays with its ID

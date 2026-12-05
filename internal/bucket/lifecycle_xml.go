@@ -168,94 +168,151 @@ func WithStoredRules(sent, stored *LifecycleConfig) (*LifecycleConfig, error) {
 
 func lifecycleRuleFromXML(x *LifecycleRuleXML) (LifecycleRule, error) {
 	rule := LifecycleRule{ID: x.ID, Status: x.Status}
-	if len(x.ID) > maxLifecycleRuleID {
-		return rule, refuse(lifecycleInvalid, "ID length should not exceed allowed limit of %d", maxLifecycleRuleID)
-	}
-	if x.Status != "Enabled" && x.Status != "Disabled" {
-		return rule, refuse(lifecycleMalformed, "The status of a rule is Enabled or Disabled")
+	if err := checkRuleHead(x); err != nil {
+		return rule, err
 	}
 	filter, err := lifecycleFilterFromXML(x)
 	if err != nil {
 		return rule, err
 	}
 	rule.Filter = filter
+	if rule.Expiration, rule.Transitions, err = currentActionsFromXML(x, len(filter.Tags) > 0); err != nil {
+		return rule, err
+	}
+	if rule.NoncurrentVersionExpiration, err = noncurrentExpirationFromXML(x.NoncurrentVersionExpiration); err != nil {
+		return rule, err
+	}
+	if rule.NoncurrentVersionTransitions, err = noncurrentTransitionsFromXML(x.NoncurrentVersionTransitions); err != nil {
+		return rule, err
+	}
+	if rule.AbortIncompleteMultipartUpload, err = abortFromXML(x.AbortIncompleteMultipartUpload, filter); err != nil {
+		return rule, err
+	}
+	if !rule.hasAction() {
+		return rule, refuse(lifecycleInvalid, "At least one action needs to be specified in a rule")
+	}
+	return rule, nil
+}
 
-	// The rule's actions are timed by days or by dates, not both.
-	var byDays, byDate bool
-	if e := x.Expiration; e != nil {
-		exp, err := lifecycleExpirationFromXML(e, len(filter.Tags) > 0)
-		if err != nil {
-			return rule, err
-		}
-		rule.Expiration = exp
-		if exp != nil {
-			byDays, byDate = exp.Days != nil, exp.Date != nil
+// checkRuleHead checks a rule's ID and status.
+func checkRuleHead(x *LifecycleRuleXML) error {
+	if len(x.ID) > maxLifecycleRuleID {
+		return refuse(lifecycleInvalid, "ID length should not exceed allowed limit of %d", maxLifecycleRuleID)
+	}
+	if x.Status != "Enabled" && x.Status != "Disabled" {
+		return refuse(lifecycleMalformed, "The status of a rule is Enabled or Disabled")
+	}
+	return nil
+}
+
+func (r *LifecycleRule) hasAction() bool {
+	return r.Expiration != nil || len(r.Transitions) > 0 || r.NoncurrentVersionExpiration != nil ||
+		len(r.NoncurrentVersionTransitions) > 0 || r.AbortIncompleteMultipartUpload != nil
+}
+
+// currentActionsFromXML is the expiration and the transitions of the current
+// versions a rule sets, timed by days or by dates, not both.
+func currentActionsFromXML(x *LifecycleRuleXML, tagged bool) (*LifecycleExpiration, []LifecycleTransition, error) {
+	var expiration *LifecycleExpiration
+	if x.Expiration != nil {
+		var err error
+		if expiration, err = lifecycleExpirationFromXML(x.Expiration, tagged); err != nil {
+			return nil, nil, err
 		}
 	}
-	classes := make(map[string]bool, len(x.Transitions))
-	for _, t := range x.Transitions {
+	transitions, err := transitionsFromXML(x.Transitions)
+	if err != nil {
+		return nil, nil, err
+	}
+	if timedByDaysAndDates(expiration, transitions) {
+		return nil, nil, refuse(lifecycleInvalidRequest, "Found mixed 'Date' and 'Days' based Expiration and Transition actions in lifecycle rule")
+	}
+	return expiration, transitions, nil
+}
+
+func transitionsFromXML(ts []LifecycleTransitionXML) ([]LifecycleTransition, error) {
+	var transitions []LifecycleTransition
+	classes := make(map[string]bool, len(ts))
+	for _, t := range ts {
 		transition, err := lifecycleTransitionFromXML(t)
 		if err != nil {
-			return rule, err
+			return nil, err
 		}
 		if classes[transition.StorageClass] {
-			return rule, refuse(lifecycleInvalid, "'StorageClass' must be different for 'Transition' actions in same 'Rule'")
+			return nil, refuse(lifecycleInvalid, "'StorageClass' must be different for 'Transition' actions in same 'Rule'")
 		}
 		classes[transition.StorageClass] = true
-		byDays = byDays || transition.Days != nil
-		byDate = byDate || transition.Date != nil
-		rule.Transitions = append(rule.Transitions, transition)
+		transitions = append(transitions, transition)
 	}
-	if byDays && byDate {
-		return rule, refuse(lifecycleInvalidRequest, "Found mixed 'Date' and 'Days' based Expiration and Transition actions in lifecycle rule")
+	return transitions, nil
+}
+
+// timedByDaysAndDates reports whether an expiration and transitions mix
+// actions timed by days with actions timed by dates.
+func timedByDaysAndDates(expiration *LifecycleExpiration, transitions []LifecycleTransition) bool {
+	var byDays, byDate bool
+	if expiration != nil {
+		byDays, byDate = expiration.Days != nil, expiration.Date != nil
 	}
-	if n := x.NoncurrentVersionExpiration; n != nil {
-		if n.NoncurrentDays <= 0 {
-			return rule, refuse(lifecycleInvalid, "'NoncurrentDays' for NoncurrentVersionExpiration action must be a positive integer")
-		}
-		if err := checkNewerNoncurrent(n.NewerNoncurrentVersions); err != nil {
-			return rule, err
-		}
-		rule.NoncurrentVersionExpiration = &NoncurrentVersionExpiration{
-			NoncurrentDays:          n.NoncurrentDays,
-			NewerNoncurrentVersions: n.NewerNoncurrentVersions,
-		}
+	for _, t := range transitions {
+		byDays = byDays || t.Days != nil
+		byDate = byDate || t.Date != nil
 	}
-	clear(classes)
-	for _, t := range x.NoncurrentVersionTransitions {
+	return byDays && byDate
+}
+
+func noncurrentExpirationFromXML(n *NoncurrentVersionExpirationXML) (*NoncurrentVersionExpiration, error) {
+	if n == nil {
+		return nil, nil
+	}
+	if n.NoncurrentDays <= 0 {
+		return nil, refuse(lifecycleInvalid, "'NoncurrentDays' for NoncurrentVersionExpiration action must be a positive integer")
+	}
+	if err := checkNewerNoncurrent(n.NewerNoncurrentVersions); err != nil {
+		return nil, err
+	}
+	return &NoncurrentVersionExpiration{NoncurrentDays: n.NoncurrentDays, NewerNoncurrentVersions: n.NewerNoncurrentVersions}, nil
+}
+
+func noncurrentTransitionsFromXML(ts []NoncurrentVersionTransitionXML) ([]NoncurrentVersionTransition, error) {
+	var transitions []NoncurrentVersionTransition
+	classes := make(map[string]bool, len(ts))
+	for _, t := range ts {
 		if !storageclass.Transitional(t.StorageClass) {
-			return rule, refuse(lifecycleInvalidClass, "The storage class you specified is not valid: %q", t.StorageClass)
+			return nil, refuse(lifecycleInvalidClass, "The storage class you specified is not valid: %q", t.StorageClass)
 		}
 		if t.NoncurrentDays < 0 {
-			return rule, refuse(lifecycleInvalid, "'NoncurrentDays' for NoncurrentVersionTransition action must be a nonnegative integer")
+			return nil, refuse(lifecycleInvalid, "'NoncurrentDays' for NoncurrentVersionTransition action must be a nonnegative integer")
 		}
 		if err := checkNewerNoncurrent(t.NewerNoncurrentVersions); err != nil {
-			return rule, err
+			return nil, err
 		}
 		if classes[t.StorageClass] {
-			return rule, refuse(lifecycleInvalid, "'StorageClass' must be different for 'NoncurrentVersionTransition' actions in same 'Rule'")
+			return nil, refuse(lifecycleInvalid, "'StorageClass' must be different for 'NoncurrentVersionTransition' actions in same 'Rule'")
 		}
 		classes[t.StorageClass] = true
-		rule.NoncurrentVersionTransitions = append(rule.NoncurrentVersionTransitions, NoncurrentVersionTransition{
+		transitions = append(transitions, NoncurrentVersionTransition{
 			NoncurrentDays:          t.NoncurrentDays,
 			NewerNoncurrentVersions: t.NewerNoncurrentVersions,
 			StorageClass:            t.StorageClass,
 		})
 	}
-	if a := x.AbortIncompleteMultipartUpload; a != nil {
-		if a.DaysAfterInitiation <= 0 {
-			return rule, refuse(lifecycleInvalid, "'DaysAfterInitiation' for AbortIncompleteMultipartUpload action must be a positive integer")
-		}
-		if len(filter.Tags) > 0 || filter.ObjectSizeGreaterThan != nil || filter.ObjectSizeLessThan != nil {
-			return rule, refuse(lifecycleInvalid, "AbortIncompleteMultipartUpload cannot be specified with tags or object sizes")
-		}
-		rule.AbortIncompleteMultipartUpload = &LifecycleAbortIncompleteMultipartUpload{DaysAfterInitiation: a.DaysAfterInitiation}
+	return transitions, nil
+}
+
+// abortFromXML is the abort of incomplete uploads a rule sets, which a rule
+// that filters by tags or sizes cannot.
+func abortFromXML(a *AbortIncompleteMultipartUploadXML, filter LifecycleFilter) (*LifecycleAbortIncompleteMultipartUpload, error) {
+	if a == nil {
+		return nil, nil
 	}
-	if rule.Expiration == nil && len(rule.Transitions) == 0 && rule.NoncurrentVersionExpiration == nil &&
-		len(rule.NoncurrentVersionTransitions) == 0 && rule.AbortIncompleteMultipartUpload == nil {
-		return rule, refuse(lifecycleInvalid, "At least one action needs to be specified in a rule")
+	if a.DaysAfterInitiation <= 0 {
+		return nil, refuse(lifecycleInvalid, "'DaysAfterInitiation' for AbortIncompleteMultipartUpload action must be a positive integer")
 	}
-	return rule, nil
+	if len(filter.Tags) > 0 || filter.ObjectSizeGreaterThan != nil || filter.ObjectSizeLessThan != nil {
+		return nil, refuse(lifecycleInvalid, "AbortIncompleteMultipartUpload cannot be specified with tags or object sizes")
+	}
+	return &LifecycleAbortIncompleteMultipartUpload{DaysAfterInitiation: a.DaysAfterInitiation}, nil
 }
 
 func checkNewerNoncurrent(n int) error {

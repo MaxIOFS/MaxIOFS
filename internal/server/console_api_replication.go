@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -119,6 +120,17 @@ type ReplicationMetricsResponse struct {
 	LastFailure      *string `json:"last_failure,omitempty"`
 }
 
+// writeRuleError answers a rule the manager refused with the reason, and any
+// other failure as the server's.
+func (s *Server) writeRuleError(w http.ResponseWriter, err error, failure string) {
+	logrus.WithError(err).Error(failure)
+	if errors.Is(err, replication.ErrInvalidEndpoint) {
+		s.writeError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.writeError(w, failure, http.StatusInternalServerError)
+}
+
 func (s *Server) handleCreateReplicationRule(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	vars := mux.Vars(r)
@@ -158,8 +170,7 @@ func (s *Server) handleCreateReplicationRule(w http.ResponseWriter, r *http.Requ
 	req.applyTo(rule)
 
 	if err := s.replicationManager.CreateRule(ctx, rule); err != nil {
-		logrus.WithError(err).Error("Failed to create replication rule")
-		s.writeError(w, "Failed to create replication rule", http.StatusInternalServerError)
+		s.writeRuleError(w, err, "Failed to create replication rule")
 		return
 	}
 
@@ -312,8 +323,7 @@ func (s *Server) handleUpdateReplicationRule(w http.ResponseWriter, r *http.Requ
 	req.applyTo(existingRule)
 
 	if err := s.replicationManager.UpdateRule(ctx, existingRule); err != nil {
-		logrus.WithError(err).Error("Failed to update replication rule")
-		s.writeError(w, "Failed to update replication rule", http.StatusInternalServerError)
+		s.writeRuleError(w, err, "Failed to update replication rule")
 		return
 	}
 

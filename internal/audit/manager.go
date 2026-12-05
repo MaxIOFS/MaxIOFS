@@ -48,51 +48,15 @@ func (m *Manager) LogEvent(ctx context.Context, event *AuditEvent) error {
 		m.logger.Warn("Attempted to log nil audit event")
 		return nil
 	}
-
-	// --- Dynamic settings checks ---
-	if m.settingsManager != nil {
-		// Global audit toggle
-		if enabled, err := m.settingsManager.GetBool("audit.enabled"); err == nil && !enabled {
-			return nil
-		}
-
-		// Per-category toggles: S3 object operations vs console/admin operations
-		isS3Op := event.ResourceType == ResourceTypeObject
-		if isS3Op {
-			if log, err := m.settingsManager.GetBool("audit.log_s3_operations"); err == nil && !log {
-				return nil
-			}
-		} else {
-			if log, err := m.settingsManager.GetBool("audit.log_console_operations"); err == nil && !log {
-				return nil
-			}
-		}
+	if !m.audited(event) {
+		return nil
 	}
-
-	// Validate required fields
-	if event.UserID == "" {
-		m.logger.Warn("Audit event missing required UserID field")
+	if missing := missingField(event); missing != "" {
+		m.logger.Warn("Audit event missing required " + missing + " field")
 		return nil
 	}
 
-	if event.EventType == "" {
-		m.logger.Warn("Audit event missing required EventType field")
-		return nil
-	}
-
-	if event.Action == "" {
-		m.logger.Warn("Audit event missing required Action field")
-		return nil
-	}
-
-	if event.Status == "" {
-		m.logger.Warn("Audit event missing required Status field")
-		return nil
-	}
-
-	// Log the event
-	err := m.store.LogEvent(ctx, event)
-	if err != nil {
+	if err := m.store.LogEvent(ctx, event); err != nil {
 		m.logger.WithError(err).WithFields(logrus.Fields{
 			"event_type": event.EventType,
 			"user_id":    event.UserID,
@@ -104,6 +68,43 @@ func (m *Manager) LogEvent(ctx context.Context, event *AuditEvent) error {
 
 	// Emit at Info level with all fields so external logging targets (syslog/HTTP)
 	// receive the full structured audit record via the DispatchHook.
+	m.logger.WithFields(logFields(event)).Info("audit")
+	return nil
+}
+
+// audited reports whether the settings keep event: the audit, and the audit
+// of its kind (S3 object operations or the console's), not turned off.
+func (m *Manager) audited(event *AuditEvent) bool {
+	if m.settingsManager == nil {
+		return true
+	}
+	kind := "audit.log_console_operations"
+	if event.ResourceType == ResourceTypeObject {
+		kind = "audit.log_s3_operations"
+	}
+	for _, key := range []string{"audit.enabled", kind} {
+		if on, err := m.settingsManager.GetBool(key); err == nil && !on {
+			return false
+		}
+	}
+	return true
+}
+
+// missingField names the first field event requires and lacks, or is "".
+func missingField(event *AuditEvent) string {
+	for _, f := range []struct{ name, value string }{
+		{"UserID", event.UserID}, {"EventType", event.EventType}, {"Action", event.Action}, {"Status", event.Status},
+	} {
+		if f.value == "" {
+			return f.name
+		}
+	}
+	return ""
+}
+
+// logFields are the fields of event in the log, its tenant and details when
+// it has them.
+func logFields(event *AuditEvent) logrus.Fields {
 	fields := logrus.Fields{
 		"audit":         true,
 		"event_type":    event.EventType,
@@ -123,9 +124,7 @@ func (m *Manager) LogEvent(ctx context.Context, event *AuditEvent) error {
 	if len(event.Details) > 0 {
 		fields["details"] = event.Details
 	}
-	m.logger.WithFields(fields).Info("audit")
-
-	return nil
+	return fields
 }
 
 // GetLogs retrieves audit logs with filters (for global admin)

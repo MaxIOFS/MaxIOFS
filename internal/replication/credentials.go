@@ -16,8 +16,8 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// ErrDecryptionFailed is returned when a stored credential cannot be decrypted or
-// produces an implausibly short result (indicating a key rotation or data corruption).
+// ErrDecryptionFailed is returned when a stored credential cannot be decrypted:
+// another encryption secret, or corrupt data.
 var ErrDecryptionFailed = errors.New("credential decryption failed")
 
 const credentialEncryptionPrefix = "enc1:"
@@ -103,19 +103,13 @@ func decryptCredential(stored, encryptionKey string) (string, error) {
 	return string(plaintext), nil
 }
 
-// decryptAndValidateCredential wraps decryptCredential with post-decryption sanity checks.
+// decryptAndValidateCredential is decryptCredential, its failure logged. GCM
+// authenticates what it decrypts: a credential decrypted is the one stored,
+// whatever its length.
 func decryptAndValidateCredential(stored, encryptionKey string) (string, error) {
-	isEncrypted := len(stored) >= len(credentialEncryptionPrefix) && stored[:len(credentialEncryptionPrefix)] == credentialEncryptionPrefix
-
 	result, err := decryptCredential(stored, encryptionKey)
 	if err != nil {
 		logrus.WithError(err).Error("Replication credential decryption failed — encryption key may have changed or data is corrupt")
-		return "", ErrDecryptionFailed
-	}
-	if isEncrypted && len(result) < 8 {
-		logrus.WithFields(logrus.Fields{
-			"result_length": len(result),
-		}).Error("Decrypted replication credential is empty or too short — encryption key may have rotated")
 		return "", ErrDecryptionFailed
 	}
 	return result, nil

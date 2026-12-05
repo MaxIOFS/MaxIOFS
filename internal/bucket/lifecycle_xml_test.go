@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,6 +177,7 @@ func TestALifecycleS3WouldNotTakeIsRefused(t *testing.T) {
 	}{
 		{"no rule", `<LifecycleConfiguration></LifecycleConfiguration>`, "MalformedXML"},
 		{"no action", rule(`<Prefix>a/</Prefix>`), "InvalidArgument"},
+		{"an ID too long", `<LifecycleConfiguration><Rule><ID>` + strings.Repeat("i", maxLifecycleRuleID+1) + `</ID><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>`, "InvalidArgument"},
 		{"an unknown status", `<LifecycleConfiguration><Rule><Status>On</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>`, "MalformedXML"},
 		{"two rules of one ID", `<LifecycleConfiguration>` +
 			`<Rule><ID>r</ID><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule>` +
@@ -204,9 +206,12 @@ func TestALifecycleS3WouldNotTakeIsRefused(t *testing.T) {
 		{"noncurrent versions expired at 0 days", rule(`<NoncurrentVersionExpiration><NoncurrentDays>0</NoncurrentDays></NoncurrentVersionExpiration>`), "InvalidArgument"},
 		{"negative noncurrent versions kept", rule(`<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>-1</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), "InvalidArgument"},
 		{"a noncurrent transition to no class", rule(`<NoncurrentVersionTransition><NoncurrentDays>1</NoncurrentDays><StorageClass>STANDARD</StorageClass></NoncurrentVersionTransition>`), "InvalidStorageClass"},
+		{"two noncurrent transitions to one class", rule(`<NoncurrentVersionTransition><NoncurrentDays>1</NoncurrentDays><StorageClass>GLACIER</StorageClass></NoncurrentVersionTransition><NoncurrentVersionTransition><NoncurrentDays>2</NoncurrentDays><StorageClass>GLACIER</StorageClass></NoncurrentVersionTransition>`), "InvalidArgument"},
 		{"a noncurrent transition of negative days", rule(`<NoncurrentVersionTransition><NoncurrentDays>-1</NoncurrentDays><StorageClass>GLACIER</StorageClass></NoncurrentVersionTransition>`), "InvalidArgument"},
 		{"an abort at 0 days", rule(`<AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), "InvalidArgument"},
 		{"an abort by tag", rule(`<Filter><Tag><Key>a</Key><Value>b</Value></Tag></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), "InvalidArgument"},
+		{"an abort above a size", rule(`<Filter><ObjectSizeGreaterThan>10</ObjectSizeGreaterThan></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), "InvalidArgument"},
+		{"an abort below a size", rule(`<Filter><ObjectSizeLessThan>10</ObjectSizeLessThan></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), "InvalidArgument"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := parseLifecycle(t, c.body)
@@ -215,6 +220,26 @@ func TestALifecycleS3WouldNotTakeIsRefused(t *testing.T) {
 			assert.Equal(t, c.code, refused.Code, refused.Message)
 		})
 	}
+}
+
+// The least each action can say is taken, alone in its rule, and so is an ID
+// as long as S3 allows.
+func TestTheLeastARuleCanSayIsTaken(t *testing.T) {
+	rule := func(id, body string) string {
+		return `<LifecycleConfiguration><Rule><ID>` + id + `</ID><Status>Enabled</Status>` + body + `</Rule></LifecycleConfiguration>`
+	}
+	for name, body := range map[string]string{
+		"an expiration at 1 day":               `<Expiration><Days>1</Days></Expiration>`,
+		"a transition at 0 days":               `<Transition><Days>0</Days><StorageClass>GLACIER</StorageClass></Transition>`,
+		"noncurrent versions expired at 1 day": `<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>`,
+		"a noncurrent transition at 0 days":    `<NoncurrentVersionTransition><NoncurrentDays>0</NoncurrentDays><StorageClass>GLACIER</StorageClass></NoncurrentVersionTransition>`,
+		"an abort at 1 day":                    `<AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>`,
+	} {
+		_, err := parseLifecycle(t, rule("r", body))
+		assert.NoError(t, err, name)
+	}
+	_, err := parseLifecycle(t, rule(strings.Repeat("i", maxLifecycleRuleID), `<Expiration><Days>1</Days></Expiration>`))
+	assert.NoError(t, err, "an ID of the longest length")
 }
 
 // The rules sent replace the stored rules of their IDs, in place; the stored

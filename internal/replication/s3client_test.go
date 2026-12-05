@@ -1,7 +1,6 @@
 package replication
 
 import (
-	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -95,65 +94,4 @@ func TestValidateReplicationEndpoint_AllowInternal(t *testing.T) {
 	err := validateReplicationEndpoint("ftp://10.0.0.1:9000", true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "http or https")
-}
-
-// ---------------------------------------------------------------------------
-// isBlockedIP
-// ---------------------------------------------------------------------------
-
-func TestIsBlockedIP_Loopback(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("127.0.0.1")))
-	assert.True(t, isBlockedIP(net.ParseIP("127.255.255.255")))
-}
-
-func TestIsBlockedIP_IPv6Loopback(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("::1")))
-}
-
-func TestIsBlockedIP_PrivateClassA(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("10.0.0.1")))
-	assert.True(t, isBlockedIP(net.ParseIP("10.255.255.255")))
-}
-
-func TestIsBlockedIP_PrivateClassB(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("172.16.0.1")))
-	assert.True(t, isBlockedIP(net.ParseIP("172.31.255.255")))
-}
-
-func TestIsBlockedIP_PrivateClassC(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("192.168.0.1")))
-	assert.True(t, isBlockedIP(net.ParseIP("192.168.255.255")))
-}
-
-func TestIsBlockedIP_LinkLocal_Metadata(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("169.254.0.1")))
-	assert.True(t, isBlockedIP(net.ParseIP("169.254.169.254")))
-}
-
-func TestIsBlockedIP_IPv6_UniqueLocal(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("fc00::1")))
-	assert.True(t, isBlockedIP(net.ParseIP("fd00::1")))
-}
-
-func TestIsBlockedIP_IPv6_LinkLocal(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("fe80::1")))
-}
-
-func TestIsBlockedIP_Unspecified(t *testing.T) {
-	assert.True(t, isBlockedIP(net.ParseIP("0.0.0.0")))
-}
-
-func TestIsBlockedIP_PublicIP(t *testing.T) {
-	assert.False(t, isBlockedIP(net.ParseIP("8.8.8.8")))
-	assert.False(t, isBlockedIP(net.ParseIP("1.1.1.1")))
-	assert.False(t, isBlockedIP(net.ParseIP("52.94.76.1"))) // AWS public
-}
-
-func TestIsBlockedIP_PublicIPv6(t *testing.T) {
-	assert.False(t, isBlockedIP(net.ParseIP("2606:4700:4700::1111"))) // Cloudflare DNS
-}
-
-func TestIsBlockedIP_Nil(t *testing.T) {
-	// nil IP should not panic
-	assert.False(t, isBlockedIP(nil))
 }

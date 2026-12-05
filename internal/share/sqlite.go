@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
-
-	"github.com/sirupsen/logrus"
 )
 
 // SQLiteStore implements Store interface using SQLite
@@ -32,98 +30,9 @@ func NewSQLiteStore(db *sql.DB, key func() string) (Store, error) {
 	return store, nil
 }
 
-// initialize creates the shares table
+// initialize creates the shares table and its indexes.
 func (s *SQLiteStore) initialize() error {
-	// Check if shares table exists and get its structure
-	var tableSql string
-	err := s.db.QueryRow(`
-		SELECT sql FROM sqlite_master 
-		WHERE type='table' AND name='shares'
-	`).Scan(&tableSql)
-
-	// If table exists but doesn't have the correct UNIQUE constraint, we need to migrate
-	needsMigration := err == nil && tableSql != "" &&
-		(tableSql == "" || // Empty means no table
-			!contains(tableSql, "UNIQUE(bucket_name, object_key, tenant_id)") &&
-				!contains(tableSql, "UNIQUE (bucket_name, object_key, tenant_id)"))
-
-	if needsMigration {
-		logrus.Warn("Shares table has incorrect structure, migrating...")
-
-		// Get all existing shares first
-		var existingShares []map[string]interface{}
-		rows, err := s.db.Query(`SELECT * FROM shares`)
-		if err == nil {
-			defer rows.Close()
-			cols, _ := rows.Columns()
-			for rows.Next() {
-				columns := make([]interface{}, len(cols))
-				columnPointers := make([]interface{}, len(cols))
-				for i := range columns {
-					columnPointers[i] = &columns[i]
-				}
-				rows.Scan(columnPointers...)
-
-				share := make(map[string]interface{})
-				for i, colName := range cols {
-					share[colName] = columns[i]
-				}
-				existingShares = append(existingShares, share)
-			}
-		}
-
-		// Drop the old table
-		if _, err := s.db.Exec(`DROP TABLE IF EXISTS shares`); err != nil {
-			return fmt.Errorf("failed to drop old shares table: %v", err)
-		}
-
-		// Create new table with correct structure
-		createTableSQL := `
-		CREATE TABLE shares (
-			id TEXT PRIMARY KEY,
-			bucket_name TEXT NOT NULL,
-			object_key TEXT NOT NULL,
-			tenant_id TEXT DEFAULT '',
-			access_key_id TEXT NOT NULL,
-			secret_key TEXT NOT NULL,
-			share_token TEXT NOT NULL UNIQUE,
-			expires_at INTEGER,
-			created_at INTEGER NOT NULL,
-			created_by TEXT NOT NULL,
-			UNIQUE(bucket_name, object_key, tenant_id)
-		)`
-
-		if _, err := s.db.Exec(createTableSQL); err != nil {
-			return fmt.Errorf("failed to create new shares table: %v", err)
-		}
-
-		// Restore existing shares with tenant_id
-		for _, share := range existingShares {
-			tenantID := ""
-			if tid, ok := share["tenant_id"]; ok && tid != nil {
-				if tidStr, ok := tid.(string); ok {
-					tenantID = tidStr
-				}
-			}
-
-			_, err := s.db.Exec(`
-				INSERT OR IGNORE INTO shares 
-				(id, bucket_name, object_key, tenant_id, access_key_id, secret_key, share_token, expires_at, created_at, created_by)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				share["id"], share["bucket_name"], share["object_key"], tenantID,
-				share["access_key_id"], share["secret_key"], share["share_token"],
-				share["expires_at"], share["created_at"], share["created_by"],
-			)
-			if err != nil {
-				logrus.WithError(err).Warnf("Failed to restore share %v", share["id"])
-			}
-		}
-
-		logrus.Infof("Migrated %d shares to new structure", len(existingShares))
-	}
-
-	// Create table if not exists (this will only run on first install)
-	schema := `
+	_, err := s.db.Exec(`
 	CREATE TABLE IF NOT EXISTS shares (
 		id TEXT PRIMARY KEY,
 		bucket_name TEXT NOT NULL,
@@ -142,30 +51,8 @@ func (s *SQLiteStore) initialize() error {
 	CREATE INDEX IF NOT EXISTS idx_shares_bucket_object ON shares(bucket_name, object_key);
 	CREATE INDEX IF NOT EXISTS idx_shares_created_by ON shares(created_by);
 	CREATE INDEX IF NOT EXISTS idx_shares_expires_at ON shares(expires_at);
-	`
-
-	if _, err := s.db.Exec(schema); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// Helper function to check if a string contains a substring
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr ||
-		(len(s) > len(substr) &&
-			(s[:len(substr)] == substr || s[len(s)-len(substr):] == substr ||
-				indexOf(s, substr) >= 0)))
-}
-
-func indexOf(s, substr string) int {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return i
-		}
-	}
-	return -1
+	`)
+	return err
 }
 
 // CreateShare creates a new share

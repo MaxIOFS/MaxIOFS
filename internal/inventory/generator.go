@@ -200,124 +200,71 @@ func (g *ReportGenerator) generateCSV(items []*ObjectInventoryItem, includedFiel
 	return buf.Bytes(), nil
 }
 
+// reportField is how a report shows one field: its CSV column, its JSON name
+// and its value. The JSON of an object leaves out an optional field it has
+// none of.
+type reportField struct {
+	column, name string
+	value        func(*ObjectInventoryItem) interface{}
+	optional     bool
+}
+
+var reportFields = map[string]reportField{
+	FieldBucketName:          {"Bucket", "bucket", func(i *ObjectInventoryItem) interface{} { return i.Bucket }, false},
+	FieldObjectKey:           {"Key", "key", func(i *ObjectInventoryItem) interface{} { return i.Key }, false},
+	FieldVersionID:           {"VersionId", "version_id", func(i *ObjectInventoryItem) interface{} { return i.VersionID }, true},
+	FieldIsLatest:            {"IsLatest", "is_latest", func(i *ObjectInventoryItem) interface{} { return i.IsLatest }, false},
+	FieldSize:                {"Size", "size", func(i *ObjectInventoryItem) interface{} { return i.Size }, false},
+	FieldLastModified:        {"LastModifiedDate", "last_modified", func(i *ObjectInventoryItem) interface{} { return i.LastModified }, false},
+	FieldETag:                {"ETag", "etag", func(i *ObjectInventoryItem) interface{} { return i.ETag }, false},
+	FieldStorageClass:        {"StorageClass", "storage_class", func(i *ObjectInventoryItem) interface{} { return i.StorageClass }, false},
+	FieldIsMultipartUploaded: {"IsMultipartUploaded", "is_multipart_uploaded", func(i *ObjectInventoryItem) interface{} { return i.IsMultipartUploaded }, false},
+	FieldEncryptionStatus:    {"EncryptionStatus", "encryption_status", func(i *ObjectInventoryItem) interface{} { return i.EncryptionStatus }, false},
+	FieldReplicationStatus:   {"ReplicationStatus", "replication_status", func(i *ObjectInventoryItem) interface{} { return i.ReplicationStatus }, true},
+	FieldObjectACL:           {"ObjectACL", "object_acl", func(i *ObjectInventoryItem) interface{} { return i.ObjectACL }, true},
+}
+
+// knownFields is the fields of includedFields a report shows, in order.
+func knownFields(includedFields []string) []reportField {
+	fields := make([]reportField, 0, len(includedFields))
+	for _, name := range includedFields {
+		if f, ok := reportFields[name]; ok {
+			fields = append(fields, f)
+		}
+	}
+	return fields
+}
+
 // generateJSON generates a JSON report
 func (g *ReportGenerator) generateJSON(items []*ObjectInventoryItem, includedFields []string) ([]byte, error) {
-	// Filter items to include only specified fields
-	filteredItems := make([]map[string]interface{}, len(items))
-
+	fields := knownFields(includedFields)
+	shown := make([]map[string]interface{}, len(items))
 	for i, item := range items {
-		filtered := make(map[string]interface{})
-
-		for _, field := range includedFields {
-			switch field {
-			case FieldBucketName:
-				filtered["bucket"] = item.Bucket
-			case FieldObjectKey:
-				filtered["key"] = item.Key
-			case FieldVersionID:
-				if item.VersionID != "" {
-					filtered["version_id"] = item.VersionID
-				}
-			case FieldIsLatest:
-				filtered["is_latest"] = item.IsLatest
-			case FieldSize:
-				filtered["size"] = item.Size
-			case FieldLastModified:
-				filtered["last_modified"] = item.LastModified
-			case FieldETag:
-				filtered["etag"] = item.ETag
-			case FieldStorageClass:
-				filtered["storage_class"] = item.StorageClass
-			case FieldIsMultipartUploaded:
-				filtered["is_multipart_uploaded"] = item.IsMultipartUploaded
-			case FieldEncryptionStatus:
-				filtered["encryption_status"] = item.EncryptionStatus
-			case FieldReplicationStatus:
-				if item.ReplicationStatus != "" {
-					filtered["replication_status"] = item.ReplicationStatus
-				}
-			case FieldObjectACL:
-				if item.ObjectACL != "" {
-					filtered["object_acl"] = item.ObjectACL
-				}
+		shown[i] = make(map[string]interface{}, len(fields))
+		for _, f := range fields {
+			if v := f.value(item); !f.optional || v != "" {
+				shown[i][f.name] = v
 			}
 		}
-
-		filteredItems[i] = filtered
 	}
-
-	return json.MarshalIndent(filteredItems, "", "  ")
+	return json.MarshalIndent(shown, "", "  ")
 }
 
 // getCSVHeader returns CSV header based on included fields
 func (g *ReportGenerator) getCSVHeader(includedFields []string) []string {
-	header := make([]string, 0, len(includedFields))
-
-	for _, field := range includedFields {
-		switch field {
-		case FieldBucketName:
-			header = append(header, "Bucket")
-		case FieldObjectKey:
-			header = append(header, "Key")
-		case FieldVersionID:
-			header = append(header, "VersionId")
-		case FieldIsLatest:
-			header = append(header, "IsLatest")
-		case FieldSize:
-			header = append(header, "Size")
-		case FieldLastModified:
-			header = append(header, "LastModifiedDate")
-		case FieldETag:
-			header = append(header, "ETag")
-		case FieldStorageClass:
-			header = append(header, "StorageClass")
-		case FieldIsMultipartUploaded:
-			header = append(header, "IsMultipartUploaded")
-		case FieldEncryptionStatus:
-			header = append(header, "EncryptionStatus")
-		case FieldReplicationStatus:
-			header = append(header, "ReplicationStatus")
-		case FieldObjectACL:
-			header = append(header, "ObjectACL")
-		}
+	var header []string
+	for _, f := range knownFields(includedFields) {
+		header = append(header, f.column)
 	}
-
 	return header
 }
 
 // getCSVRow returns CSV row based on included fields
 func (g *ReportGenerator) getCSVRow(item *ObjectInventoryItem, includedFields []string) []string {
-	row := make([]string, 0, len(includedFields))
-
-	for _, field := range includedFields {
-		switch field {
-		case FieldBucketName:
-			row = append(row, item.Bucket)
-		case FieldObjectKey:
-			row = append(row, item.Key)
-		case FieldVersionID:
-			row = append(row, item.VersionID)
-		case FieldIsLatest:
-			row = append(row, fmt.Sprintf("%t", item.IsLatest))
-		case FieldSize:
-			row = append(row, fmt.Sprintf("%d", item.Size))
-		case FieldLastModified:
-			row = append(row, item.LastModified)
-		case FieldETag:
-			row = append(row, item.ETag)
-		case FieldStorageClass:
-			row = append(row, item.StorageClass)
-		case FieldIsMultipartUploaded:
-			row = append(row, fmt.Sprintf("%t", item.IsMultipartUploaded))
-		case FieldEncryptionStatus:
-			row = append(row, item.EncryptionStatus)
-		case FieldReplicationStatus:
-			row = append(row, item.ReplicationStatus)
-		case FieldObjectACL:
-			row = append(row, item.ObjectACL)
-		}
+	var row []string
+	for _, f := range knownFields(includedFields) {
+		row = append(row, fmt.Sprint(f.value(item)))
 	}
-
 	return row
 }
 
