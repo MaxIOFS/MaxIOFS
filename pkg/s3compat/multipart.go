@@ -52,7 +52,7 @@ type MultipartUpload struct {
 	Initiator    Initiator `xml:"Initiator"`
 	Owner        Owner     `xml:"Owner"`
 	StorageClass string    `xml:"StorageClass"`
-	Initiated    time.Time `xml:"Initiated"`
+	Initiated    s3Time    `xml:"Initiated"`
 }
 
 type Initiator struct {
@@ -76,10 +76,10 @@ type ListPartsResult struct {
 }
 
 type Part struct {
-	PartNumber   int       `xml:"PartNumber"`
-	LastModified time.Time `xml:"LastModified"`
-	ETag         string    `xml:"ETag"`
-	Size         int64     `xml:"Size"`
+	PartNumber   int    `xml:"PartNumber"`
+	LastModified s3Time `xml:"LastModified"`
+	ETag         string `xml:"ETag"`
+	Size         int64  `xml:"Size"`
 }
 
 type CompleteMultipartUploadRequest struct {
@@ -391,14 +391,6 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve StorageClass from the upload metadata; fall back to STANDARD.
-	uploadStorageClass := "STANDARD"
-	if h.metadataStore != nil {
-		if uploadMeta, metaErr := h.metadataStore.GetMultipartUpload(r.Context(), uploadID); metaErr == nil && uploadMeta != nil {
-			uploadStorageClass = storageClassOrStandard(uploadMeta.StorageClass)
-		}
-	}
-
 	filteredParts, isTruncated, nextPartNumberMarker := paginateMultipartParts(parts, partNumberMarker, maxParts)
 	owner := h.bucketOwner(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName)
 
@@ -408,7 +400,7 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request) {
 		UploadId:             uploadID,
 		Initiator:            Initiator{ID: owner.ID},
 		Owner:                owner,
-		StorageClass:         uploadStorageClass,
+		StorageClass:         h.uploadStorageClass(r, uploadID),
 		PartNumberMarker:     partNumberMarker,
 		NextPartNumberMarker: nextPartNumberMarker,
 		MaxParts:             maxParts,
@@ -480,7 +472,7 @@ func paginateMultipartUploads(uploads []object.MultipartUpload, prefix, delimite
 				Key:          item.upload.Key,
 				UploadId:     item.upload.UploadID,
 				StorageClass: storageClassOrStandard(item.upload.StorageClass),
-				Initiated:    item.upload.Initiated,
+				Initiated:    s3Time(item.upload.Initiated),
 			})
 		}
 		lastItem = item
@@ -550,6 +542,19 @@ func multipartListItemAfterMarker(item *multipartListItem, keyMarker, uploadIDMa
 	return uploadIDMarker != "" && item.uploadID > uploadIDMarker
 }
 
+// uploadStorageClass is the storage class an upload was created with,
+// STANDARD when its metadata does not say.
+func (h *Handler) uploadStorageClass(r *http.Request, uploadID string) string {
+	if h.metadataStore == nil {
+		return "STANDARD"
+	}
+	uploadMeta, err := h.metadataStore.GetMultipartUpload(r.Context(), uploadID)
+	if err != nil || uploadMeta == nil {
+		return "STANDARD"
+	}
+	return storageClassOrStandard(uploadMeta.StorageClass)
+}
+
 func paginateMultipartParts(parts []object.Part, partNumberMarker, maxParts int) ([]Part, bool, int) {
 	sort.Slice(parts, func(i, j int) bool {
 		return parts[i].PartNumber < parts[j].PartNumber
@@ -569,7 +574,7 @@ func paginateMultipartParts(parts []object.Part, partNumberMarker, maxParts int)
 
 		filteredParts = append(filteredParts, Part{
 			PartNumber:   part.PartNumber,
-			LastModified: part.LastModified,
+			LastModified: s3Time(part.LastModified),
 			ETag:         QuoteETag(part.ETag),
 			Size:         part.Size,
 		})
@@ -657,39 +662,12 @@ func (h *Handler) CompleteMultipartUpload(w http.ResponseWriter, r *http.Request
 		"uploadId": uploadID,
 	}).Debug("S3 API: CompleteMultipartUpload")
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObject) {
-		return
-	}
-
-	// Nothing has been written yet, so this is an ordinary 404. The in-body
-	// error further down exists only because the keep-alive path has already
-	// committed a 200 by the time it can fail. An upload finished already is
-	// answered once its parts are read.
-	bucketPath := h.getBucketPath(r, bucketName)
-	finished := h.finishedUploadOf(r, uploadID, bucketPath, objectKey)
-	if finished == nil && !h.uploadMatchesTarget(r, uploadID, bucketPath, objectKey) {
-		h.writeError(w, "NoSuchUpload", "The specified multipart upload does not exist", objectKey, r)
-		return
-	}
-
-	parts, ok := h.completionParts(w, r, objectKey)
+	bucketPath, parts, ok := h.partsToComplete(w, r, bucketName, objectKey, uploadID)
 	if !ok {
 		return
 	}
-	if finished != nil {
-		h.writeFinishedCompletion(w, r, finished, parts, bucketName, objectKey)
-		return
-	}
-	if h.writePartTooSmall(w, r, uploadID, objectKey, parts) {
-		return
-	}
-	// The conditions are decided here, while an error can still be its own
-	// status, and again under the key's lock as the upload completes.
-	if err := h.objectManager.CheckWriteConditions(r.Context(), bucketPath, objectKey, r.Header); err != nil {
-		h.writeObjectWriteError(w, r, err, bucketName, objectKey)
-		return
-	}
-	storedCannedACL := h.uploadCannedACL(r, uploadID)
+	done := completedUpload{bucketName: bucketName, objectKey: objectKey, bucketPath: bucketPath, uploadID: uploadID,
+		cannedACL: h.uploadCannedACL(r, uploadID)}
 
 	// Run the heavy processing in the background.
 	// Request values are preserved, but cancellation is tied to the server
@@ -711,48 +689,115 @@ func (h *Handler) CompleteMultipartUpload(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	result := CompleteMultipartUploadResult{
-		Location: h.buildLocationURL(r, bucketName, objectKey),
-		Bucket:   bucketName,
-		Key:      objectKey,
-	}
 	if !started {
-		// A completion that ends before the first keepalive is answered whole:
-		// its headers name its version, and a refusal has its own status.
-		if res.err != nil {
-			h.writeError(w, completionErrorCode(res.err), res.err.Error(), objectKey, r)
-			return
-		}
-		if storedCannedACL != "" {
-			h.applyObjectCannedACLHeader(bgCtx, bucketPath, objectKey, storedCannedACL)
-		}
-		if res.obj.VersionID != "" {
-			w.Header().Set("x-amz-version-id", res.obj.VersionID)
-		}
-		result.ETag = QuoteETag(res.obj.ETag)
-		h.writeXMLResponse(w, http.StatusOK, result)
-		h.notifyCompletion(bgCtx, r, bucketName, objectKey, res.obj)
+		h.writeCompletion(bgCtx, w, r, done, res)
 		return
 	}
+	h.writeCompletionInBody(bgCtx, w, r, done, res, versionID.Load() != nil)
+}
+
+// partsToComplete are the parts a completion names, once the caller may
+// complete the upload, and the path of its bucket. An upload finished
+// already is answered here, and so is a refusal; false then.
+func (h *Handler) partsToComplete(w http.ResponseWriter, r *http.Request, bucketName, objectKey, uploadID string) (string, []object.Part, bool) {
+	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObject) {
+		return "", nil, false
+	}
+
+	// Nothing has been written yet, so this is an ordinary 404. The in-body
+	// error further down exists only because the keep-alive path has already
+	// committed a 200 by the time it can fail. An upload finished already is
+	// answered once its parts are read.
+	bucketPath := h.getBucketPath(r, bucketName)
+	finished := h.finishedUploadOf(r, uploadID, bucketPath, objectKey)
+	if finished == nil && !h.uploadMatchesTarget(r, uploadID, bucketPath, objectKey) {
+		h.writeError(w, "NoSuchUpload", "The specified multipart upload does not exist", objectKey, r)
+		return "", nil, false
+	}
+
+	parts, ok := h.completionParts(w, r, objectKey)
+	if !ok {
+		return "", nil, false
+	}
+	if finished != nil {
+		h.writeFinishedCompletion(w, r, finished, parts, bucketName, objectKey)
+		return "", nil, false
+	}
+	if h.writePartTooSmall(w, r, uploadID, objectKey, parts) {
+		return "", nil, false
+	}
+	// The conditions are decided here, while an error can still be its own
+	// status, and again under the key's lock as the upload completes.
+	if err := h.objectManager.CheckWriteConditions(r.Context(), bucketPath, objectKey, r.Header); err != nil {
+		h.writeObjectWriteError(w, r, err, bucketName, objectKey)
+		return "", nil, false
+	}
+	return bucketPath, parts, true
+}
+
+// completedUpload is an upload a request completes: the object it makes, and
+// the canned ACL it was created with, applied to that object.
+type completedUpload struct {
+	bucketName, objectKey, bucketPath, uploadID string
+	cannedACL                                   string
+}
+
+// result is the answer to the completion of the upload, but for its ETag.
+func (u completedUpload) result(h *Handler, r *http.Request) CompleteMultipartUploadResult {
+	return CompleteMultipartUploadResult{
+		Location: h.buildLocationURL(r, u.bucketName, u.objectKey),
+		Bucket:   u.bucketName,
+		Key:      u.objectKey,
+	}
+}
+
+// applyCannedACL gives the object the canned ACL the upload was created with.
+func (h *Handler) applyCannedACL(ctx context.Context, u completedUpload) {
+	if u.cannedACL != "" {
+		h.applyObjectCannedACLHeader(ctx, u.bucketPath, u.objectKey, u.cannedACL)
+	}
+}
+
+// writeCompletion answers a completion that ended before the first
+// keepalive whole: its headers name its version, and a refusal has its own
+// status.
+func (h *Handler) writeCompletion(ctx context.Context, w http.ResponseWriter, r *http.Request, u completedUpload, res completionOutcome) {
 	if res.err != nil {
-		writeCompletionErrorInBody(w, bucketName, objectKey, uploadID, res.err)
+		h.writeError(w, completionErrorCode(res.err), res.err.Error(), u.objectKey, r)
 		return
 	}
-	if res.obj.VersionID != "" && versionID.Load() == nil {
+	h.applyCannedACL(ctx, u)
+	if res.obj.VersionID != "" {
+		w.Header().Set("x-amz-version-id", res.obj.VersionID)
+	}
+	result := u.result(h, r)
+	result.ETag = QuoteETag(res.obj.ETag)
+	h.writeXMLResponse(w, http.StatusOK, result)
+	h.notifyCompletion(ctx, r, u.bucketName, u.objectKey, res.obj)
+}
+
+// writeCompletionInBody answers a completion after the 200 and its keepalives
+// went: the result, or the error, is all the body can still say. noticed
+// tells whether the version was known in time for its header.
+func (h *Handler) writeCompletionInBody(ctx context.Context, w http.ResponseWriter, r *http.Request, u completedUpload, res completionOutcome, noticed bool) {
+	if res.err != nil {
+		writeCompletionErrorInBody(w, u.bucketName, u.objectKey, u.uploadID, res.err)
+		return
+	}
+	if res.obj.VersionID != "" && !noticed {
 		// Headers already sent; version ID can only be delivered in a trailer,
 		// which most S3 clients don't support. Log it and move on.
 		logrus.WithField("versionID", res.obj.VersionID).Debug("CompleteMultipartUpload: version ID set after early 200, cannot set header")
 	}
 	// Apply x-amz-acl originally set during CreateMultipartUpload (if any).
-	if storedCannedACL != "" {
-		h.applyObjectCannedACLHeader(bgCtx, bucketPath, objectKey, storedCannedACL)
-	}
+	h.applyCannedACL(ctx, u)
+	result := u.result(h, r)
 	result.ETag = QuoteETag(res.obj.ETag)
 	if err := xml.NewEncoder(w).Encode(result); err != nil {
 		logrus.WithError(err).Error("Failed to encode CompleteMultipartUpload response")
 	}
 	flush(w)
-	h.notifyCompletion(bgCtx, r, bucketName, objectKey, res.obj)
+	h.notifyCompletion(ctx, r, u.bucketName, u.objectKey, res.obj)
 }
 
 // completionOutcome is what completing an upload gave.
@@ -951,41 +996,25 @@ func (h *Handler) AbortMultipartUpload(w http.ResponseWriter, r *http.Request) {
 // This is used by AWS CLI when copying files > 5MB between buckets
 func (h *Handler) UploadPartCopy(w http.ResponseWriter, r *http.Request, uploadID string, partNumber int, copySource, copySourceRange string) {
 	vars := mux.Vars(r)
-	destBucket := vars["bucket"]
-	destKey := vars["object"]
-	sourceBucket, sourceKey, sourceVersionID, err := parseCopySourceHeader(copySource)
-	if err != nil {
+	c := &objectCopy{destBucket: vars["bucket"], destKey: vars["object"]}
+	var err error
+	if c.sourceBucket, c.sourceKey, c.sourceVersionID, err = parseCopySourceHeader(copySource); err != nil {
 		h.writeError(w, "InvalidArgument", "Invalid copy source format", uploadID, r)
 		return
 	}
 	logrus.WithFields(logrus.Fields{
 		"uploadId":     uploadID,
 		"partNumber":   partNumber,
-		"sourceBucket": sourceBucket,
-		"sourceKey":    sourceKey,
+		"sourceBucket": c.sourceBucket,
+		"sourceKey":    c.sourceKey,
 		"sourceRange":  copySourceRange,
 	}).Info("UploadPartCopy: Processing copy part")
 
-	user, userExists := auth.GetUserFromContext(r.Context())
-	if !h.requireCopySourceRead(w, r, sourceBucket, sourceKey, sourceVersionID) {
+	c.destTenantID = h.resolveBucketTenantID(r, c.destBucket)
+	if !h.mayCopyInto(w, r, c) || !h.requireUploadExists(w, r, uploadID) || !h.withCustomerKeys(w, r, c) {
 		return
 	}
-	if !h.validateBucketWritePermission(r, user, userExists, h.resolveBucketTenantID(r, destBucket), destBucket, destKey) {
-		h.writeError(w, "AccessDenied", "Access Denied", destKey, r)
-		return
-	}
-	if !h.requireUploadExists(w, r, uploadID) {
-		return
-	}
-	sourceCustomerKey, ok := h.customerKey(w, r, copySourceKeyHeaders, sourceKey)
-	if !ok {
-		return
-	}
-	uploadCustomerKey, ok := h.writeCustomerKey(w, r, destBucket, destKey)
-	if !ok {
-		return
-	}
-	sourceObj, reader, ok := h.openCopySource(w, r, sourceBucket, sourceKey, sourceVersionID, sourceCustomerKey)
+	sourceObj, reader, ok := h.openCopySource(w, r, c.sourceBucket, c.sourceKey, c.sourceVersionID, c.sourceCustomerKey)
 	if !ok {
 		return
 	}
@@ -999,25 +1028,33 @@ func (h *Handler) UploadPartCopy(w http.ResponseWriter, r *http.Request, uploadI
 		"uploadId":   uploadID,
 		"partNumber": partNumber,
 	}).Debug("UploadPartCopy: Uploading part with streaming")
-	part, err := h.objectManager.UploadPart(object.WithWriteKey(r.Context(), uploadCustomerKey), uploadID, partNumber, partReader)
-	if err != nil {
-		if errors.Is(err, object.ErrUploadNotFound) {
-			h.writeError(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID, r)
-			return
-		}
-		if h.writeCustomerKeyError(w, r, destKey, err) {
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), uploadID, r)
+	part, ok := h.uploadCopiedPart(w, r, c, uploadID, partNumber, partReader)
+	if !ok {
 		return
 	}
-	setCustomerKeyHeaders(w.Header(), uploadCustomerKey)
+	setCustomerKeyHeaders(w.Header(), c.destCustomerKey)
 	type CopyPartResult struct {
-		XMLName      xml.Name  `xml:"CopyPartResult"`
-		LastModified time.Time `xml:"LastModified"`
-		ETag         string    `xml:"ETag"`
+		XMLName      xml.Name `xml:"CopyPartResult"`
+		LastModified s3Time   `xml:"LastModified"`
+		ETag         string   `xml:"ETag"`
 	}
-	h.writeXMLResponse(w, http.StatusOK, CopyPartResult{LastModified: time.Now(), ETag: QuoteETag(part.ETag)})
+	h.writeXMLResponse(w, http.StatusOK, CopyPartResult{LastModified: s3Time(time.Now()), ETag: QuoteETag(part.ETag)})
+}
+
+// uploadCopiedPart uploads what a part copy read as the part; it answers a
+// refusal itself.
+func (h *Handler) uploadCopiedPart(w http.ResponseWriter, r *http.Request, c *objectCopy, uploadID string, partNumber int, partReader io.Reader) (*object.Part, bool) {
+	part, err := h.objectManager.UploadPart(object.WithWriteKey(r.Context(), c.destCustomerKey), uploadID, partNumber, partReader)
+	switch {
+	case err == nil:
+		return part, true
+	case errors.Is(err, object.ErrUploadNotFound):
+		h.writeError(w, "NoSuchUpload", "The specified multipart upload does not exist", uploadID, r)
+	case h.writeCustomerKeyError(w, r, c.destKey, err):
+	default:
+		h.writeError(w, "InternalError", err.Error(), uploadID, r)
+	}
+	return nil, false
 }
 
 // requireUploadExists checks the multipart upload is there; it answers

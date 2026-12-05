@@ -709,14 +709,8 @@ func (h *Handler) SelectObjectContent(w http.ResponseWriter, r *http.Request) {
 	defer db.Close()
 
 	source := &selectSource{r: reader}
-	input, err := selectInput(req.InputSerialization.CompressionType, source)
-	if errors.Is(err, errSelectCompression) {
-		h.writeError(w, "InvalidCompressionFormat",
-			"The file is not in a supported compression format. Only GZIP and BZIP2 are supported.", objectKey, r)
-		return
-	}
-	if err != nil {
-		h.writeError(w, "InternalError", err.Error(), objectKey, r)
+	input, ok := h.openSelectInput(w, r, req.InputSerialization.CompressionType, source, objectKey)
+	if !ok {
 		return
 	}
 	// BytesScanned is what was read of the stored object, BytesProcessed what
@@ -736,21 +730,40 @@ func (h *Handler) SelectObjectContent(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	bytesReturned, queryErr := streamSelectResults(r.Context(), w, db, req.Expression, req.OutputSerialization, flusher)
+	endSelectStream(w, queryErr, logrus.WithFields(logrus.Fields{
+		"bucket": bucketName,
+		"key":    objectKey,
+		"expr":   req.Expression,
+	}), source.n, bytesProcessed, bytesReturned)
+}
+
+// openSelectInput is what S3 Select reads of the object: source, decompressed
+// as the request says. It answers a compression it does not read itself.
+func (h *Handler) openSelectInput(w http.ResponseWriter, r *http.Request, compression string, source *selectSource, objectKey string) (io.Reader, bool) {
+	input, err := selectInput(compression, source)
+	switch {
+	case err == nil:
+		return input, true
+	case errors.Is(err, errSelectCompression):
+		h.writeError(w, "InvalidCompressionFormat",
+			"The file is not in a supported compression format. Only GZIP and BZIP2 are supported.", objectKey, r)
+	default:
+		h.writeError(w, "InternalError", err.Error(), objectKey, r)
+	}
+	return nil, false
+}
+
+// endSelectStream ends the event stream of a query: with an error event when
+// it failed, logged with log, as the headers are sent already, or with its
+// statistics. The response is flushed as the handler returns.
+func endSelectStream(w io.Writer, queryErr error, log *logrus.Entry, scanned, processed, returned int64) {
 	if queryErr != nil {
-		logrus.WithFields(logrus.Fields{
-			"bucket": bucketName,
-			"key":    objectKey,
-			"expr":   req.Expression,
-		}).WithError(queryErr).Warn("SelectObjectContent: query failed")
-		// Headers already sent; write an error event instead of changing status.
+		log.WithError(queryErr).Warn("SelectObjectContent: query failed")
 		_ = writeSelectErrorEvent(w, "QueryFailed", queryErr.Error())
-	} else {
-		_ = writeStatsEvent(w, source.n, bytesProcessed, bytesReturned)
-		_ = writeEndEvent(w)
+		return
 	}
-	if flusher != nil {
-		flusher.Flush()
-	}
+	_ = writeStatsEvent(w, scanned, processed, returned)
+	_ = writeEndEvent(w)
 }
 
 // selectRequestRefusal is why S3 Select cannot run req, "" when it can: an

@@ -149,8 +149,8 @@ func (h *Handler) RegisterRoutes(router *mux.Router) {
 	// S3 Select
 	subresources.HandleFunc("", h.s3Handler.SelectObjectContent).Methods("POST").Queries("select", "").Name("SelectObjectContent")
 
-	// GetObjectTorrent — BitTorrent manifests. Not implemented; returns NotImplemented.
-	subresources.HandleFunc("", h.s3Handler.GetObjectTorrent).Methods("GET").Queries("torrent", "").Name("GetObjectTorrent")
+	// An object's torrent is not served, whatever the method: a PUT is not a write.
+	subresources.HandleFunc("", h.s3Handler.NotImplemented).Queries("torrent", "").Name("NotImplemented")
 
 	// Object Lock operations (with query parameters)
 	subresources.HandleFunc("", h.s3Handler.GetObjectRetention).Methods("GET").Queries("retention", "").Name("GetObjectRetention")
@@ -279,6 +279,12 @@ func (h *Handler) RegisterRoutes(router *mux.Router) {
 		bucketSubresources.HandleFunc(path, h.s3Handler.DeleteBucketInventoryConfiguration).Methods("DELETE").Queries("inventory", "", "id", "{id}").Name("DeleteBucketInventoryConfiguration")
 		bucketSubresources.HandleFunc(path, h.s3Handler.ListBucketInventoryConfigurations).Methods("GET").Queries("inventory", "").Name("ListBucketInventoryConfigurations")
 
+		// Configurations S3 has and MaxIOFS does not keep: never the bucket's own
+		// PUT, GET or DELETE.
+		for _, sub := range unsupportedBucketSubresources {
+			bucketSubresources.HandleFunc(path, h.s3Handler.NotImplemented).Queries(sub, "").Name("NotImplemented")
+		}
+
 		// Multipart uploads list — must be before ListObjects (no query constraint) so
 		// GET /{bucket}?uploads is not captured by the generic ListObjects route.
 		bucketSubresources.HandleFunc(path, h.s3Handler.ListMultipartUploads).Methods("GET").Queries("uploads", "").Name("ListMultipartUploads")
@@ -308,6 +314,10 @@ func (h *Handler) RegisterRoutes(router *mux.Router) {
 
 // hasQuery reports whether a request has a query: every route grouped behind
 // it needs a query parameter.
+// unsupportedBucketSubresources are the bucket configurations of S3 that
+// MaxIOFS does not keep.
+var unsupportedBucketSubresources = []string{"analytics", "metrics", "intelligent-tiering", "metadataTable", "metadataConfiguration"}
+
 func hasQuery(r *http.Request, _ *mux.RouteMatch) bool {
 	return r.URL.RawQuery != ""
 }

@@ -37,9 +37,9 @@ type DefaultRetention struct {
 }
 
 type ObjectRetention struct {
-	XMLName         xml.Name  `xml:"Retention"`
-	Mode            string    `xml:"Mode"`
-	RetainUntilDate time.Time `xml:"RetainUntilDate"`
+	XMLName         xml.Name `xml:"Retention"`
+	Mode            string   `xml:"Mode"`
+	RetainUntilDate s3Time   `xml:"RetainUntilDate"`
 }
 
 type ObjectLegalHold struct {
@@ -86,7 +86,7 @@ func (h *Handler) GetObjectRetention(w http.ResponseWriter, r *http.Request) {
 
 	xmlRetention := ObjectRetention{
 		Mode:            retention.Mode,
-		RetainUntilDate: retention.RetainUntilDate,
+		RetainUntilDate: s3Time(retention.RetainUntilDate),
 	}
 
 	h.writeXMLResponse(w, http.StatusOK, xmlRetention)
@@ -123,7 +123,7 @@ func (h *Handler) PutObjectRetention(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate retain until date is in the future
-	if xmlRetention.RetainUntilDate.Before(time.Now()) {
+	if time.Time(xmlRetention.RetainUntilDate).Before(time.Now()) {
 		h.writeError(w, "InvalidArgument", "Retain until date must be in the future", objectKey, r)
 		return
 	}
@@ -131,7 +131,7 @@ func (h *Handler) PutObjectRetention(w http.ResponseWriter, r *http.Request) {
 	// Convert to internal structure
 	retention := &object.RetentionConfig{
 		Mode:            xmlRetention.Mode,
-		RetainUntilDate: xmlRetention.RetainUntilDate,
+		RetainUntilDate: time.Time(xmlRetention.RetainUntilDate),
 	}
 
 	ctx := r.Context()
@@ -756,88 +756,107 @@ func (h *Handler) PutObjectACL(w http.ResponseWriter, r *http.Request) {
 
 // CopyObject copies an object from one location to another
 func (h *Handler) CopyObject(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	destBucket := vars["bucket"]
-	destKey := vars["object"]
-	sourceBucket, sourceKey, sourceVersionID, ok := h.copySourceOf(w, r, destBucket, destKey)
+	c, ok := h.copyAsked(w, r)
 	if !ok {
 		return
 	}
-	user, userExists := auth.GetUserFromContext(r.Context())
-	destTenantID := h.resolveBucketTenantID(r, destBucket)
-	if !h.requireCopySourceRead(w, r, sourceBucket, sourceKey, sourceVersionID) {
-		return
-	}
-	if !h.validateBucketWritePermission(r, user, userExists, destTenantID, destBucket, destKey) {
-		h.writeError(w, "AccessDenied", "Access Denied", destKey, r)
-		return
-	}
-	if !h.requireObjectLockHeaderActions(w, r, destBucket, destKey) || !h.requireACLHeaderAllowed(w, r, destBucket, destKey) {
-		return
-	}
-	sourceCustomerKey, ok := h.customerKey(w, r, copySourceKeyHeaders, sourceKey)
-	if !ok {
-		return
-	}
-	destCustomerKey, ok := h.writeCustomerKey(w, r, destBucket, destKey)
-	if !ok {
-		return
-	}
-	sourceObj, reader, ok := h.openCopySource(w, r, sourceBucket, sourceKey, sourceVersionID, sourceCustomerKey)
+	sourceObj, reader, ok := h.openCopySource(w, r, c.sourceBucket, c.sourceKey, c.sourceVersionID, c.sourceCustomerKey)
 	if !ok {
 		return
 	}
 	defer reader.Close()
 	logrus.WithFields(logrus.Fields{
-		"source_bucket": sourceBucket,
-		"source_key":    sourceKey,
-		"dest_bucket":   destBucket,
-		"dest_key":      destKey,
+		"source_bucket": c.sourceBucket,
+		"source_key":    c.sourceKey,
+		"dest_bucket":   c.destBucket,
+		"dest_key":      c.destKey,
 		"source_size":   sourceObj.Size,
 		"source_etag":   sourceObj.ETag,
 	}).Info("CopyObject: Starting copy operation")
 
-	directive, taggingDirective, replacementTags, ok := h.copyDirectives(w, r, destKey)
-	if !ok || h.writeHeadersRefused(w, r, destKey, r.Header, directive == "REPLACE") {
+	directive, taggingDirective, replacementTags, ok := h.copyDirectives(w, r, c.destKey)
+	if !ok || h.writeHeadersRefused(w, r, c.destKey, r.Header, directive == "REPLACE") {
 		return
 	}
-	sourceBucketPath, destBucketPath := h.getBucketPath(r, sourceBucket), h.getBucketPath(r, destBucket)
-	if sourceBucketPath == destBucketPath && sourceKey == destKey && sourceVersionID == "" &&
-		!copyChangesSomething(r, directive, taggingDirective) {
-		h.writeError(w, "InvalidRequest", "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.", destKey, r)
+	c.sourcePath, c.destPath = h.getBucketPath(r, c.sourceBucket), h.getBucketPath(r, c.destBucket)
+	if h.refusedCopyOntoItself(w, r, c, directive, taggingDirective) {
 		return
 	}
-	destObj, err := h.objectManager.PutObject(object.WithWriteKey(r.Context(), destCustomerKey), destBucketPath, destKey, reader,
-		copyHeaders(r, directive, sourceObj))
+	destObj, ok := h.putCopy(w, r, c, reader, copyHeaders(r, directive, sourceObj), taggingDirective, replacementTags)
+	if !ok {
+		return
+	}
+	setCopyHeaders(w.Header(), destObj, sourceObj, c.destCustomerKey)
+	type CopyObjectResult struct {
+		XMLName      xml.Name `xml:"CopyObjectResult"`
+		LastModified s3Time   `xml:"LastModified"`
+		ETag         string   `xml:"ETag"`
+	}
+	h.writeXMLResponse(w, http.StatusOK, CopyObjectResult{LastModified: s3Time(destObj.LastModified), ETag: QuoteETag(destObj.ETag)})
+	h.fireNotifications(r.Context(), c.destBucket, c.destTenantID, c.destKey, "s3:ObjectCreated:Copy", destObj.ETag, destObj.Size)
+}
+
+// copyAsked is the copy the request asks for, once the caller may read its
+// source and write its destination with the Object Lock and ACL headers it
+// sends, with the customer keys of both; false when it answered the request.
+func (h *Handler) copyAsked(w http.ResponseWriter, r *http.Request) (*objectCopy, bool) {
+	vars := mux.Vars(r)
+	c := &objectCopy{destBucket: vars["bucket"], destKey: vars["object"]}
+	var ok bool
+	if c.sourceBucket, c.sourceKey, c.sourceVersionID, ok = h.copySourceOf(w, r, c.destBucket, c.destKey); !ok {
+		return nil, false
+	}
+	c.destTenantID = h.resolveBucketTenantID(r, c.destBucket)
+	ok = h.mayCopyInto(w, r, c) &&
+		h.requireObjectLockHeaderActions(w, r, c.destBucket, c.destKey) && h.requireACLHeaderAllowed(w, r, c.destBucket, c.destKey) &&
+		h.withCustomerKeys(w, r, c)
+	return c, ok
+}
+
+// refusedCopyOntoItself refuses, as AWS does, a copy of the latest version of
+// an object onto itself that changes nothing.
+func (h *Handler) refusedCopyOntoItself(w http.ResponseWriter, r *http.Request, c *objectCopy, directive, taggingDirective string) bool {
+	if c.sourcePath != c.destPath || c.sourceKey != c.destKey || c.sourceVersionID != "" ||
+		copyChangesSomething(r, directive, taggingDirective) {
+		return false
+	}
+	h.writeError(w, "InvalidRequest", "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.", c.destKey, r)
+	return true
+}
+
+// putCopy writes the copy's destination from reader with headers, then its
+// canned ACL and its tags; false when it answered the request.
+func (h *Handler) putCopy(w http.ResponseWriter, r *http.Request, c *objectCopy, reader io.Reader, headers http.Header,
+	taggingDirective string, tags *object.TagSet) (*object.Object, bool) {
+	destObj, err := h.objectManager.PutObject(object.WithWriteKey(r.Context(), c.destCustomerKey), c.destPath, c.destKey, reader, headers)
+	if errors.Is(err, object.ErrBucketNotFound) {
+		h.writeError(w, "NoSuchBucket", "The destination bucket does not exist", c.destBucket, r)
+		return nil, false
+	}
 	if err != nil {
-		if errors.Is(err, object.ErrBucketNotFound) {
-			h.writeError(w, "NoSuchBucket", "The destination bucket does not exist", destBucket, r)
-			return
-		}
-		h.writeObjectWriteError(w, r, err, destBucket, destKey)
-		return
+		h.writeObjectWriteError(w, r, err, c.destBucket, c.destKey)
+		return nil, false
 	}
 	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
-		h.applyObjectCannedACLHeader(r.Context(), destBucketPath, destKey, cannedACL)
+		h.applyObjectCannedACLHeader(r.Context(), c.destPath, c.destKey, cannedACL)
 	}
-	if err := h.copyTagging(r, taggingDirective, replacementTags, sourceBucketPath, sourceKey, sourceVersionID, destBucketPath, destKey); err != nil {
-		h.writeError(w, "InternalError", err.Error(), destKey, r)
-		return
+	if err := h.copyTagging(r, taggingDirective, tags, c.sourcePath, c.sourceKey, c.sourceVersionID, c.destPath, c.destKey); err != nil {
+		h.writeError(w, "InternalError", err.Error(), c.destKey, r)
+		return nil, false
 	}
+	return destObj, true
+}
+
+// setCopyHeaders names the versions of a copy and of its source, and the
+// customer key of the copy.
+func setCopyHeaders(header http.Header, destObj, sourceObj *object.Object, destCustomerKey []byte) {
 	if destObj.VersionID != "" {
-		w.Header().Set("x-amz-version-id", destObj.VersionID)
+		header.Set("x-amz-version-id", destObj.VersionID)
 	}
 	if sourceObj.VersionID != "" {
-		w.Header().Set("x-amz-copy-source-version-id", sourceObj.VersionID)
+		header.Set("x-amz-copy-source-version-id", sourceObj.VersionID)
 	}
-	setCustomerKeyHeaders(w.Header(), destCustomerKey)
-	type CopyObjectResult struct {
-		XMLName      xml.Name  `xml:"CopyObjectResult"`
-		LastModified time.Time `xml:"LastModified"`
-		ETag         string    `xml:"ETag"`
-	}
-	h.writeXMLResponse(w, http.StatusOK, CopyObjectResult{LastModified: destObj.LastModified, ETag: QuoteETag(destObj.ETag)})
-	h.fireNotifications(r.Context(), destBucket, destTenantID, destKey, "s3:ObjectCreated:Copy", destObj.ETag, destObj.Size)
+	setCustomerKeyHeaders(header, destCustomerKey)
 }
 
 // copySourceOf is the bucket, key and version x-amz-copy-source names; it

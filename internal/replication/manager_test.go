@@ -96,7 +96,6 @@ func setupTestManager(t *testing.T) (*Manager, *MockObjectAdapter) {
 	objectManager := &MockObjectManager{}
 	bucketLister := &MockBucketLister{}
 	config := ReplicationConfig{
-		Enable:          true,
 		WorkerCount:     2,
 		QueueSize:       100,
 		BatchSize:       10,

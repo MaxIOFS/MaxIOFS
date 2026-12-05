@@ -120,7 +120,9 @@ Ceph cluster.
 ## Features
 
 <details>
-<summary><strong>S3 API — 100% compatible</strong></summary>
+<summary><strong>S3 API</strong></summary>
+
+What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.com/reference/s3-compatibility/).
 
 - Core operations: PUT, GET, DELETE, HEAD, LIST (objects and buckets)
 - Multipart uploads with spec-compliant ETag (`hex(MD5(raw_binary_parts))-N`)

@@ -405,7 +405,6 @@ func TestReplicationEndToEnd_WithInMemoryStores(t *testing.T) {
 	require.NoError(t, err)
 
 	config := ReplicationConfig{
-		Enable:          true,
 		WorkerCount:     2,
 		QueueSize:       100,
 		BatchSize:       10,
@@ -574,7 +573,6 @@ func TestSchedulerTriggers(t *testing.T) {
 	require.NoError(t, err)
 
 	config := ReplicationConfig{
-		Enable:          true,
 		WorkerCount:     2,
 		QueueSize:       100,
 		BatchSize:       10,
@@ -690,7 +688,6 @@ func TestReplicationRetries(t *testing.T) {
 	}
 
 	config := ReplicationConfig{
-		Enable:          true,
 		WorkerCount:     1,
 		QueueSize:       10,
 		BatchSize:       10,

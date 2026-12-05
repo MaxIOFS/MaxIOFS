@@ -85,7 +85,9 @@ nav:
   - Getting Started:
       - Installation: getting-started/installation.md
       - First Steps: getting-started/first-steps.md
+      - Migrating from MinIO: getting-started/migrate-from-minio.md
   - Deployment:
+      - Sizing: deployment/sizing.md
       - Single Node: deployment/single-node.md
       - Docker: deployment/docker.md
       - TLS and Reverse Proxy: deployment/reverse-proxy.md
@@ -122,6 +124,7 @@ nav:
   - Reference:
       - Configuration: reference/configuration.md
       - API: reference/api.md
+      - S3 Compatibility: reference/s3-compatibility.md
       - Security: reference/security.md
       - SSO: reference/sso.md
       - Changelog: changelog.md

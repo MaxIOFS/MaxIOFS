@@ -702,71 +702,117 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, "MalformedPOSTRequest", "Unable to parse multipart form: "+err.Error(), bucketName, r)
 		return
 	}
-	field := func(name string) string {
-		if vs := form.Value[name]; len(vs) > 0 {
-			return vs[0]
-		}
-		return ""
-	}
 	// ${filename} in the key is the name of the file sent, as in AWS; the
 	// policy is held to the key it makes.
-	if keys := form.Value["key"]; len(keys) > 0 && form.fileName != "" {
-		keys[0] = strings.ReplaceAll(keys[0], "${filename}", form.fileName)
-	}
+	form.withFileName()
 	// A form without a policy or credentials is anonymous, as in AWS: the
 	// bucket's policy and ACL decide it as they decide a PUT without
 	// credentials.
 	anonymous := anonymousPostForm(form.Value)
-	r, minLen, maxLen, ok := h.postFormPolicy(w, r, bucketName, form, field, anonymous)
-	if !ok || !h.postFormFile(w, r, bucketName, form, minLen, maxLen) {
+	r, ok := h.postFormChecked(w, r, bucketName, form, anonymous)
+	if !ok {
 		return
 	}
-	objectKey := field("key")
+	objectKey := form.field("key")
 	// Refused before anything is written: the caller is told the upload failed.
-	redirect := field("success_action_redirect")
-	if redirect != "" && !strings.HasPrefix(redirect, "http://") && !strings.HasPrefix(redirect, "https://") {
+	redirect := form.field("success_action_redirect")
+	if !redirectAllowed(redirect) {
 		h.writeError(w, "InvalidArgument", "success_action_redirect must be an http or https URL", bucketName, r)
 		return
 	}
-	headers := postFormHeaders(form, field("Content-Type"))
-	user, userExists := auth.GetUserFromContext(r.Context())
-	userExists = userExists && user != nil
-	if (!anonymous && !userExists) ||
-		!h.validateBucketWritePermission(r, user, userExists, h.resolveBucketTenantID(r, bucketName), bucketName, objectKey) {
+	headers := postFormHeaders(form, form.field("Content-Type"))
+	if !h.mayWritePostForm(r, anonymous, bucketName, objectKey) {
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
 		return
 	}
 	if h.writeHeadersRefused(w, r, objectKey, headers, true) {
 		return
 	}
-	cannedACL, ok := h.postFormACL(w, r, bucketName, objectKey, field("acl"))
+	cannedACL, ok := h.postFormACL(w, r, bucketName, objectKey, form.field("acl"))
 	if !ok {
 		return
 	}
-	// SSE-C comes in form fields, read as the headers of a PUT are.
-	for name, values := range form.Value {
+	etag, ok := h.putPostFormObject(w, r, bucketName, objectKey, form, headers, cannedACL)
+	if !ok {
+		return
+	}
+	h.answerPostForm(w, r, bucketName, objectKey, etag, redirect, form.field("success_action_status"))
+}
+
+// field is the value of a field of the form, "" when it has none.
+func (f *postForm) field(name string) string {
+	if vs := f.Value[name]; len(vs) > 0 {
+		return vs[0]
+	}
+	return ""
+}
+
+// withFileName puts the name of the file sent for ${filename} in the key.
+func (f *postForm) withFileName() {
+	if keys := f.Value["key"]; len(keys) > 0 && f.fileName != "" {
+		keys[0] = strings.ReplaceAll(keys[0], "${filename}", f.fileName)
+	}
+}
+
+// setSSECHeaders sets on header the SSE-C fields of the form, read as the
+// headers of a PUT are.
+func (f *postForm) setSSECHeaders(header http.Header) {
+	for name, values := range f.Value {
 		switch lower := strings.ToLower(name); lower {
 		case sseCAlgorithmHeader, sseCKeyHeader, strings.ToLower(sseCKeyMD5Header):
 			if len(values) > 0 {
-				r.Header.Set(lower, values[0])
+				header.Set(lower, values[0])
 			}
 		}
 	}
+}
+
+// redirectAllowed reports whether a form may ask to be redirected to
+// redirect once its upload is done: none, or an http or https URL.
+func redirectAllowed(redirect string) bool {
+	return redirect == "" || strings.HasPrefix(redirect, "http://") || strings.HasPrefix(redirect, "https://")
+}
+
+// postFormChecked holds a form to its policy and checks its file. It gives r
+// as of the signer; false when it answered the request.
+func (h *Handler) postFormChecked(w http.ResponseWriter, r *http.Request, bucketName string, form *postForm, anonymous bool) (*http.Request, bool) {
+	r, minLen, maxLen, ok := h.postFormPolicy(w, r, bucketName, form, form.field, anonymous)
+	return r, ok && h.postFormFile(w, r, bucketName, form, minLen, maxLen)
+}
+
+// mayWritePostForm reports whether the form's object may be written: by its
+// signer when it is signed, and as the bucket lets the signer, or anyone when
+// it is anonymous, write.
+func (h *Handler) mayWritePostForm(r *http.Request, anonymous bool, bucketName, objectKey string) bool {
+	user, userExists := auth.GetUserFromContext(r.Context())
+	userExists = userExists && user != nil
+	if !anonymous && !userExists {
+		return false
+	}
+	return h.validateBucketWritePermission(r, user, userExists, h.resolveBucketTenantID(r, bucketName), bucketName, objectKey)
+}
+
+// putPostFormObject writes the form's file as its object, with the customer
+// key of its SSE-C fields, then its canned ACL. It gives the object's ETag;
+// false when it answered the request.
+func (h *Handler) putPostFormObject(w http.ResponseWriter, r *http.Request, bucketName, objectKey string, form *postForm,
+	headers http.Header, cannedACL string) (string, bool) {
+	form.setSSECHeaders(r.Header)
 	customerKey, ok := h.writeCustomerKey(w, r, bucketName, objectKey)
 	if !ok {
-		return
+		return "", false
 	}
 	bucketPath := h.getBucketPath(r, bucketName)
 	result, err := h.objectManager.PutObject(object.WithWriteKey(r.Context(), customerKey), bucketPath, objectKey, form.file, headers)
 	if err != nil {
 		logrus.WithError(err).WithFields(logrus.Fields{"bucket": bucketName, "key": objectKey}).Error("POST presigned: PutObject failed")
 		h.writeObjectWriteError(w, r, err, bucketName, objectKey)
-		return
+		return "", false
 	}
 	if cannedACL != "" {
 		h.applyObjectCannedACLHeader(r.Context(), bucketPath, objectKey, cannedACL)
 	}
-	h.answerPostForm(w, r, bucketName, objectKey, QuoteETag(result.ETag), redirect, field("success_action_status"))
+	return QuoteETag(result.ETag), true
 }
 
 // postFormPolicy checks a signed form's signature and holds its fields to its
@@ -847,6 +893,7 @@ func (h *Handler) answerPostForm(w http.ResponseWriter, r *http.Request, bucketN
 		if strings.Contains(redirect, "?") {
 			sep = "&"
 		}
+		//nolint:gosec // G710: success_action_redirect, as in S3: http(s) only, after the write
 		http.Redirect(w, r, fmt.Sprintf("%s%sbucket=%s&key=%s&etag=%s",
 			redirect, sep, url.QueryEscape(bucketName), url.QueryEscape(objectKey), url.QueryEscape(etag)), http.StatusSeeOther)
 		return

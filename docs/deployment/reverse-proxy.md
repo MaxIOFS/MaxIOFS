@@ -148,6 +148,17 @@ Without a proxy, give MaxIOFS the certificate and key:
 Both ports then serve HTTPS. The `maxiofs` user must be able to read the
 key file. Restart the service after renewing the certificate.
 
+## Post-quantum key exchange
+
+MaxIOFS's TLS, on both ports and between the nodes of a cluster, offers the
+hybrid post-quantum key exchange `X25519MLKEM768` by default, and `X25519` to a
+client without it. There is nothing to configure.
+
+Behind a proxy, the proxy decides. Caddy 2.10 and later offer it by default,
+and so do nginx and HAProxy built with OpenSSL 3.5 or later, unless
+`ssl_ecdh_curve` (nginx) or `curves` (HAProxy) names the groups without it.
+The client's TLS library must offer it too.
+
 ## Static websites
 
 Buckets can be served as websites under their own host names, such as

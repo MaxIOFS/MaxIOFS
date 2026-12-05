@@ -14,7 +14,8 @@ MaxIOFS exposes two HTTP servers:
 
 ## S3 API (Port 8080)
 
-100% compatible with AWS S3 clients, SDKs, and CLI tools.
+Works with AWS S3 clients, SDKs and CLI tools. What is supported, partial or
+missing, and how MaxIOFS differs from AWS: [S3 Compatibility](s3-compatibility.md).
 
 ### Quick Start
 

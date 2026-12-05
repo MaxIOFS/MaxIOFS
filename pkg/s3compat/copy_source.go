@@ -19,6 +19,41 @@ func (h *Handler) requireCopySourceRead(w http.ResponseWriter, r *http.Request, 
 	return h.requireObjectS3ActionOnVersion(w, r, sourceBucket, sourceKey, action, versionID)
 }
 
+// objectCopy is a copy a request asks for: its source, read with
+// sourceCustomerKey, and its destination, written with destCustomerKey.
+// sourcePath and destPath are the paths of their buckets.
+type objectCopy struct {
+	sourceBucket, sourceKey, sourceVersionID string
+	destBucket, destKey, destTenantID        string
+	sourcePath, destPath                     string
+	sourceCustomerKey, destCustomerKey       []byte
+}
+
+// mayCopyInto checks the caller may read the copy's source and write its
+// destination; it answers a refusal itself.
+func (h *Handler) mayCopyInto(w http.ResponseWriter, r *http.Request, c *objectCopy) bool {
+	if !h.requireCopySourceRead(w, r, c.sourceBucket, c.sourceKey, c.sourceVersionID) {
+		return false
+	}
+	user, userExists := auth.GetUserFromContext(r.Context())
+	if !h.validateBucketWritePermission(r, user, userExists, c.destTenantID, c.destBucket, c.destKey) {
+		h.writeError(w, "AccessDenied", "Access Denied", c.destKey, r)
+		return false
+	}
+	return true
+}
+
+// withCustomerKeys gives the copy the customer keys of its source and of its
+// destination the request sends; it answers a refusal itself.
+func (h *Handler) withCustomerKeys(w http.ResponseWriter, r *http.Request, c *objectCopy) bool {
+	var ok bool
+	if c.sourceCustomerKey, ok = h.customerKey(w, r, copySourceKeyHeaders, c.sourceKey); !ok {
+		return false
+	}
+	c.destCustomerKey, ok = h.writeCustomerKey(w, r, c.destBucket, c.destKey)
+	return ok
+}
+
 // openCopySource opens the object a copy reads: the version asked for, or the
 // latest, read with its customer key and held to the copy's
 // x-amz-copy-source-if-* conditions. A source that is not there is NoSuchKey,

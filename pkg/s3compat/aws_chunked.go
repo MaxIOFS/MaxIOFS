@@ -110,40 +110,10 @@ func (r *AwsChunkedReader) Read(p []byte) (n int, err error) {
 
 // readNextChunk reads and decodes the next chunk from aws-chunked format
 func (r *AwsChunkedReader) readNextChunk() error {
-	// Read chunk size line (hex size + \r\n)
-	sizeLine, err := r.reader.ReadString('\n')
+	chunkSize, signature, err := r.readChunkHeader()
 	if err != nil {
 		return err
 	}
-
-	sizeLine = strings.TrimSpace(sizeLine)
-
-	// Format: {hex-size};chunk-signature={signature}
-	signature := ""
-	if idx := strings.Index(sizeLine, ";"); idx != -1 {
-		signature, _ = strings.CutPrefix(sizeLine[idx+1:], "chunk-signature=")
-		sizeLine = sizeLine[:idx]
-	}
-
-	// Parse chunk size (in hexadecimal)
-	chunkSize, err := strconv.ParseInt(sizeLine, 16, 64)
-	if err != nil {
-		logrus.WithError(err).WithField("size_line", sizeLine).Error("Failed to parse chunk size")
-		return fmt.Errorf("%w: %s", ErrInvalidAwsChunkedSize, sizeLine)
-	}
-	if chunkSize < 0 || chunkSize > maxAwsChunkedChunkSize {
-		logrus.WithFields(logrus.Fields{
-			"size_line":      sizeLine,
-			"chunk_size_dec": chunkSize,
-		}).Warn("AWS chunked: rejected unsafe chunk size")
-		return fmt.Errorf("%w: %s", ErrInvalidAwsChunkedSize, sizeLine)
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"chunk_size_hex": sizeLine,
-		"chunk_size_dec": chunkSize,
-		"total_decoded":  r.decoded,
-	}).Debug("AWS chunked: read chunk header")
 
 	// If chunk size is 0, we've reached the end
 	if chunkSize == 0 {
@@ -155,10 +125,8 @@ func (r *AwsChunkedReader) readNextChunk() error {
 	if err != nil {
 		return fmt.Errorf("failed to read chunk data: %w", err)
 	}
-	if r.signing != nil {
-		if err := r.signing.VerifyChunk(signature, chunkData); err != nil {
-			return fmt.Errorf("a chunk of %d bytes: %w", chunkSize, err)
-		}
+	if err := r.verifyChunk(signature, chunkData); err != nil {
+		return fmt.Errorf("a chunk of %d bytes: %w", chunkSize, err)
 	}
 
 	// Write decoded chunk to buffer
@@ -178,6 +146,54 @@ func (r *AwsChunkedReader) readNextChunk() error {
 	return nil
 }
 
+// verifyChunk checks the signature of a chunk, when the body is signed.
+func (r *AwsChunkedReader) verifyChunk(signature string, data []byte) error {
+	if r.signing == nil {
+		return nil
+	}
+	return r.signing.VerifyChunk(signature, data)
+}
+
+// readChunkHeader reads the line before a chunk: its size, in hexadecimal,
+// and its signature when it has one.
+func (r *AwsChunkedReader) readChunkHeader() (int64, string, error) {
+	// Read chunk size line (hex size + \r\n)
+	sizeLine, err := r.reader.ReadString('\n')
+	if err != nil {
+		return 0, "", err
+	}
+
+	sizeLine = strings.TrimSpace(sizeLine)
+
+	// Format: {hex-size};chunk-signature={signature}
+	signature := ""
+	if idx := strings.Index(sizeLine, ";"); idx != -1 {
+		signature, _ = strings.CutPrefix(sizeLine[idx+1:], "chunk-signature=")
+		sizeLine = sizeLine[:idx]
+	}
+
+	// Parse chunk size (in hexadecimal)
+	chunkSize, err := strconv.ParseInt(sizeLine, 16, 64)
+	if err != nil {
+		logrus.WithError(err).WithField("size_line", sizeLine).Error("Failed to parse chunk size")
+		return 0, "", fmt.Errorf("%w: %s", ErrInvalidAwsChunkedSize, sizeLine)
+	}
+	if chunkSize < 0 || chunkSize > maxAwsChunkedChunkSize {
+		logrus.WithFields(logrus.Fields{
+			"size_line":      sizeLine,
+			"chunk_size_dec": chunkSize,
+		}).Warn("AWS chunked: rejected unsafe chunk size")
+		return 0, "", fmt.Errorf("%w: %s", ErrInvalidAwsChunkedSize, sizeLine)
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"chunk_size_hex": sizeLine,
+		"chunk_size_dec": chunkSize,
+		"total_decoded":  r.decoded,
+	}).Debug("AWS chunked: read chunk header")
+	return chunkSize, signature, nil
+}
+
 // awsTrailer is a trailer of an aws-chunked body.
 type awsTrailer struct{ name, value string }
 
@@ -185,10 +201,8 @@ type awsTrailer struct{ name, value string }
 // checked, then its trailers, whose own signature is checked. Of them the
 // x-amz-checksum-* ones are kept. It gives io.EOF when all holds.
 func (r *AwsChunkedReader) readLastChunk(signature string) error {
-	if r.signing != nil {
-		if err := r.signing.VerifyChunk(signature, nil); err != nil {
-			return fmt.Errorf("the last chunk: %w", err)
-		}
+	if err := r.verifyChunk(signature, nil); err != nil {
+		return fmt.Errorf("the last chunk: %w", err)
 	}
 	trailers, trailerSignature, err := r.readTrailers()
 	if err != nil {

@@ -3230,16 +3230,8 @@ func setIf[T any](field *T, value *T) {
 }
 
 func (s *Server) handleDeleteTenant(w http.ResponseWriter, r *http.Request) {
-	// Only global admins can delete tenants
-	currentUser, userExists := auth.GetUserFromContext(r.Context())
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && currentUser.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Only global administrators can delete tenants", http.StatusForbidden)
+	currentUser := s.requireGlobalAdmin(w, r, "Only global administrators can delete tenants")
+	if currentUser == nil {
 		return
 	}
 
@@ -3273,13 +3265,7 @@ func (s *Server) handleDeleteTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Record tombstone for cluster deletion sync
-	if s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
-		nodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
-		if err := cluster.RecordDeletion(r.Context(), s.db, cluster.EntityTypeTenant, tenantID, nodeID, cluster.DeletedAfter(tenantChanged)); err != nil {
-			logrus.WithError(err).WithField("tenant_id", tenantID).Warn("Failed to record tenant deletion tombstone")
-		}
-	}
+	s.recordTenantDeletion(r.Context(), tenantID, tenantChanged)
 	s.recordIAMDeletions(r.Context(), tenantPolicies)
 
 	// Log audit event for tenant deleted
@@ -3300,6 +3286,18 @@ func (s *Server) handleDeleteTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// recordTenantDeletion records, in a cluster, that the tenant is deleted, for
+// the other nodes to delete it too.
+func (s *Server) recordTenantDeletion(ctx context.Context, tenantID string, changed int64) {
+	if s.clusterManager == nil || !s.clusterManager.IsClusterEnabled() {
+		return
+	}
+	nodeID, _ := s.clusterManager.GetLocalNodeID(ctx)
+	if err := cluster.RecordDeletion(ctx, s.db, cluster.EntityTypeTenant, tenantID, nodeID, cluster.DeletedAfter(changed)); err != nil {
+		logrus.WithError(err).WithField("tenant_id", tenantID).Warn("Failed to record tenant deletion tombstone")
+	}
 }
 
 // emptyTenant deletes a tenant's buckets before the tenant is: one with

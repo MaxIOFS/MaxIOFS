@@ -19,6 +19,7 @@ ports.
 | OS | Linux, Windows or macOS, x64 or arm64 | Linux x64 |
 
 Nothing else is needed at runtime: no database server, no Node.js, no Go.
+For larger setups and clusters, see [Sizing](../deployment/sizing.md).
 
 ## Choose a method
 

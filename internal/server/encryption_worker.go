@@ -333,7 +333,7 @@ func (s *Server) saveEncryptionWorkerState(ctx context.Context, state *encryptio
 // handleEncryptionWorkerStatus returns the worker's persisted progress.
 // GET /api/v1/settings/encryption/worker-status  (global admin only)
 func (s *Server) handleEncryptionWorkerStatus(w http.ResponseWriter, r *http.Request) {
-	if user := s.requireGlobalAdmin(w, r); user == nil {
+	if user := s.requireGlobalAdmin(w, r, encryptionAdminOnly); user == nil {
 		return
 	}
 	s.writeJSON(w, s.loadEncryptionWorkerState(r.Context()))
@@ -343,7 +343,7 @@ func (s *Server) handleEncryptionWorkerStatus(w http.ResponseWriter, r *http.Req
 // the daily re-scan) — e.g. right after upgrading an existing deployment.
 // POST /api/v1/settings/encryption/worker-run  (global admin only)
 func (s *Server) handleEncryptionWorkerRun(w http.ResponseWriter, r *http.Request) {
-	user := s.requireGlobalAdmin(w, r)
+	user := s.requireGlobalAdmin(w, r, encryptionAdminOnly)
 	if user == nil {
 		return
 	}

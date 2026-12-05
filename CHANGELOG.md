@@ -148,6 +148,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A replication destination at `::`, or at a name resolving to it, reached the server itself: it is refused as `127.0.0.1` is.
 - A replication rule with a destination secret key under 8 characters could not be read once saved, and the rules of its tenant could no longer be listed.
 - A replication rule to a destination the server may not reach was answered as a server error, without the reason: it is refused with `400` and the reason.
+- An internal failure reading a bucket's Object Lock configuration was answered `200` with an empty body: it is answered `500 InternalError`.
+- An aws-chunked body with a chunk size that is not hexadecimal, or too large, was answered `500`: it is answered `400 InvalidRequest`.
+- `LastModified`, `Initiated` and `RetainUntilDate` in S3 responses were written in the server's time zone: they are written in UTC to the millisecond, as in AWS.
+- An S3 request for an analytics, metrics or Intelligent-Tiering configuration was taken as the bucket's own request: a DELETE deleted an empty bucket. It is answered `501 NotImplemented`, as is a `PUT` of an object's torrent, which wrote the object over.
 - A browser that opened the S3 port at an IPv6 address was sent to an address without brackets instead of the console.
 
 ## [1.11.0] - 2026-11-22

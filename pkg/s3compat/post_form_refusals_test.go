@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,4 +72,24 @@ func TestPresignedPost_ARedirectNotToTheWebIsRefusedBeforeWriting(t *testing.T) 
 	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	_, _, err := env.objectManager.GetObject(ctx, env.tenantID+"/forms", "redirected.txt")
 	assert.Error(t, err, "nothing written")
+}
+
+// A form whose policy allows more than 2 KB of user metadata is refused as
+// a PUT is, and nothing is written.
+func TestPresignedPost_MoreThan2KBOfMetadataIsRefused(t *testing.T) {
+	env := setupPresignedPostEnv(t)
+	defer env.cleanup()
+	ctx := context.Background()
+	require.NoError(t, env.bucketManager.CreateBucket(ctx, env.tenantID, "big-meta", env.userID))
+	big := strings.Repeat("x", 3000)
+	req := buildPostPresignedRequest(t, "big-meta", "doc.txt", []byte("data"), "", env.accessKey, env.secretKey,
+		[]interface{}{[]interface{}{"eq", "$x-amz-meta-big", big}}, map[string]string{"x-amz-meta-big": big})
+	w := httptest.NewRecorder()
+	env.router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "MetadataTooLarge")
+	listing, err := env.objectManager.ListObjects(ctx, env.tenantID+"/big-meta", "", "", "", 10)
+	require.NoError(t, err)
+	assert.Empty(t, listing.Objects, "nothing written")
 }

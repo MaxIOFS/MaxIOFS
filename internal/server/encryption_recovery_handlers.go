@@ -48,16 +48,21 @@ func (s *Server) handleReceiveKEKSync(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
 }
 
+// encryptionAdminOnly refuses the encryption settings to anyone but a global
+// administrator.
+const encryptionAdminOnly = "Forbidden: only global admins can manage encryption recovery"
+
 // requireGlobalAdmin resolves the requesting user and enforces global-admin
-// access. Returns nil (after writing the error response) when access is denied.
-func (s *Server) requireGlobalAdmin(w http.ResponseWriter, r *http.Request) *auth.User {
+// access, refused with denied. Returns nil (after writing the error response)
+// when access is denied.
+func (s *Server) requireGlobalAdmin(w http.ResponseWriter, r *http.Request, denied string) *auth.User {
 	user, exists := auth.GetUserFromContext(r.Context())
 	if !exists {
 		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
 		return nil
 	}
 	if !auth.IsAdminUser(r.Context()) || user.TenantID != "" {
-		s.writeError(w, "Forbidden: only global admins can manage encryption recovery", http.StatusForbidden)
+		s.writeError(w, denied, http.StatusForbidden)
 		return nil
 	}
 	return user
@@ -67,7 +72,7 @@ func (s *Server) requireGlobalAdmin(w http.ResponseWriter, r *http.Request) *aut
 // recovery bundle has ever been downloaded.
 // GET /api/v1/settings/encryption/recovery-status
 func (s *Server) handleEncryptionRecoveryStatus(w http.ResponseWriter, r *http.Request) {
-	if user := s.requireGlobalAdmin(w, r); user == nil {
+	if user := s.requireGlobalAdmin(w, r, encryptionAdminOnly); user == nil {
 		return
 	}
 	if s.kekStore == nil {
@@ -132,7 +137,7 @@ func (s *Server) noteRecoveryBundle(ctx context.Context, at int64) {
 
 // handleRotateKEK creates a new current KEK version.
 func (s *Server) handleRotateKEK(w http.ResponseWriter, r *http.Request) {
-	user := s.requireGlobalAdmin(w, r)
+	user := s.requireGlobalAdmin(w, r, encryptionAdminOnly)
 	if user == nil {
 		return
 	}
@@ -177,7 +182,7 @@ func (s *Server) handleRotateKEK(w http.ResponseWriter, r *http.Request) {
 // bundle file and marks it as downloaded.
 // POST /api/v1/settings/encryption/recovery-bundle  body: {"passphrase": "..."}
 func (s *Server) handleDownloadRecoveryBundle(w http.ResponseWriter, r *http.Request) {
-	user := s.requireGlobalAdmin(w, r)
+	user := s.requireGlobalAdmin(w, r, encryptionAdminOnly)
 	if user == nil {
 		return
 	}

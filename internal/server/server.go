@@ -227,81 +227,17 @@ func New(cfg *config.Config) (*Server, error) {
 	// Auth manager first: it owns the SQLite DB, which the KEK bootstrap
 	// (below) needs before the object manager can be created.
 	authManager := auth.NewManager(cfg.Auth, cfg.DataDir)
-
-	if err := auth.SeedBootstrapAccessKey(context.Background(), authManager); err != nil {
-		return nil, err
-	}
-
-	// Initialize settings manager (uses same SQLite DB as auth)
-	db, ok := authManager.GetDB().(*sql.DB)
-	if !ok {
-		return nil, fmt.Errorf("failed to get SQLite database from auth manager")
-	}
-
-	// Bootstrap the encryption KEK: DB value → seed from config.yaml → generate.
-	// The DB is the source of truth; the config key is only ever a seed.
-	kekStore, err := kek.Bootstrap(db, cfg.Storage.EncryptionKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to bootstrap encryption KEK: %w", err)
-	}
-
-	// The secret identity provider secrets, replication destination keys and
-	// share link keys are encrypted with lives in the database as well. The
-	// first start stores the one they were encrypted with: auth.encryption_secret,
-	// or else an explicit auth.jwt_secret; a generated JWT secret changed every
-	// start, so it is not one.
-	encSecret, err := encsecret.Bootstrap(db, cfg.Auth.EncryptionSecret, jwtSecretSeed(cfg))
+	db, kekStore, encSecret, err := openSecrets(cfg, authManager)
 	if err != nil {
 		return nil, err
 	}
-	authManager.(interface{ SetEncryptionSecret(func() string) }).SetEncryptionSecret(encSecret.Current)
 
 	objectManager := object.NewManager(storageBackend, metadataStore, cfg.Storage, object.WithKEKProvider(kekStore), object.WithDataDir(cfg.DataDir))
-
-	// Connect object manager to bucket manager for metrics updates
-	if om, ok := objectManager.(interface {
-		SetBucketManager(interface {
-			IncrementObjectCount(ctx context.Context, tenantID, name string, sizeBytes int64) error
-			DecrementObjectCount(ctx context.Context, tenantID, name string, sizeBytes int64) error
-			AdjustBucketSize(ctx context.Context, tenantID, name string, sizeDelta int64) error
-		})
-	}); ok {
-		om.SetBucketManager(bucketManager)
-	}
-	settingsManager, err := settings.NewManager(db, logrus.StandardLogger())
-	if err != nil {
-		return nil, fmt.Errorf("failed to create settings manager: %w", err)
-	}
-
-	// Initialize logging manager
-	loggingManager := logging.NewManager(logrus.StandardLogger())
-	loggingManager.SetSettingsManager(settingsManager)
-
-	// Initialize logging target store (database-backed multiple targets)
-	if err := loggingManager.InitTargetStore(db); err != nil {
-		logrus.WithError(err).Warn("Failed to initialize logging target store, using legacy settings")
-	}
-
-	auditManager, err := openAudit(cfg, settingsManager, authManager, bucketManager)
+	settingsManager, loggingManager, auditManager, err := openSettings(cfg, db, authManager, bucketManager)
 	if err != nil {
 		return nil, err
 	}
-
-	// Connect settings manager to auth manager for dynamic rate limiting and session config
-	if am, ok := authManager.(interface{ SetSettingsManager(auth.SettingsManager) }); ok {
-		am.SetSettingsManager(settingsManager)
-	}
-
-	// Connect object manager to auth manager for tenant quota updates
-	if om, ok := objectManager.(interface {
-		SetAuthManager(interface {
-			IncrementTenantStorage(ctx context.Context, tenantID string, bytes int64) error
-			DecrementTenantStorage(ctx context.Context, tenantID string, bytes int64) error
-			CheckTenantStorageQuota(ctx context.Context, tenantID string, additionalBytes int64) error
-		})
-	}); ok {
-		om.SetAuthManager(authManager)
-	}
+	connectObjectManager(objectManager, bucketManager, authManager)
 
 	reg := &registry{}
 
@@ -336,13 +272,7 @@ func New(cfg *config.Config) (*Server, error) {
 
 	// Initialize lifecycle worker
 	lifecycleWorker := supervise(reg, "lifecycle", lifecycle.NewWorker(bucketManager, objectManager, metadataStore))
-	lifecycleWorker.SetDefaultAbortIncompleteDays(func() int {
-		days, err := settingsManager.GetInt("storage.abort_incomplete_multipart_days")
-		if err != nil {
-			return 0
-		}
-		return days
-	})
+	lifecycleWorker.SetDefaultAbortIncompleteDays(abortIncompleteDays(settingsManager))
 
 	// Initialize inventory manager and worker
 	inventoryManager := inventory.NewManager(db)
@@ -354,49 +284,18 @@ func New(cfg *config.Config) (*Server, error) {
 	encSecret.SetReencrypters(share.Reencrypt, replication.ReencryptCredentials, idpkg.ReencryptSecrets, idpkg.ReencryptSessionTokens)
 	reportUnreadableCredentials(encSecret)
 
-	// Initialize replication manager
-	replicationConfig := replication.ReplicationConfig{
-		Enable:                  true, // Now enabled with AWS SDK implementation
-		WorkerCount:             5,
-		QueueSize:               1000,
-		BatchSize:               100,
-		RetryInterval:           5 * time.Minute,
-		MaxRetries:              3,
-		CleanupInterval:         24 * time.Hour,
-		RetentionDays:           30,
-		CredentialEncryptionKey: encSecret.Current, // AES-256-GCM encrypt destination_secret_key at rest
-		AllowInternalEndpoints:  cfg.Replication.AllowInternalEndpoints,
-	}
-	if replicationConfig.AllowInternalEndpoints {
-		logrus.Warn("Replication SSRF protection disabled: allow_internal_endpoints is true — private/internal IPs are reachable")
-	}
-	// Create adapters for replication manager
-	objectManagerAdapted := &objectManagerAdapter{mgr: objectManager}
-	objectAdapter := replication.NewRealObjectAdapter(objectManagerAdapted)
-	bucketLister := &bucketListerAdapter{mgr: objectManager}
-	replicationManager, err := replication.NewManager(db, replicationConfig, objectAdapter, objectManagerAdapted, bucketLister)
+	replicationManager, err := newReplicationManager(cfg, db, encSecret, objectManager)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create replication manager: %w", err)
+		return nil, err
 	}
 
 	// Initialize cluster schema (uses same SQLite DB as auth and replication)
-	if err := cluster.InitSchema(db); err != nil {
-		return nil, fmt.Errorf("failed to initialize cluster schema: %w", err)
-	}
-
-	if err := cluster.InitReplicationSchema(db); err != nil {
-		return nil, fmt.Errorf("failed to initialize cluster replication schema: %w", err)
+	if err := initClusterSchemas(db); err != nil {
+		return nil, err
 	}
 
 	clusterManager := cluster.NewManager(db, cfg.PublicAPIURL, clusterURLOf(cfg))
-
-	lifecycleWorker.SetTaskObserver(taskObserver)
-	inventoryWorker.SetTaskObserver(taskObserver)
-	replicationManager.SetTaskObserver(taskObserver)
-	clusterManager.SetTaskObserver(taskObserver)
-	if auditManager != nil {
-		auditManager.SetTaskObserver(taskObserver)
-	}
+	observeTasks(taskObserver, lifecycleWorker, inventoryWorker, replicationManager, clusterManager, auditManager)
 
 	// Get local node ID from cluster config (if cluster is initialized)
 	supervise(reg, "replication", replicationManager)
@@ -439,16 +338,7 @@ func New(cfg *config.Config) (*Server, error) {
 	// nodes that were offline during a KEK rotation).
 	globalConfigSyncMgr.SetKEKProvider(kekStore)
 
-	// The manager tells the entries whose data this node holds by its ID.
-	if setter, ok := objectManager.(object.LocalNodeSetter); ok {
-		setter.SetLocalNode(func() string {
-			config, err := clusterManager.GetConfig(context.Background())
-			if err != nil || !config.IsClusterEnabled {
-				return ""
-			}
-			return config.NodeID
-		})
-	}
+	setLocalNode(objectManager, clusterManager)
 
 	// The HA layer decides on every write whether the cluster replicates it, so
 	// a cluster created or joined while running replicates without a restart.
@@ -487,14 +377,7 @@ func New(cfg *config.Config) (*Server, error) {
 	// The copies a removed node held, and those of every write once a day,
 	// are repaired.
 	clusterManager.OnNodeRemoved(func(string) { haSyncWorker.StartRepair(context.Background()) })
-	// A node that leaves the cluster keeps only the writes it holds.
-	clusterManager.OnLeft(func(localID string) {
-		haSyncWorker.Spawn(func() {
-			if err := haSyncWorker.DropEntriesHeldElsewhere(context.Background(), localID); err != nil {
-				logrus.WithError(err).Warn("Some writes the cluster holds were not dropped from this node")
-			}
-		})
-	})
+	clusterManager.OnLeft(dropEntriesHeldElsewhere(haSyncWorker))
 	antiEntropyScrubber.AfterCycle(func() { haSyncWorker.StartRepair(context.Background()) })
 	antiEntropyScrubber.SetPlaceWrites(haSyncWorker.PlaceWrites)
 
@@ -502,30 +385,7 @@ func New(cfg *config.Config) (*Server, error) {
 	// it can capture the notification hub for SSE emission.
 	var deadNodeReconciler *cluster.DeadNodeReconciler
 
-	// Create HTTP servers
-	httpServer := &http.Server{
-		Addr:              cfg.Listen,
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-
-	consoleServer := &http.Server{
-		Addr:              cfg.ConsoleListen,
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-	// A notification stream never ends of itself: a shutdown ends them.
-	consoleServer.RegisterOnShutdown(notificationHub.CloseStreams)
-
-	clusterListen := cfg.ClusterListen
-	if clusterListen == "" {
-		clusterListen = ":8082"
-	}
-	clusterServer := &http.Server{
-		Addr:              clusterListen,
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	httpServer, consoleServer, clusterServer := newHTTPServers(cfg, notificationHub)
 
 	apiRateLimiter := supervise(reg, "apiRateLimiter", auth.NewAPIRateLimiter())
 
@@ -603,10 +463,7 @@ func New(cfg *config.Config) (*Server, error) {
 	})
 
 	server.wireCallbacks(bucketManager)
-	// The notifications the console kept apart before are the bucket's own.
-	if err := notifications.MoveToBuckets(context.Background(), metadataStore, server.bucketManager); err != nil {
-		logrus.WithError(err).Warn("Notifications set in the console could not all be moved to their buckets")
-	}
+	moveConsoleNotifications(metadataStore, server.bucketManager)
 	server.dropOrphanedBucketState(context.Background())
 	server.bucketManager = &clientBuckets{Manager: server.bucketManager, s: server}
 
@@ -616,6 +473,213 @@ func New(cfg *config.Config) (*Server, error) {
 	}
 
 	return server, nil
+}
+
+// openSecrets seeds the bootstrap access key and opens what the stores are
+// encrypted with: the KEK of the objects and the secret of the stored
+// credentials, both kept in the database the auth manager owns.
+func openSecrets(cfg *config.Config, authManager auth.Manager) (*sql.DB, *kek.Store, *encsecret.Store, error) {
+	if err := auth.SeedBootstrapAccessKey(context.Background(), authManager); err != nil {
+		return nil, nil, nil, err
+	}
+
+	// Initialize settings manager (uses same SQLite DB as auth)
+	db, ok := authManager.GetDB().(*sql.DB)
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("failed to get SQLite database from auth manager")
+	}
+
+	// Bootstrap the encryption KEK: DB value → seed from config.yaml → generate.
+	// The DB is the source of truth; the config key is only ever a seed.
+	kekStore, err := kek.Bootstrap(db, cfg.Storage.EncryptionKey)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to bootstrap encryption KEK: %w", err)
+	}
+
+	// The secret identity provider secrets, replication destination keys and
+	// share link keys are encrypted with lives in the database as well. The
+	// first start stores the one they were encrypted with: auth.encryption_secret,
+	// or else an explicit auth.jwt_secret; a generated JWT secret changed every
+	// start, so it is not one.
+	encSecret, err := encsecret.Bootstrap(db, cfg.Auth.EncryptionSecret, jwtSecretSeed(cfg))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	authManager.(interface{ SetEncryptionSecret(func() string) }).SetEncryptionSecret(encSecret.Current)
+	return db, kekStore, encSecret, nil
+}
+
+// openSettings opens the settings the console changes, the logging they set
+// and the audit log, and gives the settings to the auth manager.
+func openSettings(cfg *config.Config, db *sql.DB, authManager auth.Manager, bucketManager bucket.Manager) (*settings.Manager, *logging.Manager, *audit.Manager, error) {
+	settingsManager, err := settings.NewManager(db, logrus.StandardLogger())
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to create settings manager: %w", err)
+	}
+
+	// Initialize logging manager
+	loggingManager := logging.NewManager(logrus.StandardLogger())
+	loggingManager.SetSettingsManager(settingsManager)
+
+	// Initialize logging target store (database-backed multiple targets)
+	if err := loggingManager.InitTargetStore(db); err != nil {
+		logrus.WithError(err).Warn("Failed to initialize logging target store, using legacy settings")
+	}
+
+	auditManager, err := openAudit(cfg, settingsManager, authManager, bucketManager)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// Connect settings manager to auth manager for dynamic rate limiting and session config
+	if am, ok := authManager.(interface{ SetSettingsManager(auth.SettingsManager) }); ok {
+		am.SetSettingsManager(settingsManager)
+	}
+	return settingsManager, loggingManager, auditManager, nil
+}
+
+// connectObjectManager gives the object manager the bucket manager, for the
+// bucket counts, and the auth manager, for the tenant quotas.
+func connectObjectManager(objectManager object.Manager, bucketManager bucket.Manager, authManager auth.Manager) {
+	if om, ok := objectManager.(interface {
+		SetBucketManager(interface {
+			IncrementObjectCount(ctx context.Context, tenantID, name string, sizeBytes int64) error
+			DecrementObjectCount(ctx context.Context, tenantID, name string, sizeBytes int64) error
+			AdjustBucketSize(ctx context.Context, tenantID, name string, sizeDelta int64) error
+		})
+	}); ok {
+		om.SetBucketManager(bucketManager)
+	}
+	if om, ok := objectManager.(interface {
+		SetAuthManager(interface {
+			IncrementTenantStorage(ctx context.Context, tenantID string, bytes int64) error
+			DecrementTenantStorage(ctx context.Context, tenantID string, bytes int64) error
+			CheckTenantStorageQuota(ctx context.Context, tenantID string, additionalBytes int64) error
+		})
+	}); ok {
+		om.SetAuthManager(authManager)
+	}
+}
+
+// abortIncompleteDays is the storage.abort_incomplete_multipart_days setting,
+// 0 when it cannot be read.
+func abortIncompleteDays(settingsManager *settings.Manager) func() int {
+	return func() int {
+		days, err := settingsManager.GetInt("storage.abort_incomplete_multipart_days")
+		if err != nil {
+			return 0
+		}
+		return days
+	}
+}
+
+// newReplicationManager is the replication manager, its destination keys
+// encrypted with the stored credentials' secret. Its workers, queue, retries
+// and retention are the replication package's defaults.
+func newReplicationManager(cfg *config.Config, db *sql.DB, encSecret *encsecret.Store, objectManager object.Manager) (*replication.Manager, error) {
+	replicationConfig := replication.ReplicationConfig{
+		CredentialEncryptionKey: encSecret.Current, // AES-256-GCM encrypt destination_secret_key at rest
+		AllowInternalEndpoints:  cfg.Replication.AllowInternalEndpoints,
+	}
+	if replicationConfig.AllowInternalEndpoints {
+		logrus.Warn("Replication SSRF protection disabled: allow_internal_endpoints is true — private/internal IPs are reachable")
+	}
+	// Create adapters for replication manager
+	objectManagerAdapted := &objectManagerAdapter{mgr: objectManager}
+	objectAdapter := replication.NewRealObjectAdapter(objectManagerAdapted)
+	bucketLister := &bucketListerAdapter{mgr: objectManager}
+	replicationManager, err := replication.NewManager(db, replicationConfig, objectAdapter, objectManagerAdapted, bucketLister)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create replication manager: %w", err)
+	}
+	return replicationManager, nil
+}
+
+func initClusterSchemas(db *sql.DB) error {
+	if err := cluster.InitSchema(db); err != nil {
+		return fmt.Errorf("failed to initialize cluster schema: %w", err)
+	}
+	if err := cluster.InitReplicationSchema(db); err != nil {
+		return fmt.Errorf("failed to initialize cluster replication schema: %w", err)
+	}
+	return nil
+}
+
+// observeTasks tells observer of each run of the background tasks.
+func observeTasks(observer bgwork.TaskObserver, lifecycleWorker *lifecycle.Worker, inventoryWorker *inventory.Worker,
+	replicationManager *replication.Manager, clusterManager *cluster.Manager, auditManager *audit.Manager) {
+	lifecycleWorker.SetTaskObserver(observer)
+	inventoryWorker.SetTaskObserver(observer)
+	replicationManager.SetTaskObserver(observer)
+	clusterManager.SetTaskObserver(observer)
+	if auditManager != nil {
+		auditManager.SetTaskObserver(observer)
+	}
+}
+
+// setLocalNode tells the object manager, which knows the entries whose data
+// this node holds by its ID, the ID of this node in a cluster.
+func setLocalNode(objectManager object.Manager, clusterManager *cluster.Manager) {
+	setter, ok := objectManager.(object.LocalNodeSetter)
+	if !ok {
+		return
+	}
+	setter.SetLocalNode(func() string {
+		config, err := clusterManager.GetConfig(context.Background())
+		if err != nil || !config.IsClusterEnabled {
+			return ""
+		}
+		return config.NodeID
+	})
+}
+
+// dropEntriesHeldElsewhere is what a node that leaves the cluster does: it
+// keeps only the writes it holds.
+func dropEntriesHeldElsewhere(haSyncWorker *cluster.HASyncWorker) func(localID string) {
+	return func(localID string) {
+		haSyncWorker.Spawn(func() {
+			if err := haSyncWorker.DropEntriesHeldElsewhere(context.Background(), localID); err != nil {
+				logrus.WithError(err).Warn("Some writes the cluster holds were not dropped from this node")
+			}
+		})
+	}
+}
+
+// newHTTPServers are the servers of the S3 API, the console and the cluster,
+// the cluster's on port 8082 unless another is set.
+func newHTTPServers(cfg *config.Config, notificationHub *NotificationHub) (httpServer, consoleServer, clusterServer *http.Server) {
+	httpServer = &http.Server{
+		Addr:              cfg.Listen,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	consoleServer = &http.Server{
+		Addr:              cfg.ConsoleListen,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	// A notification stream never ends of itself: a shutdown ends them.
+	consoleServer.RegisterOnShutdown(notificationHub.CloseStreams)
+
+	clusterListen := cfg.ClusterListen
+	if clusterListen == "" {
+		clusterListen = ":8082"
+	}
+	clusterServer = &http.Server{
+		Addr:              clusterListen,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return httpServer, consoleServer, clusterServer
+}
+
+// moveConsoleNotifications makes the notifications the console kept apart
+// before the bucket's own.
+func moveConsoleNotifications(store *metadata.PebbleStore, buckets bucket.Manager) {
+	if err := notifications.MoveToBuckets(context.Background(), store, buckets); err != nil {
+		logrus.WithError(err).Warn("Notifications set in the console could not all be moved to their buckets")
+	}
 }
 
 // clusterURLOf is where the other nodes reach this one: the host of the
@@ -1399,7 +1463,46 @@ func (s *Server) setupRoutes() error {
 
 	// Create subrouter for authenticated S3 API routes
 	s3Router := apiRouter.PathPrefix("/").Subrouter()
+	apiHandler := s.newAPIHandler()
 
+	// Start S3 access logger (delivers requests to configured target buckets)
+	s.accessLogger = supervise(s.componentRegistry(), "accessLogger", NewBucketAccessLogger(s.bucketManager, s.objectManager, s.bucketTenant))
+	s.useS3Middleware(s3Router, apiHandler)
+
+	// AWS STS and IAM query protocols on POST /. Registered before the
+	// S3 routes, which only claim GET/HEAD on "/", so the two never compete.
+	s3Router.HandleFunc("/", s.handleAWSQueryRequest).Methods("POST")
+
+	// Register API routes on the authenticated subrouter
+	apiHandler.RegisterRoutes(s3Router)
+
+	s.httpServer.Handler = logS3APIRequests(s.proxyTrust(), handlers.RecoveryHandler()(
+		websiteServingMiddleware(s,
+			virtualHostedStyleMiddleware(apiRouter, s.config.PublicAPIURL),
+		),
+	))
+
+	// Setup console routes (Web UI)
+	consoleRouter := newRouter()
+	s.setupConsoleRoutes(consoleRouter)
+	s.consoleRouter = consoleRouter
+
+	// Wrap the console router with a basePath-stripping handler.
+	consoleHandler := withoutBasePath(extractBasePath(s.config.PublicConsoleURL), consoleRouter)
+	s.consoleServer.Handler = handlers.RecoveryHandler()(middleware.ConsoleHeaders(s.consoleScriptHash)(consoleHandler))
+
+	// Setup cluster inter-node routes (dedicated port, not exposed to clients)
+	if s.clusterServer != nil {
+		clusterRouter := newRouter()
+		s.setupClusterRoutes(clusterRouter)
+		s.clusterServer.Handler = handlers.RecoveryHandler()(clusterRouter)
+	}
+
+	return nil
+}
+
+// newAPIHandler is the handler of the S3 API, given what the server has.
+func (s *Server) newAPIHandler() *api.Handler {
 	// Create a wrapper for shareManager to match the interface expected by api.NewHandler
 	shareManagerWrapper := &shareManagerAdapter{mgr: s.shareManager}
 
@@ -1418,16 +1521,7 @@ func (s *Server) setupRoutes() error {
 	)
 	apiHandler.SetIAMSTSEndpointResolver(s.iamSTSEndpointForSOSAPI)
 	apiHandler.SetTenantUsage(s.tenantStorage)
-	if s.clusterManager != nil {
-		apiHandler.SetClusterSpace(s.clusterManager.Space)
-	}
-	apiHandler.SetBackgroundRunner(func() context.Context {
-		if s.serverCtx != nil {
-			return s.serverCtx
-		}
-		return context.Background()
-	}, s.goWorker)
-
+	apiHandler.SetBackgroundRunner(s.backgroundContext, s.goWorker)
 	if s.inventoryManager != nil {
 		apiHandler.SetInventoryManager(s.inventoryManager)
 	}
@@ -1435,12 +1529,15 @@ func (s *Server) setupRoutes() error {
 		apiHandler.SetReplicationManager(s.replicationManager)
 	}
 	if s.clusterManager != nil {
+		apiHandler.SetClusterSpace(s.clusterManager.Space)
 		apiHandler.SetUploadRouter(s.clusterManager)
 	}
+	return apiHandler
+}
 
-	// Start S3 access logger (delivers requests to configured target buckets)
-	s.accessLogger = supervise(s.componentRegistry(), "accessLogger", NewBucketAccessLogger(s.bucketManager, s.objectManager, s.bucketTenant))
-
+// useS3Middleware puts on the S3 routes, in this order, what every request
+// goes through before its handler.
+func (s *Server) useS3Middleware(s3Router *mux.Router, apiHandler *api.Handler) {
 	// Apply middleware only to S3 subrouter (not to /metrics)
 	// Log every S3 request at Info (logrus) first so "first probe" (e.g. VEEAM capabilities) is visible
 	s3Router.Use(middleware.S3RequestLog)
@@ -1474,9 +1571,7 @@ func (s *Server) setupRoutes() error {
 	}
 	if s.config.Auth.EnableAuth {
 		s3Router.Use(s.authManager.Middleware())
-	}
-	// Per-user S3 API rate limiting (security.ratelimit_api_per_second)
-	if s.config.Auth.EnableAuth {
+		// Per-user S3 API rate limiting (security.ratelimit_api_per_second)
 		s3Router.Use(auth.APIRateLimitMiddleware(s.settingsManager, s.apiRateLimiter, func(r *http.Request) string {
 			return getClientIP(r, s.proxyTrust())
 		}))
@@ -1496,37 +1591,6 @@ func (s *Server) setupRoutes() error {
 
 	// S3 access logging: capture every request after auth so the user is in context.
 	s3Router.Use(s.s3AccessLoggingMiddleware())
-
-	// AWS STS and IAM query protocols on POST /. Registered before the
-	// S3 routes, which only claim GET/HEAD on "/", so the two never compete.
-	s3Router.HandleFunc("/", s.handleAWSQueryRequest).Methods("POST")
-
-	// Register API routes on the authenticated subrouter
-	apiHandler.RegisterRoutes(s3Router)
-
-	s.httpServer.Handler = logS3APIRequests(s.proxyTrust(), handlers.RecoveryHandler()(
-		websiteServingMiddleware(s,
-			virtualHostedStyleMiddleware(apiRouter, s.config.PublicAPIURL),
-		),
-	))
-
-	// Setup console routes (Web UI)
-	consoleRouter := newRouter()
-	s.setupConsoleRoutes(consoleRouter)
-	s.consoleRouter = consoleRouter
-
-	// Wrap the console router with a basePath-stripping handler.
-	consoleHandler := withoutBasePath(extractBasePath(s.config.PublicConsoleURL), consoleRouter)
-	s.consoleServer.Handler = handlers.RecoveryHandler()(middleware.ConsoleHeaders(s.consoleScriptHash)(consoleHandler))
-
-	// Setup cluster inter-node routes (dedicated port, not exposed to clients)
-	if s.clusterServer != nil {
-		clusterRouter := newRouter()
-		s.setupClusterRoutes(clusterRouter)
-		s.clusterServer.Handler = handlers.RecoveryHandler()(clusterRouter)
-	}
-
-	return nil
 }
 
 // metricsEndpoint serves Prometheus metrics while metrics.enabled is on, to a

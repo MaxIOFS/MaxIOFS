@@ -4,7 +4,6 @@ import (
 	"encoding/xml"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/auth"
@@ -32,23 +31,23 @@ type ListVersionsResult struct {
 
 // VersionEntry represents a single object version
 type VersionEntry struct {
-	Key          string    `xml:"Key"`
-	VersionId    string    `xml:"VersionId"`
-	IsLatest     bool      `xml:"IsLatest"`
-	LastModified time.Time `xml:"LastModified"`
-	ETag         string    `xml:"ETag"`
-	Size         int64     `xml:"Size"`
-	Owner        Owner     `xml:"Owner"`
-	StorageClass string    `xml:"StorageClass"`
+	Key          string `xml:"Key"`
+	VersionId    string `xml:"VersionId"`
+	IsLatest     bool   `xml:"IsLatest"`
+	LastModified s3Time `xml:"LastModified"`
+	ETag         string `xml:"ETag"`
+	Size         int64  `xml:"Size"`
+	Owner        Owner  `xml:"Owner"`
+	StorageClass string `xml:"StorageClass"`
 }
 
 // DeleteMarker represents a delete marker in versioning
 type DeleteMarker struct {
-	Key          string    `xml:"Key"`
-	VersionId    string    `xml:"VersionId"`
-	IsLatest     bool      `xml:"IsLatest"`
-	LastModified time.Time `xml:"LastModified"`
-	Owner        Owner     `xml:"Owner"`
+	Key          string `xml:"Key"`
+	VersionId    string `xml:"VersionId"`
+	IsLatest     bool   `xml:"IsLatest"`
+	LastModified s3Time `xml:"LastModified"`
+	Owner        Owner  `xml:"Owner"`
 }
 
 func (h *Handler) ListBucketVersions(w http.ResponseWriter, r *http.Request) {
@@ -113,7 +112,7 @@ func (h *Handler) ListBucketVersions(w http.ResponseWriter, r *http.Request) {
 				Key:          encodeStr(ver.Key),
 				VersionId:    versionID,
 				IsLatest:     ver.IsLatest,
-				LastModified: ver.LastModified,
+				LastModified: s3Time(ver.LastModified),
 				Owner:        owner,
 			})
 			continue
@@ -122,7 +121,7 @@ func (h *Handler) ListBucketVersions(w http.ResponseWriter, r *http.Request) {
 			Key:          encodeStr(ver.Key),
 			VersionId:    versionID,
 			IsLatest:     ver.IsLatest,
-			LastModified: ver.LastModified,
+			LastModified: s3Time(ver.LastModified),
 			ETag:         QuoteETag(ver.ETag),
 			Size:         ver.Size,
 			Owner:        owner,

@@ -65,6 +65,12 @@ func TestSTSSessionCompoundOperations(t *testing.T) {
 				copied := signedSessionRequest(env, sess, "PUT", "/allowed/copied", "", source)
 				require.Equal(t, http.StatusForbidden, copied.Code, copied.Body.String())
 			}
+			require.Equal(t, http.StatusNotFound, signedSessionRequest(env, sess, "GET", "/allowed/copied", "", "").Code,
+				"a copy of a source refused writes nothing")
+			refused := signedSessionRequest(env, sess, "PUT", "/secret/copied", "", "/allowed/source")
+			require.Equal(t, http.StatusForbidden, refused.Code, refused.Body.String())
+			_, _, err = env.objectManager.GetObject(ctx, env.tenantID+"/secret", "copied")
+			require.Error(t, err, "nor does one to a destination refused")
 			copied := signedSessionRequest(env, sess, "PUT", "/allowed/copied", "", "/allowed/source")
 			require.Equal(t, http.StatusOK, copied.Code, copied.Body.String())
 			read := signedSessionRequest(env, sess, "GET", "/allowed/copied", "", "")
@@ -76,6 +82,9 @@ func TestSTSSessionCompoundOperations(t *testing.T) {
 			partPath := "/allowed/multipart?partNumber=1&uploadId=" + upload.UploadID
 			part := signedSessionRequest(env, sess, "PUT", partPath, "", "/secret/private")
 			require.Equal(t, http.StatusForbidden, part.Code, part.Body.String())
+			parts, err := env.objectManager.ListParts(ctx, upload.UploadID)
+			require.NoError(t, err)
+			require.Empty(t, parts, "a part copy refused uploads nothing")
 			part = signedSessionRequest(env, sess, "PUT", partPath, "", "/allowed/source")
 			require.Equal(t, http.StatusOK, part.Code, part.Body.String())
 

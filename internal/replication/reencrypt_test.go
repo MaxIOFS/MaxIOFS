@@ -29,7 +29,7 @@ func TestReencryptRewritesTheDestinationKeys(t *testing.T) {
 	require.NoError(t, migrations.NewMigrationManager(db, nil).Migrate())
 	ctx := context.Background()
 	key := "old"
-	m, err := NewManager(db, ReplicationConfig{Enable: true, WorkerCount: 1, QueueSize: 10, BatchSize: 1,
+	m, err := NewManager(db, ReplicationConfig{WorkerCount: 1, QueueSize: 10, BatchSize: 1,
 		RetryInterval: time.Minute, MaxRetries: 1, CleanupInterval: time.Hour, RetentionDays: 1,
 		CredentialEncryptionKey: func() string { return key }}, &MockObjectAdapter{}, &MockObjectManager{}, &MockBucketLister{})
 	require.NoError(t, err)

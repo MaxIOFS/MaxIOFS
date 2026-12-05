@@ -653,26 +653,11 @@ type Buckets struct {
 }
 
 type BucketInfo struct {
-	Name         string    `xml:"Name"`
-	CreationDate time.Time `xml:"CreationDate"`
+	Name         string `xml:"Name"`
+	CreationDate s3Time `xml:"CreationDate"`
 	// BucketRegion: AWS includes this in ListBuckets; some clients (e.g. VEEAM) may use it
 	// to detect region-aware backends and adjust behavior (e.g. multi-bucket option).
 	BucketRegion string `xml:"BucketRegion,omitempty"`
-}
-
-// MarshalXML serializes CreationDate in UTC with Z suffix and optional BucketRegion, matching AWS S3 format.
-func (b BucketInfo) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
-	type bucketInfoAlias struct {
-		Name         string `xml:"Name"`
-		CreationDate string `xml:"CreationDate"`
-		BucketRegion string `xml:"BucketRegion,omitempty"`
-	}
-	out := bucketInfoAlias{
-		Name:         b.Name,
-		CreationDate: b.CreationDate.UTC().Format("2006-01-02T15:04:05.000Z"),
-		BucketRegion: b.BucketRegion,
-	}
-	return e.EncodeElement(out, start)
 }
 
 type ListBucketResult struct {
@@ -707,13 +692,32 @@ type ListBucketResultV2 struct {
 	CommonPrefixes        []CommonPrefix `xml:"CommonPrefixes"`
 }
 
+// s3TimeLayout is how AWS writes a time in an S3 document: UTC, to the
+// millisecond.
+const s3TimeLayout = "2006-01-02T15:04:05.000Z"
+
+// s3Time is a time of an S3 document, written in s3TimeLayout.
+type s3Time time.Time
+
+func (t s3Time) MarshalText() ([]byte, error) {
+	return []byte(time.Time(t).UTC().Format(s3TimeLayout)), nil
+}
+
+// UnmarshalText reads a time as time.Time does.
+func (t *s3Time) UnmarshalText(text []byte) error {
+	var parsed time.Time
+	err := parsed.UnmarshalText(text)
+	*t = s3Time(parsed)
+	return err
+}
+
 type ObjectInfo struct {
-	Key          string    `xml:"Key"`
-	LastModified time.Time `xml:"LastModified"`
-	ETag         string    `xml:"ETag"`
-	Size         int64     `xml:"Size"`
-	StorageClass string    `xml:"StorageClass"`
-	Owner        *Owner    `xml:"Owner,omitempty"`
+	Key          string `xml:"Key"`
+	LastModified s3Time `xml:"LastModified"`
+	ETag         string `xml:"ETag"`
+	Size         int64  `xml:"Size"`
+	StorageClass string `xml:"StorageClass"`
+	Owner        *Owner `xml:"Owner,omitempty"`
 }
 
 type CommonPrefix struct {
@@ -810,7 +814,7 @@ func (h *Handler) ListBuckets(w http.ResponseWriter, r *http.Request) {
 	for i, bucket := range filteredBuckets {
 		result.Buckets.Bucket[i] = BucketInfo{
 			Name:         bucket.Name,
-			CreationDate: bucket.CreatedAt,
+			CreationDate: s3Time(bucket.CreatedAt),
 			BucketRegion: "us-east-1",
 		}
 	}
@@ -824,7 +828,7 @@ func (h *Handler) CreateBucket(w http.ResponseWriter, r *http.Request) {
 	addS3CompatHeaders(w)
 	userAgent := r.Header.Get("User-Agent")
 	isVeeam := isVeeamClient(userAgent)
-	if isVeeam && (strings.HasPrefix(bucketName, "veeamtest-") || strings.HasPrefix(bucketName, "veeam-test-bucket")) {
+	if isVeeam && isVeeamTestBucket(bucketName) {
 		writeVeeamTestBucketRefusal(w, bucketName, userAgent)
 		return
 	}
@@ -867,6 +871,12 @@ func (h *Handler) CreateBucket(w http.ResponseWriter, r *http.Request) {
 	// Value is always "/{bucketName}" regardless of addressing style.
 	w.Header().Set("Location", "/"+bucketName)
 	w.WriteHeader(http.StatusOK)
+}
+
+// isVeeamTestBucket reports whether a bucket is one of those Veeam creates to
+// probe for auto-provisioning.
+func isVeeamTestBucket(bucketName string) bool {
+	return strings.HasPrefix(bucketName, "veeamtest-") || strings.HasPrefix(bucketName, "veeam-test-bucket")
 }
 
 // writeVeeamTestBucketRefusal refuses Veeam the test buckets it creates to
@@ -1277,7 +1287,7 @@ func (h *Handler) ListObjects(w http.ResponseWriter, r *http.Request) {
 	for i, obj := range listResult.Objects {
 		result.Contents[i] = ObjectInfo{
 			Key:          encodeStr(obj.Key),
-			LastModified: obj.LastModified,
+			LastModified: s3Time(obj.LastModified),
 			ETag:         QuoteETag(obj.ETag),
 			Size:         obj.Size,
 			StorageClass: storageClassOrStandard(obj.StorageClass),
@@ -1443,7 +1453,7 @@ func (h *Handler) ListObjectsV2(w http.ResponseWriter, r *http.Request) {
 	for i, obj := range listResult.Objects {
 		info := ObjectInfo{
 			Key:          encodeStrV2(obj.Key),
-			LastModified: obj.LastModified,
+			LastModified: s3Time(obj.LastModified),
 			ETag:         QuoteETag(obj.ETag),
 			Size:         obj.Size,
 			StorageClass: storageClassOrStandard(obj.StorageClass),
@@ -1471,15 +1481,8 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 
 	// Check if user is authenticated
 	user, userExists := auth.GetUserFromContext(r.Context())
-
-	if isVeeamSOSAPIObject(objectKey) {
-		if !userExists {
-			h.writeError(w, "AccessDenied", "Authentication required", objectKey, r)
-			return
-		}
-		if h.handleVeeamSOSAPIObject(w, r, objectKey) {
-			return
-		}
+	if h.answeredSOSAPIObject(w, r, objectKey, userExists) {
+		return
 	}
 
 	logrus.WithFields(logrus.Fields{
@@ -1490,20 +1493,62 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 		"hasAuth":    r.Header.Get("Authorization") != "",
 	}).Debug("GetObject: User authentication status")
 
+	target, ok := h.readableObject(w, r, user, userExists, bucketName, objectKey)
+	if !ok {
+		return
+	}
+	customerKey, ok := h.customerKey(w, r, objectKeyHeaders, target.key)
+	if !ok {
+		return
+	}
+	versionID := r.URL.Query().Get("versionId")
+	obj, reader, err := h.objectManager.GetObject(object.WithReadKey(r.Context(), customerKey), target.path, target.key, versionID)
+	if err != nil {
+		h.writeGetObjectError(w, r, target.path, target.bucket, target.key, versionID, err)
+		return
+	}
+	defer reader.Close()
+	if h.writeCustomerKeyError(w, r, target.key, object.CheckCustomerKey(obj, customerKey)) {
+		return
+	}
+	setCustomerKeyHeaders(w.Header(), customerKey)
+	h.serveObject(w, r, obj, reader, target)
+}
+
+// answeredSOSAPIObject answers a GET of a Veeam SOSAPI object, which only an
+// authenticated user reads. False when objectKey is not one, or the stored
+// object answers it.
+func (h *Handler) answeredSOSAPIObject(w http.ResponseWriter, r *http.Request, objectKey string, userExists bool) bool {
+	if !isVeeamSOSAPIObject(objectKey) {
+		return false
+	}
+	if !userExists {
+		h.writeError(w, "AccessDenied", "Authentication required", objectKey, r)
+		return true
+	}
+	return h.handleVeeamSOSAPIObject(w, r, objectKey)
+}
+
+// objectRead is the object a GET reads: its bucket and key, those of the
+// share when a share allows it, and the bucket's path.
+type objectRead struct {
+	bucket, key, path string
+}
+
+// readableObject is the object the request reads, once it may: a presigned
+// URL arrives with its signer as the user, set by HandlePresignedRequest, so
+// a signature alone grants nothing. An anonymous request is allowed by an
+// active share of the object; without one, the bucket's public access
+// decides. False when it answered the request.
+func (h *Handler) readableObject(w http.ResponseWriter, r *http.Request, user *auth.User, userExists bool, bucketName, objectKey string) (objectRead, bool) {
 	// Extract actual bucket tenant ID for permission checking. Global buckets
 	// keep an empty tenant even when the requester is tenant-scoped.
 	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	// A presigned URL arrives here with its signer as the user, set by
-	// HandlePresignedRequest: a signature alone grants nothing.
-	// An anonymous request is allowed by an active share of the object;
-	// without one, the bucket's public access decides.
 	var shareTenantID string
 	allowedByShare := false
 	if !userExists {
 		bucketName, objectKey, shareTenantID, allowedByShare = h.sharedObject(r, bucketName, objectKey)
 	}
-
 	bucketPath := h.resolveBucketPath(r, bucketName, shareTenantID)
 
 	logrus.WithFields(logrus.Fields{
@@ -1515,30 +1560,18 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 	}).Debug("GetObject: Using bucketPath")
 
 	if !h.validateBucketReadPermission(w, r, user, userExists, allowedByShare, tenantID, bucketName, objectKey) {
-		return
+		return objectRead{}, false
 	}
-	overrides := responseOverrides(r.URL.Query())
-	if len(overrides) > 0 && !userExists {
+	if len(responseOverrides(r.URL.Query())) > 0 && !userExists {
 		h.writeError(w, "InvalidRequest", "Request specific response headers cannot be used for anonymous GET requests.", objectKey, r)
-		return
+		return objectRead{}, false
 	}
+	return objectRead{bucket: bucketName, key: objectKey, path: bucketPath}, true
+}
 
-	customerKey, ok := h.customerKey(w, r, objectKeyHeaders, objectKey)
-	if !ok {
-		return
-	}
-	versionID := r.URL.Query().Get("versionId")
-	obj, reader, err := h.objectManager.GetObject(object.WithReadKey(r.Context(), customerKey), bucketPath, objectKey, versionID)
-	if err != nil {
-		h.writeGetObjectError(w, r, bucketPath, bucketName, objectKey, versionID, err)
-		return
-	}
-	defer reader.Close()
-	if h.writeCustomerKeyError(w, r, objectKey, object.CheckCustomerKey(obj, customerKey)) {
-		return
-	}
-	setCustomerKeyHeaders(w.Header(), customerKey)
-
+// serveObject answers a GET of obj, read from reader: the part or the range
+// asked, or all of it, when its conditions hold.
+func (h *Handler) serveObject(w http.ResponseWriter, r *http.Request, obj *object.Object, reader io.ReadCloser, target objectRead) {
 	if !h.validateConditionalHeaders(w, r, obj.ETag, obj.LastModified) {
 		return
 	}
@@ -1548,12 +1581,12 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 	var partStart, partEnd int64
 	if r.URL.Query().Has("partNumber") {
 		var refused bool
-		if partStart, partEnd, partsCount, refused = h.readPart(w, r, obj, objectKey); refused {
+		if partStart, partEnd, partsCount, refused = h.readPart(w, r, obj, target.key); refused {
 			return
 		}
 	}
 
-	rangeStart, rangeEnd, isRangeRequest, ok := h.readRange(w, r, obj, bucketName, objectKey, partStart, partEnd, partsCount)
+	rangeStart, rangeEnd, isRangeRequest, ok := h.readRange(w, r, obj, target.bucket, target.key, partStart, partEnd, partsCount)
 	if !ok {
 		return
 	}
@@ -1568,17 +1601,13 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	dlLimiter := h.tenantBandwidthLimiter(r.Context(), r, bucketName)
-
+	// A send that fails has nothing left to answer: the response has begun.
+	dlLimiter := h.tenantBandwidthLimiter(r.Context(), r, target.bucket)
 	if isRangeRequest {
-		if err := h.sendRangeResponse(r.Context(), w, reader, rangeStart, rangeEnd, obj.Size, dlLimiter); err != nil {
-			return
-		}
-	} else {
-		if err := h.sendFullResponse(r.Context(), w, reader, obj.Size, dlLimiter); err != nil {
-			return
-		}
+		_ = h.sendRangeResponse(r.Context(), w, reader, rangeStart, rangeEnd, obj.Size, dlLimiter)
+		return
 	}
+	_ = h.sendFullResponse(r.Context(), w, reader, obj.Size, dlLimiter)
 }
 
 // userIDOrNil is the ID of user, "nil" when there is none, for a log line.
@@ -2113,13 +2142,7 @@ func (h *Handler) PutBucketVersioning(w http.ResponseWriter, r *http.Request) {
 
 // Additional placeholder methods for object lock, policies, etc.
 func (h *Handler) GetObjectLockConfiguration(w http.ResponseWriter, r *http.Request) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			logrus.WithFields(logrus.Fields{
-				"panic": rec,
-			}).Error("PANIC in GetObjectLockConfiguration")
-		}
-	}()
+	defer h.answerPanic(w, r, "GetObjectLockConfiguration")
 
 	vars := mux.Vars(r)
 	bucketName := vars["bucket"]
@@ -2209,14 +2232,7 @@ func (h *Handler) GetObjectLockConfiguration(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *Handler) PutObjectLockConfiguration(w http.ResponseWriter, r *http.Request) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			logrus.WithFields(logrus.Fields{
-				"panic": rec,
-			}).Error("PANIC in PutObjectLockConfiguration")
-			h.writeError(w, "InternalError", "Internal server error", "", r)
-		}
-	}()
+	defer h.answerPanic(w, r, "PutObjectLockConfiguration")
 
 	bucketName := mux.Vars(r)["bucket"]
 	logrus.WithFields(logrus.Fields{
@@ -2234,36 +2250,22 @@ func (h *Handler) PutObjectLockConfiguration(w http.ResponseWriter, r *http.Requ
 		"bucket":   bucketName,
 	}).Debug("PutObjectLockConfiguration - Got tenantID")
 
-	bucketInfo, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
-	if err != nil {
-		if isBucketNotFound(err) {
-			logrus.Debug("PutObjectLockConfiguration - Bucket not found")
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		logrus.WithError(err).Error("PutObjectLockConfiguration - Failed to get bucket info")
-		h.writeError(w, "InternalError", "Failed to retrieve bucket info", bucketName, r)
+	bucketInfo, ok := h.objectLockBucket(w, r, tenantID, bucketName)
+	if !ok {
 		return
 	}
-
 	newConfig, ok := h.parseObjectLockConfigXML(w, r, bucketName)
 	if !ok {
 		return
 	}
 	// Refused before anything changes: Object Lock is not turned on for a
 	// configuration that is not taken.
-	if !objectLockRuleValid(newConfig) {
-		msg := "The XML you provided was not well-formed or did not validate against our published schema"
-		if newConfig.Rule.DefaultRetention == nil {
-			msg = "Object Lock Rule element must include DefaultRetention"
-		}
-		h.writeError(w, "MalformedXML", msg, bucketName, r)
+	if refusal := objectLockRuleRefusal(newConfig); refusal != "" {
+		h.writeError(w, "MalformedXML", refusal, bucketName, r)
 		return
 	}
-	if bucketInfo.ObjectLock == nil || !bucketInfo.ObjectLock.ObjectLockEnabled {
-		if bucketInfo, ok = h.turnOnObjectLock(w, r, tenantID, bucketName, bucketInfo, newConfig); !ok {
-			return
-		}
+	if bucketInfo, ok = h.withObjectLockOn(w, r, tenantID, bucketName, bucketInfo, newConfig); !ok {
+		return
 	}
 	applyObjectLockRule(bucketName, bucketInfo, newConfig)
 
@@ -2285,22 +2287,59 @@ func isBucketNotFound(err error) bool {
 		errors.Is(err, object.ErrBucketNotFound)
 }
 
-// objectLockRuleValid reports whether a configuration's rule, if it has one,
-// is a default retention that is valid.
-func objectLockRuleValid(cfg *ObjectLockConfiguration) bool {
-	if cfg.Rule == nil {
-		return true
+// answerPanic answers a request whose handler panicked with an internal
+// error, and logs the panic.
+func (h *Handler) answerPanic(w http.ResponseWriter, r *http.Request, operation string) {
+	if rec := recover(); rec != nil {
+		logrus.WithFields(logrus.Fields{
+			"panic": rec,
+		}).Error("PANIC in " + operation)
+		h.writeError(w, "InternalError", "Internal server error", "", r)
 	}
-	retention := cfg.Rule.DefaultRetention
-	return retention != nil && bucket.ValidateDefaultRetention(retention.Mode, retention.Days, retention.Years) == nil
 }
 
-// turnOnObjectLock turns Object Lock on for a bucket that exists, as AWS
-// allows: the configuration must enable it and the bucket's versioning be
-// Enabled; it is never turned off again. It answers a refusal itself, and
-// gives the bucket as it is after.
-func (h *Handler) turnOnObjectLock(w http.ResponseWriter, r *http.Request, tenantID, bucketName string,
+// objectLockBucket is the bucket whose Object Lock configuration is set; it
+// answers a bucket that is not there, or cannot be read, itself.
+func (h *Handler) objectLockBucket(w http.ResponseWriter, r *http.Request, tenantID, bucketName string) (*bucket.Bucket, bool) {
+	bucketInfo, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
+	switch {
+	case err == nil:
+		return bucketInfo, true
+	case isBucketNotFound(err):
+		logrus.Debug("PutObjectLockConfiguration - Bucket not found")
+		h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
+	default:
+		logrus.WithError(err).Error("PutObjectLockConfiguration - Failed to get bucket info")
+		h.writeError(w, "InternalError", "Failed to retrieve bucket info", bucketName, r)
+	}
+	return nil, false
+}
+
+// objectLockRuleRefusal is why a configuration's rule is refused, "" when it
+// has none or its default retention is valid.
+func objectLockRuleRefusal(cfg *ObjectLockConfiguration) string {
+	if cfg.Rule == nil {
+		return ""
+	}
+	retention := cfg.Rule.DefaultRetention
+	switch {
+	case retention == nil:
+		return "Object Lock Rule element must include DefaultRetention"
+	case bucket.ValidateDefaultRetention(retention.Mode, retention.Days, retention.Years) != nil:
+		return "The XML you provided was not well-formed or did not validate against our published schema"
+	}
+	return ""
+}
+
+// withObjectLockOn is the bucket with Object Lock on. It is turned on for a
+// bucket that exists as AWS allows: the configuration must enable it and the
+// bucket's versioning be Enabled; it is never turned off again. It answers a
+// refusal itself.
+func (h *Handler) withObjectLockOn(w http.ResponseWriter, r *http.Request, tenantID, bucketName string,
 	bucketInfo *bucket.Bucket, cfg *ObjectLockConfiguration) (*bucket.Bucket, bool) {
+	if bucketInfo.ObjectLock != nil && bucketInfo.ObjectLock.ObjectLockEnabled {
+		return bucketInfo, true
+	}
 	if cfg.ObjectLockEnabled != "Enabled" {
 		h.writeError(w, "MalformedXML",
 			"The XML you provided was not well-formed or did not validate against our published schema", bucketName, r)
@@ -3727,6 +3766,8 @@ func (h *Handler) writeObjectWriteError(w http.ResponseWriter, r *http.Request, 
 		h.writeError(w, "InvalidDigest", err.Error(), objectKey, r)
 	case errors.Is(err, object.ErrUnknownChecksum):
 		h.writeError(w, "InvalidRequest", err.Error(), objectKey, r)
+	case errors.Is(err, ErrInvalidAwsChunkedSize):
+		h.writeError(w, "InvalidRequest", "The aws-chunked body is malformed", objectKey, r)
 	case errors.Is(err, auth.ErrChunkSignatureMismatch):
 		h.writeError(w, "SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided.", objectKey, r)
 	case errors.Is(err, auth.ErrContentSHA256Mismatch):
@@ -3999,11 +4040,13 @@ func (h *Handler) RestoreObject(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// GetObjectTorrent handles GET /{bucket}/{object}?torrent.
-// BitTorrent manifests are not implemented. Returns 501 NotImplemented.
-func (h *Handler) GetObjectTorrent(w http.ResponseWriter, r *http.Request) {
-	objectKey := getObjectKey(r)
-	h.writeError(w, "NotImplemented", "GetObjectTorrent is not supported", objectKey, r)
+// NotImplemented answers a request S3 has and MaxIOFS does not serve.
+func (h *Handler) NotImplemented(w http.ResponseWriter, r *http.Request) {
+	resource := mux.Vars(r)["bucket"]
+	if key := getObjectKey(r); key != "" {
+		resource = key
+	}
+	h.writeError(w, "NotImplemented", "A header you provided implies functionality that is not implemented", resource, r)
 }
 
 // userCanPerformS3Action asks the user's policies whether they allow a specific

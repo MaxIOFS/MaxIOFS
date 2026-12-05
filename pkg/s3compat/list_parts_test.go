@@ -60,3 +60,25 @@ func TestAnUploadsPartsAreListedAPageAtATime(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, code, body)
 	assert.Contains(t, body, "NoSuchUpload")
 }
+
+// An upload's parts are listed in the storage class the upload was created
+// in, STANDARD when it named none.
+func TestAnUploadsPartsAreListedInItsStorageClass(t *testing.T) {
+	env := setupCompleteS3Environment(t)
+	defer env.cleanup()
+	ctx := context.Background()
+	require.NoError(t, env.bucketManager.CreateBucket(ctx, env.tenantID, "classes", env.userID))
+	for class, want := range map[string]string{"": "STANDARD", "STANDARD_IA": "STANDARD_IA"} {
+		headers := http.Header{}
+		if class != "" {
+			headers.Set("x-amz-storage-class", class)
+		}
+		upload, err := env.objectManager.CreateMultipartUpload(ctx, env.tenantID+"/classes", want+".bin", headers)
+		require.NoError(t, err)
+		code, body := s3Call(t, env, "GET", "/classes/"+want+".bin?uploadId="+upload.UploadID, "")
+		require.Equal(t, http.StatusOK, code, body)
+		var result ListPartsResult
+		require.NoError(t, xml.Unmarshal([]byte(body), &result))
+		assert.Equal(t, want, result.StorageClass)
+	}
+}

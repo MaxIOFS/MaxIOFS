@@ -17,7 +17,7 @@ except the reverse proxy.
 
 Put the data directory on a filesystem with room to grow. MaxIOFS stops
 accepting writes at 99.5% of the disk (`507 InsufficientStorage`); reads and
-deletes keep working.
+deletes keep working. See [Sizing](sizing.md).
 
 ## 1. Service account and directories
 

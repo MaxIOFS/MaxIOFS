@@ -105,7 +105,6 @@ type ReplicationMetrics struct {
 
 // ReplicationConfig contains configuration for the replication manager
 type ReplicationConfig struct {
-	Enable                  bool          `json:"enable"`
 	WorkerCount             int           `json:"worker_count"`
 	QueueSize               int           `json:"queue_size"`
 	BatchSize               int           `json:"batch_size"`
