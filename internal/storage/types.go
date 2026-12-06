@@ -33,7 +33,10 @@ const (
 	MetadataCustomerDEKIVField     = "customer-dek-iv"
 )
 
-// MetadataGeneratedKey marks a metadata map that was derived from the bytes on
+// MetadataGeneratedKey marks metadata derived from the bytes on disk, for an
+// object without a sidecar. Such metadata has no encrypted flag. The marker
+// lets the object layer refuse an encrypted object that lost its sidecar,
+// instead of serving its ciphertext as plaintext.
 const MetadataGeneratedKey = "maxiofs-metadata-generated"
 
 // Common storage errors

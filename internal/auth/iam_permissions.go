@@ -95,7 +95,9 @@ func (s *SQLiteStore) IsResourceScopedAction(action string) (bool, error) {
 	return scoped == 1, nil
 }
 
-// GetUserPermissions reads back what a user may do, so the console can show the
+// GetUserPermissions reads what a user may do, for the console's checkboxes.
+// It gives the effective permissions, its role's included: most of a user's
+// permissions come from its role.
 func (s *SQLiteStore) GetUserPermissions(userID string) (*UserPermissions, error) {
 	var roles []string
 	if user, err := s.GetUserByID(userID); err == nil {
@@ -311,7 +313,8 @@ func subtractInherited(permissions *UserPermissions, inherited map[string]map[st
 	return out
 }
 
-// expandWildcardActions turns a wildcard into the permissions it covers, so a
+// expandWildcardActions turns a wildcard into the permissions it covers, so
+// the console's checkboxes show what "*" means.
 func expandWildcardActions(actions []string) []string {
 	var out []string
 	for _, action := range actions {
@@ -417,7 +420,8 @@ func (am *authManager) HasExactPermissionInTenant(userID string, roles []string,
 	return namesOnEveryResource(documents, action)
 }
 
-// CountDirectPolicies returns how many policies are attached to each of the
+// CountDirectPolicies counts the policies attached to each of the users, in
+// one query per kind, not two per user.
 func (s *SQLiteStore) CountDirectPolicies(userIDs []string) (map[string]int, error) {
 	counts := make(map[string]int, len(userIDs))
 	if len(userIDs) == 0 {

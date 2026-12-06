@@ -465,7 +465,9 @@ func (m *LeaderManager) hasPeers(ctx context.Context) bool {
 	return len(nodes) > 1
 }
 
-// electionDelay is how long a node waits before campaigning once it notices the
+// electionDelay is how long a node waits before campaigning once it notices
+// the lease lapsed: random, up to two renew intervals, so the nodes do not
+// campaign at once.
 func electionDelay() time.Duration {
 	return time.Duration(rand.Int63n(int64(RenewInterval * 2))) //nolint:gosec // G404: election jitter
 }

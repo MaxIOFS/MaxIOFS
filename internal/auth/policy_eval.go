@@ -87,7 +87,9 @@ func ParseIAMPolicy(raw string, maxBytes int) (*Policy, error) {
 	return &policy, nil
 }
 
-// EvaluateIAMDocuments applies a set of policy documents to one
+// EvaluateIAMDocuments applies policy documents to one action and resource.
+// A Deny in any document wins; without an Allow the answer is no. A document
+// that does not parse denies.
 func EvaluateIAMDocuments(documents []string, action, resource string) bool {
 	allowed, denied := evaluateIAMDocuments(documents, action, resource)
 	return allowed && !denied

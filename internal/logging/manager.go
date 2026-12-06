@@ -317,7 +317,7 @@ func (m *Manager) TestTarget(id string) error {
 	return m.TestTargetConfig(cfg)
 }
 
-// TestTargetConfig tests a target configuration without saving it
+// TestTargetConfig tests a target configuration without saving it.
 func (m *Manager) TestTargetConfig(cfg *TargetConfig) error {
 	output, err := m.createOutputFromConfig(cfg)
 	if err != nil {

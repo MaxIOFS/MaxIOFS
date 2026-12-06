@@ -70,7 +70,10 @@ func NewDynamicProxyClient(getTLS func() *tls.Config) *ProxyClient {
 	return p
 }
 
-// buildHTTPClient builds the client that carries S3 requests to the node that
+// buildHTTPClient builds the client that carries S3 requests, data included,
+// to another node. It has no overall Timeout: that would cap object size. The
+// transport bounds connecting, TLS and the response headers; internal/transfer
+// bounds the body by progress.
 func buildHTTPClient(tlsCfg *tls.Config) *http.Client {
 	transport := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,

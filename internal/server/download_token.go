@@ -26,7 +26,10 @@ func matchedRouteName(r *http.Request) string {
 	return ""
 }
 
-// downloadResource is the identity a token is bound to: the tenant, the bucket,
+// downloadResource is what a token is bound to: tenant, bucket, key and
+// version. The mint signs it and the redeeming request is checked against it,
+// so a token opens one object. Two tenants may have buckets of the same name.
+// A NUL separates the values, so no combination spells another.
 func downloadResource(tenantID, bucketName, objectKey, versionID string) string {
 	return strings.Join([]string{"object", tenantID, bucketName, objectKey, versionID}, "\x00")
 }
@@ -38,7 +41,9 @@ func downloadZipResource(tenantID, bucketName, prefix string) string {
 	return strings.Join([]string{"zip", tenantID, bucketName, prefix}, "\x00")
 }
 
-// downloadRequestTarget reports the object a request is for, and whether the
+// downloadRequestTarget reports the object a request is for, and whether it
+// is the download route. Only GET on that exact route takes a token: the
+// "/objects/{key}" prefix also matches "/objects/{key}/acl".
 func (s *Server) downloadRequestTarget(r *http.Request) (tenantID, bucketName, objectKey, versionID string, ok bool) {
 	if r.Method != http.MethodGet {
 		return "", "", "", "", false

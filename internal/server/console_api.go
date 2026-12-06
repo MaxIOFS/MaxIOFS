@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/acl"
@@ -1635,54 +1636,14 @@ func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
-	currentUser := s.getAuthUser(r)
-	if currentUser == nil || !s.isAdmin(currentUser) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	userID := mux.Vars(r)["user"]
+	targetUser, ok := s.administeredUser(w, r, userID)
+	if !ok {
 		return
 	}
-
-	vars := mux.Vars(r)
-	userID := vars["user"]
-
-	// Verify tenant ownership
-	targetUser, err := s.authManager.GetUser(r.Context(), userID)
-	if err != nil {
-		if err == auth.ErrUserNotFound {
-			s.writeError(w, "User not found", http.StatusNotFound)
-		} else {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-		}
+	if status, message := s.lastAdminRefusal(r.Context(), targetUser); status != 0 {
+		s.writeError(w, message, status)
 		return
-	}
-
-	if !s.isGlobalAdmin(currentUser) && targetUser.TenantID != currentUser.TenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
-	// --- Last-admin guard ---
-	// The last active global administrator by the admin role is not deleted.
-	if isGlobalAdminByRole(targetUser) && targetUser.Status == auth.UserStatusActive {
-		another, err := s.anotherGlobalAdminByRole(r.Context(), targetUser.ID)
-		if err != nil {
-			s.writeError(w, "Failed to verify admin count", http.StatusInternalServerError)
-			return
-		}
-		if !another {
-			s.writeError(w, "Cannot delete the last global admin with the admin role. Give the role to another user first.", http.StatusConflict)
-			return
-		}
-	}
-	if targetUser.TenantID != "" && s.isAdmin(targetUser) {
-		n, err := s.countTenantAdmins(r.Context(), targetUser.TenantID)
-		if err != nil {
-			s.writeError(w, "Failed to verify tenant admin count", http.StatusInternalServerError)
-			return
-		}
-		if n <= 1 {
-			s.writeError(w, "Cannot delete the last tenant administrator. Assign another tenant administrator first, or delete the tenant with force=true.", http.StatusConflict)
-			return
-		}
 	}
 
 	userChanged := s.changedAt(r.Context(), cluster.EntityTypeUser, userID)
@@ -1691,29 +1652,51 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Failed to read what the user holds: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	// Delete user
 	if err := s.authManager.DeleteUser(r.Context(), userID); err != nil {
-		if err == auth.ErrUserNotFound {
-			s.writeError(w, "User not found", http.StatusNotFound)
-		} else if errors.Is(err, auth.ErrIAMDeleteConflict) {
-			s.writeError(w, err.Error(), http.StatusConflict)
-		} else {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-		}
+		s.writeUserError(w, err)
 		return
 	}
-
-	// Record tombstone for cluster deletion sync
-	if s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
-		nodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
-		if err := cluster.RecordDeletion(r.Context(), s.db, cluster.EntityTypeUser, userID, nodeID, cluster.DeletedAfter(userChanged)); err != nil {
-			logrus.WithError(err).WithField("user_id", userID).Warn("Failed to record user deletion tombstone")
-		}
-	}
+	s.recordClusterDeletion(r.Context(), cluster.EntityTypeUser, userID, userChanged, "user")
 	s.recordIAMDeletions(r.Context(), userPolicies)
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// writeUserError answers a user that could not be read or deleted.
+func (s *Server) writeUserError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, auth.ErrUserNotFound):
+		s.writeError(w, "User not found", http.StatusNotFound)
+	case errors.Is(err, auth.ErrIAMDeleteConflict):
+		s.writeError(w, err.Error(), http.StatusConflict)
+	default:
+		s.writeError(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+// lastAdminRefusal is why target is not deleted, as a status and a message,
+// or 0: the last active global administrator by the admin role, and the last
+// administrator of a tenant, stay.
+func (s *Server) lastAdminRefusal(ctx context.Context, target *auth.User) (int, string) {
+	if isGlobalAdminByRole(target) && target.Status == auth.UserStatusActive {
+		another, err := s.anotherGlobalAdminByRole(ctx, target.ID)
+		if err != nil {
+			return http.StatusInternalServerError, "Failed to verify admin count"
+		}
+		if !another {
+			return http.StatusConflict, "Cannot delete the last global admin with the admin role. Give the role to another user first."
+		}
+	}
+	if target.TenantID != "" && s.isAdmin(target) {
+		n, err := s.countTenantAdmins(ctx, target.TenantID)
+		if err != nil {
+			return http.StatusInternalServerError, "Failed to verify tenant admin count"
+		}
+		if n <= 1 {
+			return http.StatusConflict, "Cannot delete the last tenant administrator. Assign another tenant administrator first, or delete the tenant with force=true."
+		}
+	}
+	return 0, ""
 }
 
 // Account lockout handlers
@@ -2193,53 +2176,32 @@ func (s *Server) validatePasswordPolicy(password string) string {
 	if v, err := s.settingsManager.GetInt("security.password_min_length"); err == nil && v > 0 {
 		minLen = v
 	}
-	if len(password) < minLen {
+	if utf8.RuneCountInString(password) < minLen {
 		return fmt.Sprintf("Password must be at least %d characters", minLen)
 	}
-
-	requireUpper, _ := s.settingsManager.GetBool("security.password_require_uppercase")
-	if requireUpper {
-		hasUpper := false
-		for _, r := range password {
-			if unicode.IsUpper(r) {
-				hasUpper = true
-				break
-			}
-		}
-		if !hasUpper {
-			return "Password must contain at least one uppercase letter"
+	// bcrypt, which keeps the password, takes 72 bytes at most.
+	if len(password) > 72 {
+		return "Password must be at most 72 bytes"
+	}
+	for _, rule := range passwordClassRules {
+		if required, _ := s.settingsManager.GetBool(rule.setting); required && strings.IndexFunc(password, rule.has) < 0 {
+			return rule.message
 		}
 	}
-
-	requireNumbers, _ := s.settingsManager.GetBool("security.password_require_numbers")
-	if requireNumbers {
-		hasDigit := false
-		for _, r := range password {
-			if unicode.IsDigit(r) {
-				hasDigit = true
-				break
-			}
-		}
-		if !hasDigit {
-			return "Password must contain at least one number"
-		}
-	}
-
-	requireSpecial, _ := s.settingsManager.GetBool("security.password_require_special")
-	if requireSpecial {
-		hasSpecial := false
-		for _, r := range password {
-			if unicode.IsPunct(r) || unicode.IsSymbol(r) {
-				hasSpecial = true
-				break
-			}
-		}
-		if !hasSpecial {
-			return "Password must contain at least one special character"
-		}
-	}
-
 	return ""
+}
+
+// passwordClassRules are the classes of character the settings may require
+// of a password, with the message of one that lacks it.
+var passwordClassRules = []struct {
+	setting string
+	has     func(rune) bool
+	message string
+}{
+	{"security.password_require_uppercase", unicode.IsUpper, "Password must contain at least one uppercase letter"},
+	{"security.password_require_numbers", unicode.IsDigit, "Password must contain at least one number"},
+	{"security.password_require_special", func(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(r) },
+		"Password must contain at least one special character"},
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, data interface{}) {
@@ -2403,98 +2365,50 @@ func (s *Server) handleListAccessKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateAccessKey(w http.ResponseWriter, r *http.Request) {
-	currentUser := s.getAuthUser(r)
-	vars := mux.Vars(r)
-	userID := vars["user"]
-
-	isSelf := currentUser != nil && currentUser.ID == userID
-	if currentUser == nil || (!s.isAdmin(currentUser) && !isSelf) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	owner, ok := s.keyOwner(w, r, mux.Vars(r)["user"])
+	if !ok {
 		return
 	}
-
-	// Non-admin users creating keys for themselves need keys:manage_own capability.
-	if isSelf && !s.isAdmin(currentUser) {
-		if !auth.CheckCapabilityInContext(r.Context(), s.authManager, auth.CapKeysManageOwn) {
-			s.writeError(w, "You do not have permission to manage API keys", http.StatusForbidden)
-			return
-		}
-	}
-
-	// Get user to check tenant and quota
-	user, err := s.authManager.GetUser(r.Context(), userID)
-	if err != nil {
-		s.writeError(w, "User not found", http.StatusNotFound)
-		return
-	}
-
-	if s.isAdmin(currentUser) && !s.isGlobalAdmin(currentUser) && user.TenantID != currentUser.TenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
-	if user.TenantID != "" {
-		tenant, err := s.authManager.GetTenant(r.Context(), user.TenantID)
-		if err != nil {
-			s.writeError(w, "Failed to retrieve tenant information", http.StatusInternalServerError)
-			return
-		}
-
-		if tenant.CurrentAccessKeys >= tenant.MaxAccessKeys {
-			s.writeError(w, fmt.Sprintf("Tenant access keys quota exceeded (%d/%d). Cannot create more access keys.", tenant.CurrentAccessKeys, tenant.MaxAccessKeys), http.StatusForbidden)
-			return
-		}
-	}
-
-	// Generate new access key
-	accessKey, err := s.authManager.GenerateAccessKey(r.Context(), userID)
-	if err != nil {
+	accessKey, err := s.createAccessKey(r, s.getAuthUser(r), owner)
+	var quota *accessKeyQuotaError
+	switch {
+	case errors.As(err, &quota):
+		s.writeError(w, err.Error(), http.StatusForbidden)
+	case err != nil:
 		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
+	default:
+		// The secret is shown this once.
+		s.writeJSON(w, createdAccessKey{
+			ID:        accessKey.AccessKeyID,
+			AccessKey: accessKey.AccessKeyID,
+			SecretKey: accessKey.SecretAccessKey,
+			UserID:    accessKey.UserID,
+			Status:    accessKey.Status,
+			CreatedAt: accessKey.CreatedAt,
+		})
 	}
+}
 
-	// Push the new key to all cluster nodes immediately so S3 requests via the
-	// load balancer don't fail on nodes that haven't run their 30-second sync yet.
-	if s.accessKeySyncMgr != nil {
-		s.accessKeySyncMgr.TriggerSync(r.Context())
+// createdAccessKey is a key the console made, with its secret.
+type createdAccessKey struct {
+	ID        string `json:"id"`
+	AccessKey string `json:"accessKey"`
+	SecretKey string `json:"secretKey"`
+	UserID    string `json:"userId"`
+	Status    string `json:"status"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// keyOwner is the user whose keys the caller makes: itself, with the
+// permission to manage its own keys, or a user it administers.
+func (s *Server) keyOwner(w http.ResponseWriter, r *http.Request, userID string) (*auth.User, bool) {
+	caller := s.getAuthUser(r)
+	self := caller != nil && caller.ID == userID && !s.isAdmin(caller)
+	if self && !auth.CheckCapabilityInContext(r.Context(), s.authManager, auth.CapKeysManageOwn) {
+		s.writeError(w, "You do not have permission to manage API keys", http.StatusForbidden)
+		return nil, false
 	}
-
-	// Return complete key with secret (only shown once)
-	type CreateAccessKeyResponse struct {
-		ID        string `json:"id"`
-		AccessKey string `json:"accessKey"`
-		SecretKey string `json:"secretKey"`
-		UserID    string `json:"userId"`
-		Status    string `json:"status"`
-		CreatedAt int64  `json:"createdAt"`
-	}
-
-	response := CreateAccessKeyResponse{
-		ID:        accessKey.AccessKeyID,
-		AccessKey: accessKey.AccessKeyID,
-		SecretKey: accessKey.SecretAccessKey,
-		UserID:    accessKey.UserID,
-		Status:    accessKey.Status,
-		CreatedAt: accessKey.CreatedAt,
-	}
-
-	// The audit log names who made the key; the details name its owner.
-	s.logAuditEvent(r.Context(), &audit.AuditEvent{
-		TenantID:     user.TenantID,
-		UserID:       currentUser.ID,
-		Username:     currentUser.Username,
-		EventType:    audit.EventTypeAccessKeyCreated,
-		ResourceType: audit.ResourceTypeAccessKey,
-		ResourceID:   accessKey.AccessKeyID,
-		ResourceName: accessKey.AccessKeyID,
-		Action:       audit.ActionCreate,
-		Status:       audit.StatusSuccess,
-		Details: map[string]interface{}{
-			"owner_user_id": userID,
-		},
-	})
-
-	s.writeJSON(w, response)
+	return s.ownOrAdministeredUser(w, r, self, userID)
 }
 
 func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
@@ -2503,12 +2417,7 @@ func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Access denied", http.StatusForbidden)
 		return
 	}
-
-	vars := mux.Vars(r)
-	accessKeyID := vars["accessKey"]
-
-	// Get access key info before deleting for audit log
-	accessKey, err := s.authManager.GetAccessKey(r.Context(), accessKeyID)
+	accessKey, err := s.authManager.GetAccessKey(r.Context(), mux.Vars(r)["accessKey"])
 	if errors.Is(err, auth.ErrAccessKeyNotFound) {
 		s.writeError(w, "Access key not found", http.StatusNotFound)
 		return
@@ -2517,178 +2426,153 @@ func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	// A user deletes its own keys; the administrator of a tenant, those of
-	// the users it can tell are of its tenant.
-	user, userErr := s.authManager.GetUser(r.Context(), accessKey.UserID)
-	isOwnKey := accessKey.UserID == currentUser.ID
-	if !isOwnKey && !s.isGlobalAdmin(currentUser) &&
-		(!s.isAdmin(currentUser) || userErr != nil || user.TenantID != currentUser.TenantID) {
+	owner, err := s.authManager.GetUser(r.Context(), accessKey.UserID)
+	if err != nil {
+		owner = &auth.User{ID: accessKey.UserID}
+	}
+	if !s.mayDeleteKey(currentUser, accessKey, owner, err == nil) {
 		s.writeError(w, "Access denied", http.StatusForbidden)
 		return
 	}
-
-	if err := s.authManager.RevokeAccessKey(r.Context(), accessKeyID); err != nil {
-		if err == auth.ErrUserNotFound {
-			s.writeError(w, "Access key not found", http.StatusNotFound)
-		} else {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-		}
+	if err := s.deleteAccessKey(r, currentUser, owner.TenantID, accessKey); err != nil {
+		s.writeError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	// Record tombstone for cluster deletion sync
-	if s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
-		nodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
-		if err := cluster.RecordDeletion(r.Context(), s.db, cluster.EntityTypeAccessKey, accessKeyID, nodeID, cluster.DeletedAfter(0)); err != nil {
-			logrus.WithError(err).WithField("access_key_id", accessKeyID).Warn("Failed to record access key deletion tombstone")
-		}
-		// Push the tombstone to all nodes immediately so S3 requests stop working
-		// on peer nodes without waiting for the 30-second sync cycle.
-		if s.accessKeySyncMgr != nil {
-			s.accessKeySyncMgr.TriggerSync(r.Context())
-		}
-	}
-
-	// Log audit event for access key deleted
-	if user != nil {
-		currentUser, _ := auth.GetUserFromContext(r.Context())
-		if currentUser != nil {
-			s.logAuditEvent(r.Context(), &audit.AuditEvent{
-				TenantID:     user.TenantID,
-				UserID:       currentUser.ID,
-				Username:     currentUser.Username,
-				EventType:    audit.EventTypeAccessKeyDeleted,
-				ResourceType: audit.ResourceTypeAccessKey,
-				ResourceID:   accessKeyID,
-				ResourceName: accessKeyID,
-				Action:       audit.ActionDelete,
-				Status:       audit.StatusSuccess,
-				Details: map[string]interface{}{
-					"owner_user_id": accessKey.UserID,
-				},
-			})
-		}
-	}
-
 	s.writeJSON(w, map[string]string{"message": "Access key deleted successfully"})
 }
 
-// Password management handler
+// mayDeleteKey reports whether caller deletes key of owner: its own, any as a
+// global administrator, or a key of its tenant's users as the tenant's
+// administrator, when owner could be read.
+func (s *Server) mayDeleteKey(caller *auth.User, key *auth.AccessKey, owner *auth.User, ownerRead bool) bool {
+	if key.UserID == caller.ID || s.isGlobalAdmin(caller) {
+		return true
+	}
+	return s.isAdmin(caller) && ownerRead && owner.TenantID == caller.TenantID
+}
+
+// changePasswordRequest sets a user's password.
+type changePasswordRequest struct {
+	CurrentPassword string `json:"currentPassword"`
+	NewPassword     string `json:"newPassword"`
+	// Only meaningful when an administrator sets someone else's password:
+	// the account is unusable until its owner replaces it, so the password
+	// travelling through the administrator's hands is never the final one.
+	MustChangePassword bool `json:"mustChangePassword,omitempty"`
+}
+
+// handleChangePassword sets a user's password: its own, or one of the users
+// the caller administers.
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	userID := vars["user"]
-
-	var changeRequest struct {
-		CurrentPassword string `json:"currentPassword"`
-		NewPassword     string `json:"newPassword"`
-		// Only meaningful when an administrator sets someone else's password:
-		// the account is unusable until its owner replaces it, so the password
-		// travelling through the administrator's hands is never the final one.
-		MustChangePassword bool `json:"mustChangePassword,omitempty"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&changeRequest); err != nil {
-		s.writeError(w, "Invalid request body", http.StatusBadRequest)
+	userID := mux.Vars(r)["user"]
+	changeRequest, currentUser, ok := s.passwordChangeOf(w, r, userID)
+	if !ok {
 		return
 	}
-
-	// Get current user from context
-	currentUser, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	isAdmin := s.isAdmin(currentUser)
-
-	// Check if user is changing their own password
 	isChangingSelf := currentUser.ID == userID
-
-	// Validate required fields
-	// Admins changing other users' passwords don't need current password
-	if changeRequest.NewPassword == "" {
-		s.writeError(w, "New password is required", http.StatusBadRequest)
+	user, ok := s.ownOrAdministeredUser(w, r, isChangingSelf, userID)
+	if !ok {
 		return
 	}
-
-	// Non-admins can only change their own password
-	if !isAdmin && !isChangingSelf {
-		s.writeError(w, "Insufficient permissions", http.StatusForbidden)
-		return
-	}
-
-	// Validate new password against configured policy
-	if msg := s.validatePasswordPolicy(changeRequest.NewPassword); msg != "" {
-		s.writeError(w, msg, http.StatusBadRequest)
-		return
-	}
-
-	// Get existing user
-	user, err := s.authManager.GetUser(r.Context(), userID)
-	if err != nil {
-		if err == auth.ErrUserNotFound {
-			s.writeError(w, "User not found", http.StatusNotFound)
-		} else {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-		}
-		return
-	}
-
-	if !isChangingSelf && !s.isGlobalAdmin(currentUser) && user.TenantID != currentUser.TenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
 	// Changing your own password normally means proving you know the current
 	// one. An account replacing a password an administrator handed over does
 	// not: it proved that at login moments ago, and asking for it back would be
 	// asking the user to repeat a secret that was never theirs.
-	if isChangingSelf && !user.MustChangePassword {
-		if changeRequest.CurrentPassword == "" {
-			s.writeError(w, "Current password is required", http.StatusBadRequest)
-			return
-		}
-		if !auth.VerifyPassword(changeRequest.CurrentPassword, user.Password) {
-			s.writeError(w, "Current password is incorrect", http.StatusUnauthorized)
-			return
-		}
-	}
-
-	// Hash new password
-	hashedPassword, err := auth.HashPassword(changeRequest.NewPassword)
-	if err != nil {
-		s.writeError(w, "Failed to hash new password", http.StatusInternalServerError)
+	if isChangingSelf && !user.MustChangePassword && !s.provesPassword(w, user, changeRequest.CurrentPassword) {
 		return
 	}
-
-	// Update password. Setting your own clears any pending obligation; an
-	// administrator setting someone else's may impose one.
-	user.Password = hashedPassword
-	user.UpdatedAt = time.Now().Unix()
-	if isChangingSelf {
-		user.MustChangePassword = false
-	} else {
-		user.MustChangePassword = changeRequest.MustChangePassword
-	}
-
-	if err := s.authManager.UpdateUser(r.Context(), user); err != nil {
+	// Setting your own clears any pending obligation; an administrator
+	// setting someone else's may impose one.
+	if err := s.setPassword(r.Context(), user, changeRequest.NewPassword, !isChangingSelf && changeRequest.MustChangePassword); err != nil {
 		s.writeError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.auditPasswordChange(r.Context(), currentUser, user, isChangingSelf)
+	s.writeJSON(w, map[string]string{"message": "Password changed successfully"})
+}
 
-	// The password that opened the account's sessions is no longer its
-	// password: they end, this one included when it is the account's own, and
-	// whoever holds one signs in with the new password.
-	if _, err := s.authManager.RevokeUserSessions(r.Context(), user.ID, "password changed"); err != nil {
+// passwordChangeOf reads a request to set userID's password, from its owner
+// or an administrator, with a new password the policy takes.
+func (s *Server) passwordChangeOf(w http.ResponseWriter, r *http.Request, userID string) (changePasswordRequest, *auth.User, bool) {
+	var changeRequest changePasswordRequest
+	if err := json.NewDecoder(r.Body).Decode(&changeRequest); err != nil {
+		s.writeError(w, "Invalid request body", http.StatusBadRequest)
+		return changeRequest, nil, false
+	}
+	currentUser, exists := auth.GetUserFromContext(r.Context())
+	if !exists {
+		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+		return changeRequest, nil, false
+	}
+	if changeRequest.NewPassword == "" {
+		s.writeError(w, "New password is required", http.StatusBadRequest)
+		return changeRequest, nil, false
+	}
+	if !s.isAdmin(currentUser) && currentUser.ID != userID {
+		s.writeError(w, "Insufficient permissions", http.StatusForbidden)
+		return changeRequest, nil, false
+	}
+	if msg := s.validatePasswordPolicy(changeRequest.NewPassword); msg != "" {
+		s.writeError(w, msg, http.StatusBadRequest)
+		return changeRequest, nil, false
+	}
+	return changeRequest, currentUser, true
+}
+
+// ownOrAdministeredUser reads the user of userID: the caller itself when self,
+// or one the caller administers.
+func (s *Server) ownOrAdministeredUser(w http.ResponseWriter, r *http.Request, self bool, userID string) (*auth.User, bool) {
+	if !self {
+		return s.administeredUser(w, r, userID)
+	}
+	user, err := s.authManager.GetUser(r.Context(), userID)
+	if err != nil {
+		s.writeUserError(w, err)
+		return nil, false
+	}
+	return user, true
+}
+
+// provesPassword answers a password that is not user's current one.
+func (s *Server) provesPassword(w http.ResponseWriter, user *auth.User, current string) bool {
+	if current == "" {
+		s.writeError(w, "Current password is required", http.StatusBadRequest)
+		return false
+	}
+	if !auth.VerifyPassword(current, user.Password) {
+		s.writeError(w, "Current password is incorrect", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+// setPassword gives user the password, and ends its sessions: the password
+// that opened them is no longer its password, and whoever holds one signs in
+// with the new one.
+func (s *Server) setPassword(ctx context.Context, user *auth.User, password string, mustChange bool) error {
+	hashedPassword, err := auth.HashPassword(password)
+	if err != nil {
+		return fmt.Errorf("failed to hash new password: %w", err)
+	}
+	user.Password = hashedPassword
+	user.UpdatedAt = time.Now().Unix()
+	user.MustChangePassword = mustChange
+	if err := s.authManager.UpdateUser(ctx, user); err != nil {
+		return err
+	}
+	if _, err := s.authManager.RevokeUserSessions(ctx, user.ID, "password changed"); err != nil {
 		logrus.WithError(err).WithField("user_id", user.ID).Error("Failed to end the sessions of a user whose password changed")
 	}
+	return nil
+}
 
-	// Log audit event for password changed
+// auditPasswordChange records that caller set user's password; the details
+// name who did when it is not the user itself.
+func (s *Server) auditPasswordChange(ctx context.Context, caller, user *auth.User, self bool) {
 	auditEvent := &audit.AuditEvent{
 		TenantID:     user.TenantID,
-		UserID:       currentUser.ID,
-		Username:     currentUser.Username,
+		UserID:       caller.ID,
+		Username:     caller.Username,
 		EventType:    audit.EventTypePasswordChanged,
 		ResourceType: audit.ResourceTypeUser,
 		ResourceID:   user.ID,
@@ -2696,19 +2580,14 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		Action:       audit.ActionUpdate,
 		Status:       audit.StatusSuccess,
 	}
-
-	// Add details about who changed the password
-	if !isChangingSelf {
+	if !self {
 		auditEvent.Details = map[string]interface{}{
-			"changed_by":    currentUser.Username,
-			"changed_by_id": currentUser.ID,
+			"changed_by":    caller.Username,
+			"changed_by_id": caller.ID,
 			"target_user":   user.Username,
 		}
 	}
-
-	s.logAuditEvent(r.Context(), auditEvent)
-
-	s.writeJSON(w, map[string]string{"message": "Password changed successfully"})
+	s.logAuditEvent(ctx, auditEvent)
 }
 
 // handleUpdateUserPreferences updates a user's theme and language preferences
@@ -3642,12 +3521,8 @@ func (s *Server) handleRevokeBucketPermission(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	// Record tombstone for cluster deletion sync
-	if permissionID != "" && s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
-		nodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
-		if err := cluster.RecordDeletion(r.Context(), s.db, cluster.EntityTypeBucketPermission, permissionID, nodeID, cluster.DeletedAfter(0)); err != nil {
-			logrus.WithError(err).WithField("permission_id", permissionID).Warn("Failed to record bucket permission deletion tombstone")
-		}
+	if permissionID != "" {
+		s.recordClusterDeletion(r.Context(), cluster.EntityTypeBucketPermission, permissionID, 0, "bucket permission")
 	}
 
 	if s.bucketPermissionSyncMgr != nil {

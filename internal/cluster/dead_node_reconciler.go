@@ -133,7 +133,9 @@ func (r *DeadNodeReconciler) run(ctx context.Context) {
 	}
 }
 
-// RunOnce performs a single reconciliation pass: detect nodes past the
+// RunOnce performs one reconciliation pass: it marks dead the nodes past the
+// threshold (the last-survivor rule permitting), starts catch-up sync, and
+// recomputes the degraded state.
 func (r *DeadNodeReconciler) RunOnce(ctx context.Context) error {
 	if !r.mgr.IsClusterEnabled() {
 		return nil

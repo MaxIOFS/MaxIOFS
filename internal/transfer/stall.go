@@ -11,6 +11,8 @@ import (
 )
 
 // DefaultStallTimeout is how long a transfer may move nothing before it is
+// treated as dead. It is generous: cutting a live transfer costs a retry from
+// zero; waiting costs one held connection.
 const DefaultStallTimeout = 60 * time.Second
 
 // Do sends req and cancels it if its transfer stops making progress for stall.

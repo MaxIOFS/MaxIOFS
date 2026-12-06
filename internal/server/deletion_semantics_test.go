@@ -127,6 +127,10 @@ func TestADeletionFromTheLogRemovesTheCopy(t *testing.T) {
 	_, err = s.authManager.(auth.IAMManager).CreateIAMPolicy(ctx, "gone-policy", "/", "", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`, "")
 	require.NoError(t, err)
 	exec(`UPDATE iam_policies SET updated_at = 1 WHERE name = 'gone-policy'`)
+	exec(`INSERT INTO iam_roles (name, arn, created_at, updated_at) VALUES ('gone-role', 'arn:aws:iam:::role/gone-role', 1, 1)`)
+	exec(`INSERT INTO iam_policy_attachments (policy_name, target_type, target_id, attached_at) VALUES ('kept-policy', 'user', 'key-holder', 1)`)
+	exec(`INSERT INTO iam_inline_policies (target_type, target_id, name, document, created_at, updated_at) VALUES ('user', 'key-holder', 'gone-inline', '{}', 1, 1)`)
+	exec(`INSERT INTO logging_targets (id, name, type, created_at, updated_at) VALUES ('gone-target', 'gone-target', 'syslog', 1, 1)`)
 	require.NoError(t, s.clusterManager.AddNode(ctx, &cluster.Node{ID: "gone-node", Name: "gone-node", Endpoint: "https://127.0.0.1:9", NodeToken: "t", Priority: 100, Metadata: "{}", ChangedAt: 1}))
 
 	var entries []*cluster.DeletionEntry
@@ -140,6 +144,11 @@ func TestADeletionFromTheLogRemovesTheCopy(t *testing.T) {
 		{cluster.EntityTypeGroupMapping, "gone-mapping"},
 		{cluster.EntityTypeSTSSession, "ASIAGONE"},
 		{cluster.EntityTypeIAMPolicy, "gone-policy"},
+		{cluster.EntityTypeIAMRole, "gone-role"},
+		{cluster.EntityTypeIAMAttachment, cluster.IAMAttachmentID("kept-policy", "user", "key-holder")},
+		{cluster.EntityTypeIAMInlinePolicy, cluster.IAMInlinePolicyID("user", "key-holder", "gone-inline")},
+		{cluster.EntityTypeIAMAttachment, "an ID that names nothing"},
+		{cluster.EntityTypeLoggingTarget, "gone-target"},
 		{cluster.EntityTypeClusterNode, "gone-node"},
 	} {
 		entries = append(entries, &cluster.DeletionEntry{ID: d.id, EntityType: d.entityType, EntityID: d.id, DeletedByNodeID: "peer", DeletedAt: now + 5})
@@ -164,6 +173,11 @@ func TestADeletionFromTheLogRemovesTheCopy(t *testing.T) {
 		"group mapping":             `SELECT COUNT(*) FROM idp_group_mappings WHERE id = 'gone-mapping'`,
 		"temporary credential":      `SELECT COUNT(*) FROM sts_sessions WHERE temp_access_key_id = 'ASIAGONE'`,
 		"IAM policy":                `SELECT COUNT(*) FROM iam_policies WHERE name = 'gone-policy'`,
+		"the policy's versions":     `SELECT COUNT(*) FROM iam_policy_versions WHERE policy_name = 'gone-policy'`,
+		"IAM role":                  `SELECT COUNT(*) FROM iam_roles WHERE name = 'gone-role'`,
+		"policy attachment":         `SELECT COUNT(*) FROM iam_policy_attachments WHERE target_id = 'key-holder'`,
+		"inline policy":             `SELECT COUNT(*) FROM iam_inline_policies WHERE name = 'gone-inline'`,
+		"logging target":            `SELECT COUNT(*) FROM logging_targets WHERE id = 'gone-target'`,
 		"node removed from cluster": `SELECT COUNT(*) FROM cluster_nodes WHERE id = 'gone-node'`,
 	} {
 		assert.False(t, hasRow(t, s, query), what)

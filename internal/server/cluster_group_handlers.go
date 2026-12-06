@@ -81,7 +81,9 @@ func (s *Server) handleReceiveGroupSync(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-// upsertGroupAndMembers writes the group row (LWW on updated_at) and replaces the
+// upsertGroupAndMembers takes a group another node sent, unless it is older
+// than this node's copy: its row when it changed in a later second, and its
+// members, the ones this node knows.
 func (s *Server) upsertGroupAndMembers(ctx context.Context, g *groupSyncPayload) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -89,11 +91,28 @@ func (s *Server) upsertGroupAndMembers(ctx context.Context, g *groupSyncPayload)
 	}
 	defer tx.Rollback()
 
-	var tenantID sql.NullString
-	if g.TenantID != "" {
-		tenantID = sql.NullString{String: g.TenantID, Valid: true}
+	older, err := upsertGroupRow(ctx, tx, g)
+	if err != nil || older {
+		return err
+	}
+	if err := replaceGroupMembers(ctx, tx, g); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
 	}
 
+	logrus.WithFields(logrus.Fields{
+		"group_id": g.ID,
+		"members":  len(g.MemberIDs),
+	}).Debug("Group upsert applied")
+	return nil
+}
+
+// upsertGroupRow writes the row of g when this node lacks it or g changed in
+// a later second, and reports whether g is older than this node's copy.
+func upsertGroupRow(ctx context.Context, tx *sql.Tx, g *groupSyncPayload) (older bool, err error) {
+	tenantID := sql.NullString{String: g.TenantID, Valid: g.TenantID != ""}
 	var localUpdatedAt int64
 	err = tx.QueryRowContext(ctx, `SELECT updated_at FROM groups WHERE id = ?`, g.ID).Scan(&localUpdatedAt)
 	switch {
@@ -102,31 +121,32 @@ func (s *Server) upsertGroupAndMembers(ctx context.Context, g *groupSyncPayload)
 			INSERT INTO groups (id, name, display_name, description, tenant_id, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 		`, g.ID, g.Name, g.DisplayName, g.Description, tenantID, g.CreatedAt, g.UpdatedAt); err != nil {
-			return fmt.Errorf("insert group: %w", err)
+			return false, fmt.Errorf("insert group: %w", err)
 		}
 	case err != nil:
-		return fmt.Errorf("read local updated_at: %w", err)
+		return false, fmt.Errorf("read local updated_at: %w", err)
 	case g.UpdatedAt < localUpdatedAt:
-		// Older than this node's copy, a copy sent before the latest change
-		// (by a coordinator that has since stood down): nothing of it is taken.
+		// A copy sent before the latest change, by a coordinator that has
+		// since stood down: nothing of it is taken.
 		logrus.WithField("group_id", g.ID).Debug("Skipping group sync: local copy is newer")
-		return nil
-	default:
-		// LWW: only overwrite if incoming is strictly newer than local.
-		if g.UpdatedAt > localUpdatedAt {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE groups SET name = ?, display_name = ?, description = ?, tenant_id = ?, updated_at = ?
-				WHERE id = ?
-			`, g.Name, g.DisplayName, g.Description, tenantID, g.UpdatedAt, g.ID); err != nil {
-				return fmt.Errorf("update group: %w", err)
-			}
+		return true, nil
+	case g.UpdatedAt > localUpdatedAt:
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE groups SET name = ?, display_name = ?, description = ?, tenant_id = ?, updated_at = ?
+			WHERE id = ?
+		`, g.Name, g.DisplayName, g.Description, tenantID, g.UpdatedAt, g.ID); err != nil {
+			return false, fmt.Errorf("update group: %w", err)
 		}
 	}
+	return false, nil
+}
 
+// replaceGroupMembers makes the members of g the ones it names that this node
+// has: a user not here yet is taken at a later sync of the group.
+func replaceGroupMembers(ctx context.Context, tx *sql.Tx, g *groupSyncPayload) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM group_members WHERE group_id = ?`, g.ID); err != nil {
 		return fmt.Errorf("clear members: %w", err)
 	}
-
 	now := time.Now().Unix()
 	for _, userID := range g.MemberIDs {
 		var exists bool
@@ -134,7 +154,6 @@ func (s *Server) upsertGroupAndMembers(ctx context.Context, g *groupSyncPayload)
 			return fmt.Errorf("check user %s: %w", userID, err)
 		}
 		if !exists {
-			// User not yet synced to this node — skip; will be reconciled on next group sync once user arrives.
 			logrus.WithFields(logrus.Fields{
 				"group_id": g.ID,
 				"user_id":  userID,
@@ -148,57 +167,11 @@ func (s *Server) upsertGroupAndMembers(ctx context.Context, g *groupSyncPayload)
 			return fmt.Errorf("insert member %s: %w", userID, err)
 		}
 	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"group_id": g.ID,
-		"members":  len(g.MemberIDs),
-	}).Debug("Group upsert applied")
 	return nil
 }
 
 // handleReceiveGroupDeleteSync applies an incoming group deletion tombstone.
 // POST /api/internal/cluster/group-delete-sync
 func (s *Server) handleReceiveGroupDeleteSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var deleteData struct {
-		ID        string `json:"id"`
-		DeletedAt int64  `json:"deleted_at"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&deleteData); err != nil {
-		logrus.WithError(err).Error("Failed to decode group deletion data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	if deleteData.ID == "" {
-		http.Error(w, "Missing group ID", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"group_id":       deleteData.ID,
-	}).Info("Receiving group deletion from synchronization")
-
-	if _, err := s.applyReceivedDeletion(ctx, cluster.EntityTypeGroup, deleteData.ID, receivedDeletionTime(deleteData.DeletedAt), sourceNodeID); err != nil {
-		logrus.WithError(err).WithField("id", deleteData.ID).Error("Failed to apply a received deletion")
-		http.Error(w, "Failed to apply deletion: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+	s.receiveDeletion(w, r, groupDeletions)
 }

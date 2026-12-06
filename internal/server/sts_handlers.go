@@ -17,7 +17,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// startSTSSessionSweep periodically deletes sessions that expired more than an
+// startSTSSessionSweep deletes the sessions that expired over an hour ago.
+// Validation rejects an expired session anyway; the hour keeps it visible in
+// the console.
 func (s *Server) startSTSSessionSweep(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

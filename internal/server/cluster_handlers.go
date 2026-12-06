@@ -1086,7 +1086,9 @@ func parseNodeAddress(input, defaultPort string) (string, error) {
 	return u.Scheme + "://" + host + ":" + port, nil
 }
 
-// kickstartNewNodeSync performs an immediate health check on the new node (to mark it
+// kickstartNewNodeSync checks the new node's health, so the sync loops target
+// it, and sends it everything the cluster holds without waiting for their next
+// tick.
 func (s *Server) kickstartNewNodeSync(ctx context.Context, newNode *cluster.Node) {
 	// Health check marks the node healthy in the DB immediately.
 	if _, err := s.clusterManager.CheckNodeHealth(ctx, newNode.ID); err != nil {

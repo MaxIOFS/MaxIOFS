@@ -53,7 +53,14 @@ type CapabilityOverride struct {
 	CreatedAt  int64  `json:"created_at"`
 }
 
-// HasCapability answers the question the pre-IAM model answered, and exists so
+// HasCapability answers the question the pre-IAM model answered. The
+// equivalence tests compare it with the policy evaluator; nothing in
+// production calls it. Its order:
+//  1. An explicit deny: false.
+//  2. An explicit grant: true.
+//  3. The role's default.
+//  4. The admin role: true.
+//  5. Otherwise false.
 func (s *SQLiteStore) HasCapability(userID string, roles []string, capability string) (bool, error) {
 	// Check user-level overrides first.
 	var granted sql.NullBool

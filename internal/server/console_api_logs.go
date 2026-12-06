@@ -303,13 +303,7 @@ func (s *Server) handleDeleteLoggingTarget(w http.ResponseWriter, r *http.Reques
 		s.writeError(w, "Failed to delete logging target: "+err.Error(), http.StatusNotFound)
 		return
 	}
-	// Record tombstone so the deletion propagates to other cluster nodes
-	if s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
-		nodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
-		if err := cluster.RecordDeletion(r.Context(), s.db, cluster.EntityTypeLoggingTarget, id, nodeID, cluster.DeletedAfter(targetChanged)); err != nil {
-			logrus.WithError(err).WithField("target_id", id).Warn("Failed to record logging target deletion tombstone")
-		}
-	}
+	s.recordClusterDeletion(r.Context(), cluster.EntityTypeLoggingTarget, id, targetChanged, "logging target")
 	s.loggingManager.Reconfigure()
 	logrus.WithFields(logrus.Fields{
 		"userId":    user.ID,

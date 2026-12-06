@@ -37,6 +37,8 @@ func (s *SQLiteStore) ConvertLegacyPermissions() error {
 }
 
 // convertRoleGlobalActions attaches to each role the permissions that name no
+// resource: signing in, managing its own keys, administering IAM. The admin
+// role gets full access.
 func (s *SQLiteStore) convertRoleGlobalActions() error {
 	rows, err := s.db.Query(`SELECT role, capability FROM role_capabilities`)
 	if err != nil {

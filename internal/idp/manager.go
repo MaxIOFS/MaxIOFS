@@ -537,17 +537,38 @@ func (m *Manager) decryptConfig(config *ProviderConfig) {
 	}
 }
 
+// MaskedSecret is what a provider's secret is shown as.
+const MaskedSecret = "********"
+
 // maskConfig replaces sensitive fields with a masked value
 func (m *Manager) maskConfig(config *ProviderConfig) {
 	if config.LDAP != nil && config.LDAP.BindPassword != "" {
-		config.LDAP.BindPassword = "********"
+		config.LDAP.BindPassword = MaskedSecret
 	}
 
 	if config.OAuth2 != nil && config.OAuth2.ClientSecret != "" {
-		config.OAuth2.ClientSecret = "********"
+		config.OAuth2.ClientSecret = MaskedSecret
 	}
 
 	if config.OAuth2 != nil && config.OAuth2.DirectoryKey != "" {
-		config.OAuth2.DirectoryKey = "********"
+		config.OAuth2.DirectoryKey = MaskedSecret
+	}
+}
+
+// KeepMaskedSecrets puts back in updated the secrets of existing that came
+// back as they were shown, masked.
+func KeepMaskedSecrets(updated, existing *ProviderConfig) {
+	if updated.LDAP != nil && existing.LDAP != nil {
+		keepMasked(&updated.LDAP.BindPassword, existing.LDAP.BindPassword)
+	}
+	if updated.OAuth2 != nil && existing.OAuth2 != nil {
+		keepMasked(&updated.OAuth2.ClientSecret, existing.OAuth2.ClientSecret)
+		keepMasked(&updated.OAuth2.DirectoryKey, existing.OAuth2.DirectoryKey)
+	}
+}
+
+func keepMasked(sent *string, kept string) {
+	if *sent == MaskedSecret {
+		*sent = kept
 	}
 }

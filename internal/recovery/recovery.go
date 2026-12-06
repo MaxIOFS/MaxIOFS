@@ -1017,7 +1017,9 @@ func hoist(outDB string) error {
 	return nil
 }
 
-// restoreKEKs writes the bundle's key versions into the auth SQLite so the
+// restoreKEKs writes the bundle's key versions into the auth SQLite, so the
+// recovered server loads them instead of generating a KEK. The table has the
+// pre-cluster schema, so pending migrations still apply at the next start.
 func restoreKEKs(dbPath, bundlePath, passphrase string) (int, error) {
 	data, err := os.ReadFile(bundlePath)
 	if err != nil {

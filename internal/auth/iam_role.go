@@ -72,7 +72,9 @@ func EvaluateTrustPolicy(policy *Policy, principals []string) bool {
 	return allowed
 }
 
-// trustPrincipalMatches compares a statement's Principal block against the
+// trustPrincipalMatches compares a statement's Principal block with the
+// caller's identifiers. AWS writes it {"AWS": "arn"} or {"AWS": ["arn", ...]}.
+// The key matches in any case, and any of its values may match.
 func trustPrincipalMatches(principal map[string]interface{}, callerPrincipals []string) bool {
 	for _, raw := range principal {
 		for _, pattern := range policyStringValues(raw) {
@@ -247,6 +249,8 @@ func validateRoleSessionName(name string) error {
 }
 
 // authorizeRoleSession applies a role session's permissions to a request: the
+// role's policies decide, not the caller's own. They are read on each request,
+// so a role edited or deleted changes the sessions already issued.
 func (am *authManager) rolePolicySetForSession(sess *STSSession) (*PolicySet, error) {
 	_, roleName, err := ParseIAMARN(sess.RoleARN)
 	if err != nil {

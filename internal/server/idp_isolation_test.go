@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -88,6 +89,57 @@ func TestAnUnverifiedEmailSignsNobodyIn(t *testing.T) {
 	assert.Equal(t, "the identity provider did not verify the email", denied.Error(), "the audit's reason")
 	_, err = n.server.authManager.GetUserByUsername(context.Background(), "alice@example.org")
 	assert.Error(t, err, "nobody is provisioned")
+}
+
+// A code the provider refuses, or a user it gives without an email, signs
+// nobody in and makes no user.
+func TestACallbackWithoutAUserSignsNobodyIn(t *testing.T) {
+	n := newSSONode(t)
+	n.issuer.refusesCodes.Store(true)
+	_, failure := n.signIn(t)
+	assert.Equal(t, "exchange_failed", failure)
+
+	n.issuer.refusesCodes.Store(false)
+	n.issuer.noEmail.Store(true)
+	_, failure = n.signIn(t)
+	assert.Equal(t, "missing_email", failure)
+	_, err := n.server.authManager.GetUserByUsername(context.Background(), "alice@example.org")
+	assert.Error(t, err, "nobody is provisioned")
+}
+
+// A console published under a path is where each refusal sends the browser
+// back, the refusals made before the provider is asked included.
+func TestACallbackRefusalReturnsToTheConsolesPath(t *testing.T) {
+	n := newSSONode(t)
+	n.server.config.PublicConsoleURL = "https://storage.example.org/console"
+	location := func(query string, cookie bool) string {
+		req := httptest.NewRequest("GET", "/auth/oauth/callback?"+query, nil)
+		if cookie {
+			req.AddCookie(&http.Cookie{Name: "oauth_state", Value: "csrf"})
+		}
+		return n.do(t, req).Header().Get("Location")
+	}
+	state := url.QueryEscape(n.provider + ":csrf")
+	assert.Equal(t, "/console/login?error=oauth_denied", location("error=access_denied", false))
+	assert.Equal(t, "/console/login?error=invalid_callback", location("state="+state, false))
+	assert.Equal(t, "/console/login?error=invalid_state", location("code=c&state=nocolon", false))
+	assert.Equal(t, "/console/login?error=csrf_failed", location("code=c&state="+state, false))
+	n.issuer.refusesCodes.Store(true)
+	assert.Equal(t, "/console/login?error=exchange_failed", location("code=c&state="+state, true))
+}
+
+// A user of the provider saved without an email takes the provider's at its
+// sign-in.
+func TestASignInGivesTheUserItsEmail(t *testing.T) {
+	n := newSSONode(t)
+	ctx := context.Background()
+	require.NoError(t, n.server.authManager.CreateUser(ctx, &auth.User{ID: "alice", Username: "alice@example.org",
+		Status: auth.UserStatusActive, Roles: []string{auth.RoleUser}, AuthProvider: "oauth:" + n.provider,
+		ExternalID: "alice@example.org", CreatedAt: 1, UpdatedAt: 1}))
+	tokens, failure := n.signIn(t)
+	require.Empty(t, failure)
+	require.NotNil(t, tokens)
+	assert.Equal(t, "alice@example.org", storedUser(t, n.server, "alice").Email)
 }
 
 // A provider provisions a user with its own group mappings only.

@@ -97,7 +97,9 @@ type stsErrorResponse struct {
 
 // --- Handler ---
 
-// handleAWSQueryRequest serves the AWS STS and IAM query protocols on POST / of
+// handleAWSQueryRequest serves the AWS STS and IAM query protocols on POST /
+// of the S3 API. The Action routes a request: clients do not reliably send
+// Version. One URL serves S3, IAM and STS, as SOSAPI advertises.
 func (s *Server) handleAWSQueryRequest(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, stsMaxFormBody)
 	if err := r.ParseForm(); err != nil {
@@ -197,7 +199,9 @@ func (s *Server) writeAssumeRoleError(w http.ResponseWriter, r *http.Request, us
 	}
 }
 
-// stsGetSessionToken serves GetSessionToken, and AssumeRole when no RoleArn was
+// stsGetSessionToken serves GetSessionToken, and AssumeRole without a RoleArn.
+// Both need the caller's permanent credentials. The session is the user's,
+// with exactly its permissions.
 func (s *Server) stsGetSessionToken(w http.ResponseWriter, r *http.Request, asAssumeRole bool) {
 	user, ok := auth.GetUserFromContext(r.Context())
 	if !ok || user == nil {

@@ -159,7 +159,9 @@ func (s *SQLiteStore) EffectivePolicyDocuments(userID string, roles []string) ([
 	return s.EffectivePolicyDocumentsInTenant(userID, roles, "")
 }
 
-// EffectivePolicyDocumentsInTenant is the same, with the tenant supplied by the
+// EffectivePolicyDocumentsInTenant is the same, with the caller's tenant. An
+// empty tenantID is read from the user's row. A role session or a federated
+// user has a tenant but no row.
 func (s *SQLiteStore) EffectivePolicyDocumentsInTenant(userID string, roles []string, tenantID string) ([]string, error) {
 	documents, err := s.IAMEffectiveDocumentsForUser(userID)
 	if err != nil {
@@ -312,6 +314,8 @@ func withEveryBucketPermission(actions []string) []string {
 }
 
 // EffectiveActionsInTenant returns every action a user's policies permit,
+// whatever their resources: "may they delete buckets at all". The tenant is
+// resolved as in EffectivePolicyDocumentsInTenant.
 func (s *SQLiteStore) EffectiveActionsInTenant(userID string, roles []string, tenantID string) ([]string, error) {
 	documents, err := s.EffectivePolicyDocumentsInTenant(userID, roles, tenantID)
 	if err != nil {

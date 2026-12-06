@@ -9,7 +9,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newRepairPointersCmd rebuilds "latest object" pointers (obj:bucket:key) that
+// newRepairPointersCmd rebuilds the latest-object pointers (obj:bucket:key)
+// the faulty reconcile deleted, from the per-version entries. It only adds
+// missing pointers and never touches object files. Run it with the server
+// stopped.
 func newRepairPointersCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "repair-pointers",

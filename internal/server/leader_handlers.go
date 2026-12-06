@@ -42,6 +42,8 @@ func (s *Server) handleLeaderLease(w http.ResponseWriter, r *http.Request) {
 }
 
 // requireCoordinator lets a configuration write proceed on this node, or
+// forwards it to the coordinator, so any node takes the write. It reports
+// whether the caller serves the request here.
 func (s *Server) requireCoordinator(w http.ResponseWriter, r *http.Request) bool {
 	// Without a cluster there is nobody to disagree with.
 	if s.leaderMgr == nil || s.clusterManager == nil || !s.clusterManager.IsClusterEnabled() {

@@ -917,7 +917,9 @@ func (s *PebbleStore) HasActiveComplianceRetention(ctx context.Context, bucket s
 	return found, nil
 }
 
-// DeleteObjectVersion removes a specific version of an object, and promotes the
+// DeleteObjectVersion removes a version of an object. When it was the latest,
+// the next newest becomes the main entry, so the main entry never describes
+// data that is gone. All of it is one batch under the bucket mutation mutex.
 func (s *PebbleStore) DeleteObjectVersion(ctx context.Context, bucket, key, versionID string) (err error) {
 	mu := s.getBucketMutationMutex(bucket)
 	mu.Lock()

@@ -45,6 +45,10 @@ type testIssuer struct {
 	used   map[string]bool
 	// emailVerified is the email_verified claim of userinfo; none when unset.
 	emailVerified atomic.Value
+	// noEmail leaves the email out of userinfo.
+	noEmail atomic.Bool
+	// refusesCodes answers each code invalid_grant.
+	refusesCodes atomic.Bool
 }
 
 func startTestIssuer(t *testing.T) *testIssuer {
@@ -72,6 +76,10 @@ func startTestIssuer(t *testing.T) *testIssuer {
 	})
 	routes.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
+		if r.Form.Get("grant_type") == "authorization_code" && f.refusesCodes.Load() {
+			reply(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant"})
+			return
+		}
 		if r.Form.Get("grant_type") == "authorization_code" {
 			reply(w, http.StatusOK, map[string]any{"access_token": "at", "token_type": "Bearer", "refresh_token": "rt", "expires_in": 300,
 				"id_token": f.sign(t, map[string]any{"sub": "sub-alice", "sid": "sid-alice", "exp": time.Now().Add(time.Hour).Unix()})})
@@ -105,6 +113,9 @@ func (f *testIssuer) userClaims() map[string]any {
 	claims := map[string]any{"sub": "sub-alice", "email": "alice@example.org", "name": "Alice", "groups": f.groups}
 	if verified := f.emailVerified.Load(); verified != nil {
 		claims["email_verified"] = verified
+	}
+	if f.noEmail.Load() {
+		delete(claims, "email")
 	}
 	return claims
 }

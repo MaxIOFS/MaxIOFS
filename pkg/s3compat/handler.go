@@ -4208,6 +4208,9 @@ func (h *Handler) requireUploadTarget(w http.ResponseWriter, r *http.Request, up
 }
 
 // uploadMatchesTarget is the same question without writing a response, for
+// CompleteMultipartUpload: it answers 200 before the outcome and reports
+// failures in the XML body. A mismatch reads "does not exist", so another
+// tenant's upload is not confirmed.
 func (h *Handler) uploadMatchesTarget(r *http.Request, uploadID, bucketPath, objectKey string) bool {
 	if h.metadataStore == nil {
 		return false

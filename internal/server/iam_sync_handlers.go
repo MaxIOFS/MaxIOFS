@@ -241,47 +241,9 @@ func (s *Server) applyIAMDeletions(ctx context.Context, payload *cluster.IAMSync
 	return removed
 }
 
-// deleteIAMEntityLocally removes whichever entity a tombstone names.
-func (s *Server) deleteIAMEntityLocally(ctx context.Context, entityType, id string) bool {
-	var err error
-	switch entityType {
-	case cluster.EntityTypeIAMPolicy:
-		_, err = s.db.ExecContext(ctx, `DELETE FROM iam_policy_versions WHERE policy_name = ?`, id)
-		if err == nil {
-			_, err = s.db.ExecContext(ctx, `DELETE FROM iam_policies WHERE name = ?`, id)
-		}
-	case cluster.EntityTypeIAMRole:
-		_, err = s.db.ExecContext(ctx, `DELETE FROM iam_roles WHERE name = ?`, id)
-	case cluster.EntityTypeIAMAttachment:
-		policyName, targetType, targetID, ok := cluster.SplitIAMID(id)
-		if !ok {
-			return false
-		}
-		_, err = s.db.ExecContext(ctx, `
-			DELETE FROM iam_policy_attachments
-			WHERE policy_name = ? AND target_type = ? AND target_id = ?
-		`, policyName, targetType, targetID)
-	case cluster.EntityTypeIAMInlinePolicy:
-		targetType, targetID, name, ok := cluster.SplitIAMID(id)
-		if !ok {
-			return false
-		}
-		_, err = s.db.ExecContext(ctx, `
-			DELETE FROM iam_inline_policies
-			WHERE target_type = ? AND target_id = ? AND name = ?
-		`, targetType, targetID, name)
-	default:
-		return false
-	}
-
-	if err != nil {
-		logrus.WithError(err).WithField("entity_type", entityType).Warn("Failed to apply IAM deletion")
-		return false
-	}
-	return true
-}
-
-// iamIncomingIsNewer reports whether a synchronized row should overwrite the
+// iamIncomingIsNewer reports whether a synchronized row overwrites the local
+// one. A row missing here is taken; otherwise the newer updated_at wins, and a
+// tie is taken so two nodes converge.
 func (s *Server) iamIncomingIsNewer(ctx context.Context, query, key string, incomingUpdatedAt int64) (bool, error) {
 	var localUpdated int64
 	err := s.db.QueryRowContext(ctx, query, key).Scan(&localUpdated)

@@ -25,7 +25,7 @@ func (s *Server) deleteGroupAndRecordTombstone(ctx context.Context, groupID, nod
 	if err != nil {
 		return 0, err
 	}
-	rowsAffected, err := deleteGroupRows(ctx, tx, groupID)
+	rowsAffected, err := groupRows.delete(ctx, tx, groupID)
 	if err != nil {
 		return 0, err
 	}

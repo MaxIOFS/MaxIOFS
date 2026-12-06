@@ -107,13 +107,8 @@ func (s *Server) handleCreateIDP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if provider.Name == "" || provider.Type == "" {
-		s.writeError(w, "Name and type are required", http.StatusBadRequest)
-		return
-	}
-
-	if provider.Type != idp.TypeLDAP && provider.Type != idp.TypeOAuth2 {
-		s.writeError(w, "Invalid provider type. Must be 'ldap' or 'oauth2'", http.StatusBadRequest)
+	if refusal := providerRefusal(&provider); refusal != "" {
+		s.writeError(w, refusal, http.StatusBadRequest)
 		return
 	}
 
@@ -122,21 +117,10 @@ func (s *Server) handleCreateIDP(w http.ResponseWriter, r *http.Request) {
 	if !s.isGlobalAdmin(user) {
 		provider.TenantID = user.TenantID
 	}
-
-	// Auto-fill redirect_uri for OAuth providers if not set
-	if provider.Type == idp.TypeOAuth2 && provider.Config.OAuth2 != nil && provider.Config.OAuth2.RedirectURI == "" {
-		if s.config.PublicConsoleURL != "" {
-			provider.Config.OAuth2.RedirectURI = strings.TrimRight(s.config.PublicConsoleURL, "/") + "/api/v1/auth/oauth/callback"
-		}
-	}
+	s.withDefaultRedirectURI(&provider)
 
 	if err := s.idpManager.CreateProvider(r.Context(), &provider); err != nil {
-		if errors.Is(err, idp.ErrInvalidConfig) {
-			s.writeError(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		logrus.WithError(err).Error("Failed to create identity provider")
-		s.writeError(w, "Failed to create identity provider", http.StatusInternalServerError)
+		s.writeProviderSaveError(w, err, "create")
 		return
 	}
 
@@ -178,19 +162,39 @@ func (s *Server) handleGetIDP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providerID := mux.Vars(r)["id"]
-	provider, err := s.idpManager.GetProviderMasked(r.Context(), providerID)
-	if err != nil {
-		s.writeError(w, "Identity provider not found", http.StatusNotFound)
+	if provider := s.managedProvider(w, r, user); provider != nil {
+		s.writeJSON(w, provider)
+	}
+}
+
+// providerRefusal is why a provider sent to be saved is refused, or "".
+func providerRefusal(p *idp.IdentityProvider) string {
+	if p.Name == "" || p.Type == "" {
+		return "Name and type are required"
+	}
+	if p.Type != idp.TypeLDAP && p.Type != idp.TypeOAuth2 {
+		return "Invalid provider type. Must be 'ldap' or 'oauth2'"
+	}
+	return ""
+}
+
+// withDefaultRedirectURI gives an OAuth provider without a redirect URI the
+// console's callback, when the console's public URL is known.
+func (s *Server) withDefaultRedirectURI(p *idp.IdentityProvider) {
+	if p.Type == idp.TypeOAuth2 && p.Config.OAuth2 != nil && p.Config.OAuth2.RedirectURI == "" && s.config.PublicConsoleURL != "" {
+		p.Config.OAuth2.RedirectURI = strings.TrimRight(s.config.PublicConsoleURL, "/") + "/api/v1/auth/oauth/callback"
+	}
+}
+
+// writeProviderSaveError answers a provider that could not be saved: one
+// configured as it may not be is the request's fault.
+func (s *Server) writeProviderSaveError(w http.ResponseWriter, err error, verb string) {
+	if errors.Is(err, idp.ErrInvalidConfig) {
+		s.writeError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	if !s.isGlobalAdmin(user) && provider.TenantID != user.TenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
-	s.writeJSON(w, provider)
+	logrus.WithError(err).Error("Failed to " + verb + " identity provider")
+	s.writeError(w, "Failed to "+verb+" identity provider", http.StatusInternalServerError)
 }
 
 func (s *Server) handleUpdateIDP(w http.ResponseWriter, r *http.Request) {
@@ -200,22 +204,20 @@ func (s *Server) handleUpdateIDP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providerID := mux.Vars(r)["id"]
-
-	existing, err := s.idpManager.GetProvider(r.Context(), providerID)
-	if err != nil {
-		s.writeError(w, "Identity provider not found", http.StatusNotFound)
+	// Unmasked: the secrets sent back masked are kept from it.
+	existing := s.managedProviderFrom(w, r, user, s.idpManager.GetProvider)
+	if existing == nil {
 		return
 	}
-
-	if !s.isGlobalAdmin(user) && existing.TenantID != user.TenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
+	providerID := existing.ID
 
 	var updated idp.IdentityProvider
 	if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
 		s.writeError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if refusal := providerRefusal(&updated); refusal != "" {
+		s.writeError(w, refusal, http.StatusBadRequest)
 		return
 	}
 
@@ -228,36 +230,11 @@ func (s *Server) handleUpdateIDP(w http.ResponseWriter, r *http.Request) {
 		updated.TenantID = existing.TenantID
 	}
 
-	if updated.Config.LDAP != nil && updated.Config.LDAP.BindPassword == "********" {
-		if existing.Config.LDAP != nil {
-			updated.Config.LDAP.BindPassword = existing.Config.LDAP.BindPassword
-		}
-	}
-	if updated.Config.OAuth2 != nil && updated.Config.OAuth2.ClientSecret == "********" {
-		if existing.Config.OAuth2 != nil {
-			updated.Config.OAuth2.ClientSecret = existing.Config.OAuth2.ClientSecret
-		}
-	}
-	if updated.Config.OAuth2 != nil && updated.Config.OAuth2.DirectoryKey == "********" {
-		if existing.Config.OAuth2 != nil {
-			updated.Config.OAuth2.DirectoryKey = existing.Config.OAuth2.DirectoryKey
-		}
-	}
-
-	// Auto-fill redirect_uri for OAuth providers if not set
-	if updated.Type == idp.TypeOAuth2 && updated.Config.OAuth2 != nil && updated.Config.OAuth2.RedirectURI == "" {
-		if s.config.PublicConsoleURL != "" {
-			updated.Config.OAuth2.RedirectURI = strings.TrimRight(s.config.PublicConsoleURL, "/") + "/api/v1/auth/oauth/callback"
-		}
-	}
+	idp.KeepMaskedSecrets(&updated.Config, &existing.Config)
+	s.withDefaultRedirectURI(&updated)
 
 	if err := s.idpManager.UpdateProvider(r.Context(), &updated); err != nil {
-		if errors.Is(err, idp.ErrInvalidConfig) {
-			s.writeError(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		logrus.WithError(err).Error("Failed to update identity provider")
-		s.writeError(w, "Failed to update identity provider", http.StatusInternalServerError)
+		s.writeProviderSaveError(w, err, "update")
 		return
 	}
 
@@ -275,18 +252,11 @@ func (s *Server) handleDeleteIDP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providerID := mux.Vars(r)["id"]
-
-	existing, err := s.idpManager.GetProviderMasked(r.Context(), providerID)
-	if err != nil {
-		s.writeError(w, "Identity provider not found", http.StatusNotFound)
+	existing := s.managedProvider(w, r, user)
+	if existing == nil {
 		return
 	}
-
-	if !s.isGlobalAdmin(user) && existing.TenantID != user.TenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
+	providerID := existing.ID
 
 	linkedCount, _ := s.idpManager.CountLinkedUsers(r.Context(), providerID, existing.Type)
 
@@ -297,13 +267,7 @@ func (s *Server) handleDeleteIDP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Record tombstone for cluster deletion sync
-	if s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
-		nodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
-		if err := cluster.RecordDeletion(r.Context(), s.db, cluster.EntityTypeIDPProvider, providerID, nodeID, cluster.DeletedAfter(providerChanged)); err != nil {
-			logrus.WithError(err).WithField("provider_id", providerID).Warn("Failed to record IDP provider deletion tombstone")
-		}
-	}
+	s.recordClusterDeletion(r.Context(), cluster.EntityTypeIDPProvider, providerID, providerChanged, "IDP provider")
 
 	s.logAuditEvent(r.Context(), &audit.AuditEvent{
 		TenantID:     user.TenantID,
@@ -383,44 +347,22 @@ func (s *Server) handleTestIDPConnection(w http.ResponseWriter, r *http.Request)
 // =============================================================================
 
 func (s *Server) handleIDPSearchUsers(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
-	var req struct {
-		Query string `json:"query"`
-		Limit int    `json:"limit"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	if req.Limit <= 0 || req.Limit > 100 {
-		req.Limit = 50
-	}
-
-	provider := s.managedProvider(w, r, user)
-	if provider == nil {
-		return
-	}
-	users, err := s.idpManager.SearchUsers(r.Context(), provider.ID, req.Query, req.Limit)
-	if err != nil {
-		s.writeError(w, fmt.Sprintf("Search failed: %s", err.Error()), http.StatusBadRequest)
-		return
-	}
-
-	s.writeJSON(w, users)
+	searchProvider(s, w, r, s.idpManager.SearchUsers, "Search failed")
 }
 
 func (s *Server) handleIDPSearchGroups(w http.ResponseWriter, r *http.Request) {
+	searchProvider(s, w, r, s.idpManager.SearchGroups, "Group search failed")
+}
+
+// searchProvider answers a search of a provider the caller manages: at most
+// 100 results, 50 when the request asks for none or more.
+func searchProvider[T any](s *Server, w http.ResponseWriter, r *http.Request,
+	search func(ctx context.Context, providerID, query string, limit int) ([]T, error), failure string) {
 	user := s.getAuthUser(r)
 	if user == nil || !s.isAdmin(user) {
 		s.writeError(w, "Access denied", http.StatusForbidden)
 		return
 	}
-
 	var req struct {
 		Query string `json:"query"`
 		Limit int    `json:"limit"`
@@ -432,18 +374,16 @@ func (s *Server) handleIDPSearchGroups(w http.ResponseWriter, r *http.Request) {
 	if req.Limit <= 0 || req.Limit > 100 {
 		req.Limit = 50
 	}
-
 	provider := s.managedProvider(w, r, user)
 	if provider == nil {
 		return
 	}
-	groups, err := s.idpManager.SearchGroups(r.Context(), provider.ID, req.Query, req.Limit)
+	found, err := search(r.Context(), provider.ID, req.Query, req.Limit)
 	if err != nil {
-		s.writeError(w, fmt.Sprintf("Group search failed: %s", err.Error()), http.StatusBadRequest)
+		s.writeError(w, fmt.Sprintf("%s: %s", failure, err.Error()), http.StatusBadRequest)
 		return
 	}
-
-	s.writeJSON(w, groups)
+	s.writeJSON(w, found)
 }
 
 func (s *Server) handleIDPGroupMembers(w http.ResponseWriter, r *http.Request) {
@@ -735,13 +675,7 @@ func (s *Server) handleDeleteGroupMapping(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Record tombstone for cluster deletion sync
-	if s.clusterManager != nil && s.clusterManager.IsClusterEnabled() {
-		nodeID, _ := s.clusterManager.GetLocalNodeID(r.Context())
-		if err := cluster.RecordDeletion(r.Context(), s.db, cluster.EntityTypeGroupMapping, mappingID, nodeID, cluster.DeletedAfter(mappingChanged)); err != nil {
-			logrus.WithError(err).WithField("mapping_id", mappingID).Warn("Failed to record group mapping deletion tombstone")
-		}
-	}
+	s.recordClusterDeletion(r.Context(), cluster.EntityTypeGroupMapping, mappingID, mappingChanged, "group mapping")
 
 	if s.groupMappingSyncMgr != nil {
 		s.groupMappingSyncMgr.TriggerSync(r.Context())
@@ -953,37 +887,63 @@ func (s *Server) handleBackchannelLogout(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
-	code := r.URL.Query().Get("code")
-	state := r.URL.Query().Get("state")
-	errorParam := r.URL.Query().Get("error")
+	providerID, code, refusal := s.acceptOAuthCallback(w, r)
+	if refusal != "" {
+		s.redirectToLogin(w, r, refusal)
+		return
+	}
+	externalUser, err := s.idpManager.HandleOAuthCallback(r.Context(), providerID, code)
+	if err != nil {
+		s.redirectToLogin(w, r, oauthExchangeRefusal(providerID, err))
+		return
+	}
+	if externalUser.Email == "" {
+		logrus.WithField("provider", providerID).Warn("OAuth login: no email from provider")
+		s.redirectToLogin(w, r, "missing_email")
+		return
+	}
+	user, refusal := s.oauthUser(r, providerID, externalUser)
+	if user == nil {
+		s.redirectToLogin(w, r, refusal)
+		return
+	}
+	// Ensure email field is populated for SSO users (username is email, so sync it)
+	if user.Email == "" {
+		user.Email = externalUser.Email
+		s.authManager.UpdateUser(r.Context(), user)
+	}
+	s.finishOAuthSignIn(w, r, user, providerID, externalUser)
+}
 
-	if errorParam != "" {
+// redirectToLogin sends the browser back to the console's login page with
+// why its sign-in was refused.
+func (s *Server) redirectToLogin(w http.ResponseWriter, r *http.Request, refusal string) {
+	http.Redirect(w, r, s.consoleRelativePath("/login?error="+url.QueryEscape(refusal)), http.StatusFound)
+}
+
+// acceptOAuthCallback reads the provider and the code of a callback whose
+// state is the one this browser was given, and ends that state. A callback
+// refused is the refusal.
+func (s *Server) acceptOAuthCallback(w http.ResponseWriter, r *http.Request) (providerID, code, refusal string) {
+	query := r.URL.Query()
+	if errorParam := query.Get("error"); errorParam != "" {
 		logrus.WithField("error", errorParam).Warn("OAuth callback received error")
-		http.Redirect(w, r, "/login?error=oauth_denied", http.StatusFound)
-		return
+		return "", "", "oauth_denied"
 	}
-
+	code, state := query.Get("code"), query.Get("state")
 	if code == "" || state == "" {
-		http.Redirect(w, r, "/login?error=invalid_callback", http.StatusFound)
-		return
+		return "", "", "invalid_callback"
 	}
-
-	parts := strings.SplitN(state, ":", 2)
-	if len(parts) != 2 {
-		http.Redirect(w, r, "/login?error=invalid_state", http.StatusFound)
-		return
+	providerID, csrfToken, found := strings.Cut(state, ":")
+	if !found {
+		return "", "", "invalid_state"
 	}
-	providerID := parts[0]
-	csrfToken := parts[1]
-
 	cookie, err := r.Cookie("oauth_state")
 	// Use constant-time comparison to prevent timing-based CSRF token enumeration.
 	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(csrfToken)) != 1 {
 		logrus.Warn("OAuth CSRF validation failed")
-		http.Redirect(w, r, "/login?error=csrf_failed", http.StatusFound)
-		return
+		return "", "", "csrf_failed"
 	}
-
 	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: Secure follows the request's scheme
 		Name:     "oauth_state",
 		Value:    "",
@@ -993,67 +953,52 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		Secure:   isHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
+	return providerID, code, ""
+}
 
-	externalUser, err := s.idpManager.HandleOAuthCallback(r.Context(), providerID, code)
-	if errors.Is(err, idp.ErrInvalidConfig) {
-		logrus.WithError(err).WithField("provider_id", providerID).Warn("OAuth sign-in refused: the provider's configuration is refused")
-		http.Redirect(w, r, s.consoleRelativePath("/login?error=provider_misconfigured"), http.StatusFound)
-		return
-	}
-	if errors.Is(err, idp.ErrEmailNotVerified) {
-		logrus.WithError(err).WithField("provider_id", providerID).Warn("OAuth sign-in refused: the provider did not verify the email")
-		http.Redirect(w, r, s.consoleRelativePath("/login?error=email_not_verified"), http.StatusFound)
-		return
-	}
-	if errors.Is(err, idp.ErrUnavailable) {
-		logrus.WithError(err).WithField("provider_id", providerID).Warn("OAuth sign-in: provider unavailable")
-		http.Redirect(w, r, s.consoleRelativePath("/login?error=provider_unavailable"), http.StatusFound)
-		return
-	}
-	if err != nil {
-		logrus.WithError(err).Error("OAuth code exchange failed")
-		http.Redirect(w, r, s.consoleRelativePath("/login?error=exchange_failed"), http.StatusFound)
-		return
-	}
+// oauthExchangeRefusals are the refusals of a code the provider could not
+// turn into a user, by its error, with what is logged.
+var oauthExchangeRefusals = []struct {
+	err     error
+	refusal string
+	message string
+}{
+	{idp.ErrInvalidConfig, "provider_misconfigured", "OAuth sign-in refused: the provider's configuration is refused"},
+	{idp.ErrEmailNotVerified, "email_not_verified", "OAuth sign-in refused: the provider did not verify the email"},
+	{idp.ErrUnavailable, "provider_unavailable", "OAuth sign-in: provider unavailable"},
+}
 
-	if externalUser.Email == "" {
-		logrus.WithField("provider", providerID).Warn("OAuth login: no email from provider")
-		http.Redirect(w, r, s.consoleRelativePath("/login?error=missing_email"), http.StatusFound)
-		return
+// oauthExchangeRefusal logs why provider's code gave no user, and is the
+// refusal.
+func oauthExchangeRefusal(providerID string, err error) string {
+	for _, known := range oauthExchangeRefusals {
+		if errors.Is(err, known.err) {
+			logrus.WithError(err).WithField("provider_id", providerID).Warn(known.message)
+			return known.refusal
+		}
 	}
+	logrus.WithError(err).Error("OAuth code exchange failed")
+	return "exchange_failed"
+}
 
-	// An email is one user's, signed in by that user's provider only.
-	user, _ := s.authManager.FindUserByExternalID(r.Context(), externalUser.Email, "oauth:"+providerID)
-	if waitsForGroups(user, externalUser) {
+// oauthUser is the user external signs in as: its own, with the groups the
+// provider gives now, or one provisioned for it. An email is one user's,
+// signed in by that user's provider only. No user is the refusal.
+func (s *Server) oauthUser(r *http.Request, providerID string, external *idp.ExternalUser) (*auth.User, string) {
+	user, _ := s.authManager.FindUserByExternalID(r.Context(), external.Email, "oauth:"+providerID)
+	if waitsForGroups(user, external) {
 		logrus.WithField("provider_id", providerID).Warn("OAuth sign-in: the directory that gives the user's groups is unavailable")
-		http.Redirect(w, r, s.consoleRelativePath("/login?error=provider_unavailable"), http.StatusFound)
-		return
+		return nil, "provider_unavailable"
 	}
-	if user != nil {
-		var allowed bool
-		if user, allowed = s.applyProviderGroups(r.Context(), user, externalUser); !allowed {
-			logrus.WithField("user", user.Username).Info("OAuth sign-in refused: the user is in no group mapped any more")
-			http.Redirect(w, r, s.consoleRelativePath("/login?error=not_in_authorized_group"), http.StatusFound)
-			return
-		}
-	}
-
 	if user == nil {
-		var errCode string
-		user, errCode = s.tryAutoProvision(r.Context(), r, providerID, externalUser)
-		if user == nil {
-			http.Redirect(w, r, s.consoleRelativePath("/login?error="+url.QueryEscape(errCode)), http.StatusFound)
-			return
-		}
+		return s.tryAutoProvision(r.Context(), r, providerID, external)
 	}
-
-	// Ensure email field is populated for SSO users (username is email, so sync it)
-	if user.Email == "" && externalUser.Email != "" {
-		user.Email = externalUser.Email
-		s.authManager.UpdateUser(r.Context(), user)
+	user, allowed := s.applyProviderGroups(r.Context(), user, external)
+	if !allowed {
+		logrus.WithField("user", user.Username).Info("OAuth sign-in refused: the user is in no group mapped any more")
+		return nil, "not_in_authorized_group"
 	}
-
-	s.finishOAuthSignIn(w, r, user, providerID, externalUser)
+	return user, ""
 }
 
 // finishOAuthSignIn signs in the user an identity provider vouched for: the
@@ -1290,7 +1235,13 @@ func (s *Server) getAuthUser(r *http.Request) *auth.User {
 // tenant administrator manages its own tenant's providers only. Otherwise it
 // answers the request and gives nil.
 func (s *Server) managedProvider(w http.ResponseWriter, r *http.Request, user *auth.User) *idp.IdentityProvider {
-	provider, err := s.idpManager.GetProviderMasked(r.Context(), mux.Vars(r)["id"])
+	return s.managedProviderFrom(w, r, user, s.idpManager.GetProviderMasked)
+}
+
+// managedProviderFrom is managedProvider, read with get.
+func (s *Server) managedProviderFrom(w http.ResponseWriter, r *http.Request, user *auth.User,
+	get func(ctx context.Context, id string) (*idp.IdentityProvider, error)) *idp.IdentityProvider {
+	provider, err := get(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
 		s.writeError(w, "Identity provider not found", http.StatusNotFound)
 		return nil

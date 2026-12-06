@@ -286,45 +286,7 @@ func (s *Server) handleReceiveIDPProviderSync(w http.ResponseWriter, r *http.Req
 // handleReceiveIDPProviderDeleteSync handles incoming IDP provider deletion from cluster sync
 // POST /api/internal/cluster/idp-provider-delete-sync
 func (s *Server) handleReceiveIDPProviderDeleteSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var deleteData struct {
-		ID        string `json:"id"`
-		DeletedAt int64  `json:"deleted_at"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&deleteData); err != nil {
-		logrus.WithError(err).Error("Failed to decode IDP provider deletion data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	if deleteData.ID == "" {
-		http.Error(w, "Missing provider ID", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"provider_id":    deleteData.ID,
-	}).Info("Receiving IDP provider deletion from synchronization")
-
-	if _, err := s.applyReceivedDeletion(ctx, cluster.EntityTypeIDPProvider, deleteData.ID, receivedDeletionTime(deleteData.DeletedAt), sourceNodeID); err != nil {
-		logrus.WithError(err).WithField("id", deleteData.ID).Error("Failed to apply a received deletion")
-		http.Error(w, "Failed to apply deletion: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+	s.receiveDeletion(w, r, idpProviderDeletions)
 }
 
 // handleReceiveGroupMappingSync handles incoming IDP group mapping synchronization from other nodes
@@ -422,133 +384,19 @@ func (s *Server) handleReceiveGroupMappingSync(w http.ResponseWriter, r *http.Re
 // handleReceiveGroupMappingDeleteSync handles incoming group mapping deletion from cluster sync
 // POST /api/internal/cluster/group-mapping-delete-sync
 func (s *Server) handleReceiveGroupMappingDeleteSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var deleteData struct {
-		ID        string `json:"id"`
-		DeletedAt int64  `json:"deleted_at"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&deleteData); err != nil {
-		logrus.WithError(err).Error("Failed to decode group mapping deletion data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	if deleteData.ID == "" {
-		http.Error(w, "Missing mapping ID", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"mapping_id":     deleteData.ID,
-	}).Info("Receiving group mapping deletion from synchronization")
-
-	if _, err := s.applyReceivedDeletion(ctx, cluster.EntityTypeGroupMapping, deleteData.ID, receivedDeletionTime(deleteData.DeletedAt), sourceNodeID); err != nil {
-		logrus.WithError(err).WithField("id", deleteData.ID).Error("Failed to apply a received deletion")
-		http.Error(w, "Failed to apply deletion: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+	s.receiveDeletion(w, r, groupMappingDeletions)
 }
 
 // handleReceiveAccessKeyDeleteSync handles incoming access key deletion from cluster sync
 // POST /api/internal/cluster/access-key-delete-sync
 func (s *Server) handleReceiveAccessKeyDeleteSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var deleteData struct {
-		ID        string `json:"id"`
-		DeletedAt int64  `json:"deleted_at"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&deleteData); err != nil {
-		logrus.WithError(err).Error("Failed to decode access key deletion data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	if deleteData.ID == "" {
-		http.Error(w, "Missing access key ID", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"access_key_id":  deleteData.ID,
-	}).Info("Receiving access key deletion from synchronization")
-
-	if _, err := s.applyReceivedDeletion(ctx, cluster.EntityTypeAccessKey, deleteData.ID, receivedDeletionTime(deleteData.DeletedAt), sourceNodeID); err != nil {
-		logrus.WithError(err).WithField("id", deleteData.ID).Error("Failed to apply a received deletion")
-		http.Error(w, "Failed to apply deletion: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+	s.receiveDeletion(w, r, accessKeyDeletions)
 }
 
 // handleReceiveBucketPermissionDeleteSync handles incoming bucket permission deletion from cluster sync
 // POST /api/internal/cluster/bucket-permission-delete-sync
 func (s *Server) handleReceiveBucketPermissionDeleteSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var deleteData struct {
-		ID        string `json:"id"`
-		DeletedAt int64  `json:"deleted_at"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&deleteData); err != nil {
-		logrus.WithError(err).Error("Failed to decode bucket permission deletion data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	if deleteData.ID == "" {
-		http.Error(w, "Missing permission ID", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"permission_id":  deleteData.ID,
-	}).Info("Receiving bucket permission deletion from synchronization")
-
-	if _, err := s.applyReceivedDeletion(ctx, cluster.EntityTypeBucketPermission, deleteData.ID, receivedDeletionTime(deleteData.DeletedAt), sourceNodeID); err != nil {
-		logrus.WithError(err).WithField("id", deleteData.ID).Error("Failed to apply a received deletion")
-		http.Error(w, "Failed to apply deletion: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+	s.receiveDeletion(w, r, bucketPermissionDeletions)
 }
 
 // receivedDeletionTime is when a deletion another node sends was made, or now

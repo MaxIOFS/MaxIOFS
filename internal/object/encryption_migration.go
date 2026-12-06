@@ -22,7 +22,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// EncryptExistingObject converts a stored plaintext object (and all its
+// EncryptExistingObject converts a plaintext object, and its stored versions,
+// to envelope encryption. It skips objects already encrypted, folder markers
+// and delete markers, and returns how many files it converted and skipped.
 func (om *objectManager) EncryptExistingObject(ctx context.Context, bucket, key string) (converted, skipped int, err error) {
 	// Folder markers carry no data and are stored unencrypted. A folder is a
 	// key with the trailing slash, as a write decides it.

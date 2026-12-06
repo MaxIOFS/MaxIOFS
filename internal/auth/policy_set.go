@@ -147,7 +147,9 @@ func (p *PolicySet) accountRefusal(req AccessRequest) string {
 	return ""
 }
 
-// AllowsAnywhere reports whether the set permits an action on any resource at
+// AllowsAnywhere reports whether the set permits an action on any resource.
+// Each candidate resource is judged against the whole set, so a Deny in one
+// document beats an Allow in another.
 func (p *PolicySet) AllowsAnywhere(action string) bool {
 	if p == nil {
 		return false

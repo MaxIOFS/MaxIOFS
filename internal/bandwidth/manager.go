@@ -38,7 +38,9 @@ func burstFor(bytesPerSec int64) int {
 	return int(bytesPerSec)
 }
 
-// Limiter returns the shared limiter for a tenant given its current cap in
+// Limiter returns the shared limiter for a tenant with its current cap in
+// bytes per second. Nil means no throttling: no tenant, or unlimited. A new
+// cap updates the limiter in place, transfers in flight included.
 func (m *Manager) Limiter(tenantID string, bytesPerSec int64) *rate.Limiter {
 	if tenantID == "" || bytesPerSec <= 0 {
 		return nil

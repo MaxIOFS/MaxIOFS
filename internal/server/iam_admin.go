@@ -17,7 +17,9 @@ func (s *Server) userHoldsPermission(user *auth.User, action string) bool {
 	return resolver.HasPermissionInTenant(user.ID, user.Roles, user.TenantID, action)
 }
 
-// userHoldsPermissionExactly reports whether an action is named outright by one
+// userHoldsPermissionExactly reports whether one of the user's policies names
+// an action outright, wildcards ignored. A "*" policy never makes a super
+// administrator.
 func (s *Server) userHoldsPermissionExactly(user *auth.User, action string) bool {
 	if user == nil || s.authManager == nil {
 		return false

@@ -516,7 +516,14 @@ func (fs *FilesystemBackend) maybeRepair(path string) {
 	fs.repairStagedCommit(path)
 }
 
-// repairStagedCommit resolves a staged sidecar left behind by a Put that
+// repairStagedCommit resolves a staged sidecar left by a Put that crashed
+// between its data commit and its metadata commit. The stage records the etag
+// and size of its data:
+//   - the stored data matches: the data commit happened; finish the metadata
+//     commit (forward).
+//   - otherwise: the old pair is intact; discard the stage (back).
+//
+// The caller holds the path lock.
 func (fs *FilesystemBackend) repairStagedCommit(path string) {
 	stagingPath := fs.getStagingMetadataPath(path)
 	data, err := os.ReadFile(stagingPath)

@@ -17,7 +17,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// notifSSRFBlockingClient returns an HTTP client that refuses connections to
+// notifSSRFBlockingClient returns an HTTP client that refuses loopback,
+// link-local and private (RFC 1918, RFC 4193) addresses, so a webhook cannot
+// reach internal services.
 func notifSSRFBlockingClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := &http.Transport{

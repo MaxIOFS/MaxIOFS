@@ -25,6 +25,9 @@ type memberDirectory struct {
 	mu      sync.Mutex
 	members map[string]idp.ExternalUser
 	down    bool
+	// failing are the subjects asked about that it answers with an error, or
+	// with nothing when the error is nil.
+	failing map[string]error
 }
 
 // memberDirectories are the directories of the providers of type
@@ -55,6 +58,21 @@ func (d *memberDirectory) remove(dn string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.members, dn)
+}
+
+func (d *memberDirectory) fail(subject string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.failing == nil {
+		d.failing = map[string]error{}
+	}
+	d.failing[subject] = err
+}
+
+func (d *memberDirectory) answerAll() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.failing = nil
 }
 
 func (d *memberDirectory) setDown(down bool) {
@@ -94,6 +112,9 @@ func (d *memberDirectory) Revalidate(_ context.Context, grant idp.Grant) (*idp.E
 	defer d.mu.Unlock()
 	if d.down {
 		return nil, fmt.Errorf("%w: down", idp.ErrUnavailable)
+	}
+	if err, failing := d.failing[grant.Subject]; failing {
+		return nil, err
 	}
 	m, ok := d.members[grant.Subject]
 	if !ok {
@@ -165,13 +186,18 @@ func TestTheDirectorySyncFollowsTheDirectory(t *testing.T) {
 	markGroupManaged(fede)
 	require.NoError(t, server.authManager.CreateUser(ctx, fede))
 
-	req := createAuthenticatedRequest("POST", "/", nil, "", "admin-1", true)
-	rr := httptest.NewRecorder()
-	server.handleSyncAllMappings(rr, mux.SetURLVars(req, map[string]string{"id": provider.ID}))
-	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-	var first struct{ Data idp.SyncResult }
-	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &first))
-	assert.Equal(t, idp.SyncResult{Imported: 2}, first.Data, "ana and beto; carla's mapping is not set to sync")
+	// syncAll syncs as Sync All does, and gives its result.
+	syncAll := func(t *testing.T) idp.SyncResult {
+		t.Helper()
+		req := createAuthenticatedRequest("POST", "/", nil, "", "admin-1", true)
+		rr := httptest.NewRecorder()
+		server.handleSyncAllMappings(rr, mux.SetURLVars(req, map[string]string{"id": provider.ID}))
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		var result struct{ Data idp.SyncResult }
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &result))
+		return result.Data
+	}
+	assert.Equal(t, idp.SyncResult{Imported: 2}, syncAll(t), "ana and beto; carla's mapping is not set to sync")
 	assert.Equal(t, []string{auth.RoleUser}, userNamed(t, server, "ds-ana").Roles)
 	_, err := server.authManager.GetUserByUsername(ctx, "ds-carla")
 	assert.Error(t, err)
@@ -182,7 +208,7 @@ func TestTheDirectorySyncFollowsTheDirectory(t *testing.T) {
 		dir.remove("uid=ds-beto,ou=people")
 		dir.remove("uid=ds-dario,ou=people")
 		dir.set(member("ds-ana", "cn=admins"), member("ds-eva", "cn=staff"))
-		server.syncDirectories(ctx)
+		assert.Equal(t, idp.SyncResult{Imported: 1, Updated: 1, Deactivated: 2}, syncAll(t), "eva; ana's role; beto and dario")
 
 		assert.Equal(t, auth.UserStatusInactive, userNamed(t, server, "ds-beto").Status, "gone from the directory")
 		assert.Equal(t, auth.UserStatusInactive, userNamed(t, server, "ds-dario").Status, "gone, though not following groups")
@@ -194,21 +220,34 @@ func TestTheDirectorySyncFollowsTheDirectory(t *testing.T) {
 
 	t.Run("a user back in the directory", func(t *testing.T) {
 		dir.set(member("ds-beto", "cn=staff"))
-		server.syncDirectories(ctx)
+		assert.Equal(t, idp.SyncResult{Updated: 1}, syncAll(t), "beto, activated with the role it had")
 		assert.Equal(t, auth.UserStatusActive, userNamed(t, server, "ds-beto").Status)
 		assert.Equal(t, auth.UserStatusInactive, userNamed(t, server, "ds-fede").Status, "an administrator deactivated it")
 	})
 
 	t.Run("a user in no group mapped", func(t *testing.T) {
 		dir.set(member("ds-eva"))
-		server.syncDirectories(ctx)
+		assert.Equal(t, idp.SyncResult{Deactivated: 1}, syncAll(t))
 		assert.Equal(t, auth.UserStatusInactive, userNamed(t, server, "ds-eva").Status)
+	})
+
+	t.Run("a directory that cannot answer about a user", func(t *testing.T) {
+		dir.fail("uid=ds-ana,ou=people", errors.New("the directory refused"))
+		dir.fail("uid=ds-beto,ou=people", nil)
+		assert.Equal(t, idp.SyncResult{Errors: 2}, syncAll(t), "ana and beto are asked again at the next sync")
+		assert.Equal(t, auth.UserStatusActive, userNamed(t, server, "ds-ana").Status)
+		assert.Equal(t, auth.UserStatusActive, userNamed(t, server, "ds-beto").Status)
+
+		dir.answerAll()
+		dir.fail("uid=ds-beto,ou=people", fmt.Errorf("%w: busy", idp.ErrUnavailable))
+		assert.Equal(t, idp.SyncResult{Errors: 1}, syncAll(t), "stopped at beto")
+		dir.answerAll()
 	})
 
 	t.Run("a directory that does not answer", func(t *testing.T) {
 		dir.remove("uid=ds-ana,ou=people")
 		dir.setDown(true)
-		server.syncDirectories(ctx)
+		assert.Equal(t, idp.SyncResult{Errors: 1}, syncAll(t), "stopped at the first question")
 		assert.Equal(t, auth.UserStatusActive, userNamed(t, server, "ds-ana").Status)
 	})
 }

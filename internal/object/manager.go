@@ -369,6 +369,8 @@ func isWriteRollback(ctx context.Context) bool {
 type replicatedLastModifiedKey struct{}
 
 // WithReplicatedLastModified pins the next write's LastModified to the
+// primary's, received through internal replication. Otherwise each replica
+// stamps its receive time, and anti-entropy re-sends identical objects forever.
 func WithReplicatedLastModified(ctx context.Context, lastModified time.Time) context.Context {
 	return context.WithValue(ctx, replicatedLastModifiedKey{}, lastModified)
 }
@@ -3198,7 +3200,9 @@ func storageClassOrDefault(sc string) string {
 	return sc
 }
 
-// newEnvelope generates a fresh per-object DEK and returns it together with
+// newEnvelope generates a per-object DEK and the sidecar entries that decrypt
+// it later: the DEK wrapped with the current KEK (AES-256-GCM), the wrap IV and
+// the KEK version. With a KEK backup, the sidecar alone recovers the object.
 func (om *objectManager) newEnvelope() ([]byte, map[string]string, error) {
 	kekKey, kekVersion := om.kekProvider.CurrentKEK()
 	if len(kekKey) == 0 {
@@ -3222,7 +3226,11 @@ func (om *objectManager) newEnvelope() ([]byte, map[string]string, error) {
 	}, nil
 }
 
-// decryptionKeyFor resolves the key that decrypts an encrypted object from
+// decryptionKeyFor resolves the key of an encrypted object from its sidecar.
+// Two formats exist:
+//   - envelope (wrapped-dek present): the DEK, unwrapped with the recorded KEK
+//     version.
+//   - legacy (no wrapped-dek): KEK version 1, the former config.yaml master key.
 func (om *objectManager) decryptionKeyFor(storageMetadata map[string]string) ([]byte, error) {
 	wrappedHex := storageMetadata["wrapped-dek"]
 	if wrappedHex == "" {

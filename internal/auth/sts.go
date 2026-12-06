@@ -186,7 +186,8 @@ func (s *SQLiteStore) DeleteSTSSession(tempAccessKeyID string) error {
 	return nil
 }
 
-// DeleteExpiredSTSSessions removes sessions whose expiry is older than the
+// DeleteExpiredSTSSessions removes the sessions that expired before cutoff.
+// Validation checks expiry itself; the sweep only cleans up.
 func (s *SQLiteStore) DeleteExpiredSTSSessions(cutoff int64) (int64, error) {
 	res, err := s.db.Exec(`DELETE FROM sts_sessions WHERE expires_at < ?`, cutoff)
 	if err != nil {
@@ -386,13 +387,18 @@ func (am *authManager) SweepExpiredSTSSessions(ctx context.Context) (int64, erro
 	return am.store.DeleteExpiredSTSSessions(time.Now().Unix() - 3600)
 }
 
-// ResolveSTSSessionSecret authenticates a temporary credential and returns the
+// ResolveSTSSessionSecret authenticates a temporary credential and returns its
+// base user and session secret, for presigned URLs. It does not apply the
+// session policy: the signature is not verified yet. The caller follows up
+// with AuthorizeSTSRequest.
 func (am *authManager) ResolveSTSSessionSecret(ctx context.Context, tempAccessKeyID, sessionToken string) (*User, string, error) {
 	user, secret, _, err := am.resolveSTSSession(tempAccessKeyID, sessionToken)
 	return user, secret, err
 }
 
-// AuthorizeSTSRequest re-checks a temporary credential after its signature has
+// AuthorizeSTSRequest re-checks a temporary credential whose signature was
+// verified, enforces the session policy on the request, and returns the base
+// user. It returns (nil, nil) for a key that is not temporary.
 func (am *authManager) AuthorizeSTSRequest(ctx context.Context, tempAccessKeyID, sessionToken string, r *http.Request) (*User, error) {
 	if !IsSTSAccessKey(tempAccessKeyID) {
 		return nil, nil

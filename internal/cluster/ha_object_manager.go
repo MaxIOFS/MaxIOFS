@@ -24,7 +24,9 @@ const HABucketHeader = "X-HA-Bucket"
 const HAObjectVersionHeader = "X-HA-Version-ID"
 const HADeleteMarkerVersionHeader = "X-HA-Delete-Marker-Version-ID"
 
-// HALastModifiedHeader carries the primary's LastModified (unix seconds) on
+// HALastModifiedHeader carries the primary's LastModified (unix seconds) on a
+// decrypt/re-encrypt transfer, so the replica keeps it. A raw transfer carries
+// it in the metadata.
 const HALastModifiedHeader = "X-HA-Last-Modified"
 
 // HAWrittenAtHeader carries when the node that took a write wrote it (unix
@@ -94,7 +96,9 @@ func SetHAAttributes(h http.Header, obj *object.Object) {
 	}
 }
 
-// setHAChecksum forwards the object's client checksum (x-amz-checksum-*) on a
+// setHAChecksum sends the object's client checksum (x-amz-checksum-*) with a
+// decrypt/re-encrypt transfer, so the replica keeps the same checksum. The
+// replica checks the body against it.
 func setHAChecksum(h http.Header, obj *object.Object) {
 	if obj == nil || obj.ChecksumAlgorithm == "" || obj.ChecksumValue == "" {
 		return
@@ -583,7 +587,10 @@ func sendCopyOf(ctx context.Context, client *ProxyClient, n *Node, localID, buck
 	return nil
 }
 
-// sendRawReplica attempts the ciphertext transfer of the pinned version to
+// sendRawReplica sends the ciphertext of the pinned version to one replica.
+// sent=false with no error: the object cannot go raw, or the replica declined
+// (412); the caller falls back to decrypt/re-encrypt. sent=true: err is the
+// node's result.
 func sendRawReplica(ctx context.Context, client *ProxyClient, raw object.RawObjectAccessor, n *Node, localID, bucket, key, versionID string, as *newLocations) (sent bool, err error) {
 	reader, sidecar, metaObj, readErr := raw.GetObjectRaw(ctx, bucket, key, versionID)
 	if readErr != nil {

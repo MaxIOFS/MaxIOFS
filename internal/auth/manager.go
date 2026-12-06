@@ -698,6 +698,8 @@ func (am *authManager) GenerateDownloadToken(ctx context.Context, user *User, re
 }
 
 // ValidateDownloadToken resolves the user a download token was minted for,
+// when the token is one and names this exact resource. Every refusal is the
+// same error, so a caller learns nothing of which objects exist.
 func (am *authManager) ValidateDownloadToken(ctx context.Context, token, resource string) (*User, error) {
 	if resource == "" {
 		return nil, ErrInvalidToken
@@ -1714,7 +1716,9 @@ func (am *authManager) RevokeBucketAccessScoped(ctx context.Context, bucketName,
 	return am.store.RevokeBucketAccessScoped(bucketName, bucketTenantID, userID, tenantID)
 }
 
-// CheckBucketAccess answers whether a user may use a bucket, by asking their
+// CheckBucketAccess answers whether a user may use a bucket, from its
+// permission set. The level is derived from what the set allows: a policy and
+// a bucket permission grant alike.
 func (am *authManager) CheckBucketAccess(ctx context.Context, bucketName, userID string) (bool, string, error) {
 	set, err := am.resolvePolicySet(ctx, userID, nil)
 	if err != nil {
@@ -1733,7 +1737,9 @@ func (am *authManager) CheckBucketAccessScoped(ctx context.Context, bucketName, 
 	return bucketAccessFromSet(set, bucketName, bucketTenantID)
 }
 
-// bucketAccessFromSet reports whether a set grants anything on a bucket, and at
+// bucketAccessFromSet reports whether a set grants anything on a bucket, and
+// at which legacy level. The levels describe what the policies allow; callers
+// and the console still use them.
 func bucketAccessFromSet(set *PolicySet, bucketName, bucketTenantID string) (bool, string, error) {
 	bucketARN := "arn:aws:s3:::" + bucketName
 	objectARN := bucketARN + "/*"
@@ -2890,7 +2896,8 @@ func (m *authManager) Get2FAStatus(ctx context.Context, userID string) (bool, in
 
 // --- Capability management (authManager wrappers) ---
 
-// HasCapability answers whether a user may perform a kind of operation at all,
+// HasCapability answers whether a user may perform a kind of operation at
+// all, from its permission set. A capability names a group of actions.
 func (m *authManager) HasCapability(ctx context.Context, userID string, roles []string, capability string) (bool, error) {
 	set, err := m.resolvePolicySet(ctx, userID, roles)
 	if err != nil {
@@ -2900,6 +2907,9 @@ func (m *authManager) HasCapability(ctx context.Context, userID string, roles []
 }
 
 // setGrantsCapability reports whether a permission set allows any of the
+// actions the capability names. Any, not all: a policy granting only
+// s3:GetObject may download. Whether on this bucket is CheckBucketAccess's
+// question.
 func setGrantsCapability(set *PolicySet, capability string) bool {
 	for _, name := range PoliciesForCapability(capability) {
 		entry, ok := CatalogEntry(name)

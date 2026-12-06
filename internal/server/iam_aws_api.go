@@ -306,12 +306,14 @@ func (s *Server) iamDeleteUser(w http.ResponseWriter, r *http.Request, im auth.I
 			return
 		}
 	}
+	userChanged := s.changedAt(r.Context(), cluster.EntityTypeUser, userID)
 	inline, attached := s.iamHeldBy(r.Context(), im, auth.IAMTargetUser, userID)
 
 	if err := im.DeleteIAMUser(r.Context(), userName); err != nil {
 		writeIAMErrorFor(w, r, err)
 		return
 	}
+	s.recordClusterDeletion(r.Context(), cluster.EntityTypeUser, userID, userChanged, "user")
 	s.recordIAMDeletions(r.Context(), inline, attached)
 
 	s.afterIAMWrite(r.Context())
@@ -381,17 +383,17 @@ func (s *Server) iamCreateAccessKey(w http.ResponseWriter, r *http.Request, im a
 		return
 	}
 
-	key, err := s.authManager.GenerateAccessKey(r.Context(), user.ID)
+	key, err := s.createAccessKey(r, caller, user)
+	var quota *accessKeyQuotaError
+	if errors.As(err, &quota) {
+		writeIAMError(w, r, http.StatusConflict, "LimitExceeded", err.Error())
+		return
+	}
 	if err != nil {
 		writeIAMErrorFor(w, r, err)
 		return
 	}
-
-	s.auditIAMChange(r, caller, "CreateAccessKey", userName)
 	s.afterIAMWrite(r.Context())
-	if s.accessKeySyncMgr != nil {
-		s.accessKeySyncMgr.TriggerSync(r.Context())
-	}
 
 	writeIAMXML(w, r, "CreateAccessKey", &iamAccessKeyDoc{
 		UserName:        user.Username,
@@ -422,14 +424,11 @@ func (s *Server) iamDeleteAccessKey(w http.ResponseWriter, r *http.Request, call
 		writeIAMErrorFor(w, r, auth.ErrAccessDenied)
 		return
 	}
-	if err := s.authManager.RevokeAccessKey(r.Context(), accessKeyID); err != nil {
-		writeIAMError(w, r, http.StatusNotFound, "NoSuchEntity", "The access key does not exist.")
+	if err := s.deleteAccessKey(r, caller, keyUser.TenantID, key); err != nil {
+		writeIAMErrorFor(w, r, err)
 		return
 	}
 	s.afterIAMWrite(r.Context())
-	if s.accessKeySyncMgr != nil {
-		s.accessKeySyncMgr.TriggerSync(r.Context())
-	}
 	writeIAMEmpty(w, r, "DeleteAccessKey")
 }
 

@@ -82,26 +82,9 @@ func (s *Server) syncDirectories(ctx context.Context) {
 func (s *Server) syncDirectory(ctx context.Context, provider *idp.IdentityProvider, mappings []*idp.GroupMapping) idp.SyncResult {
 	var result idp.SyncResult
 	log := logrus.WithFields(logrus.Fields{"provider": provider.Name, "provider_id": provider.ID})
-	for _, mapping := range mappings {
-		if !mapping.AutoSync {
-			continue
-		}
-		imported, failed, err := s.provisionMembers(ctx, provider, mapping)
-		result.Imported += imported
-		result.Errors += failed
-		if errors.Is(err, idp.ErrUnavailable) {
-			log.WithError(err).Warn("Directory sync stopped: the directory is unavailable")
-			result.Errors++
-			return result
-		}
-		if err != nil {
-			log.WithError(err).WithField("group", mapping.ExternalGroup).Warn("Directory sync: failed to read a group's members")
-			result.Errors++
-			continue
-		}
-		_ = s.idpManager.Store().UpdateGroupMappingSyncTime(mapping.ID)
+	if s.provisionSyncedMappings(ctx, provider, mappings, &result, log) {
+		return result
 	}
-
 	users, err := s.authManager.ListUsers(ctx)
 	if err != nil {
 		log.WithError(err).Warn("Directory sync: failed to list the users")
@@ -110,42 +93,79 @@ func (s *Server) syncDirectory(ctx context.Context, provider *idp.IdentityProvid
 	}
 	bound := authProviderOf(provider)
 	for i := range users {
-		if users[i].AuthProvider != bound {
+		if users[i].AuthProvider == bound && s.syncDirectoryUser(ctx, provider, users[i].ID, &result, log) {
+			return result
+		}
+	}
+	return result
+}
+
+// provisionSyncedMappings makes the members of the mappings set to sync that
+// have no user, and reports whether the directory stopped answering.
+func (s *Server) provisionSyncedMappings(ctx context.Context, provider *idp.IdentityProvider, mappings []*idp.GroupMapping, result *idp.SyncResult, log *logrus.Entry) (stopped bool) {
+	for _, mapping := range mappings {
+		if !mapping.AutoSync {
 			continue
 		}
-		user, err := s.authManager.GetUser(ctx, users[i].ID)
-		if err != nil {
-			result.Errors++
-			continue
-		}
-		external, err := s.idpManager.RevalidateSession(ctx, provider.ID, idp.Grant{Subject: user.ExternalID})
+		imported, failed, err := s.provisionMembers(ctx, provider, mapping)
+		result.Imported += imported
+		result.Errors += failed
 		switch {
 		case errors.Is(err, idp.ErrUnavailable):
 			log.WithError(err).Warn("Directory sync stopped: the directory is unavailable")
 			result.Errors++
-			return result
-		case errors.Is(err, idp.ErrSessionEnded):
-			if s.deactivateForDirectory(ctx, user, err.Error()) {
-				result.Deactivated++
-			}
-		case err != nil || external == nil:
-			log.WithError(err).WithField("user", user.Username).Warn("Directory sync: failed to ask the directory about a user")
+			return true
+		case err != nil:
+			log.WithError(err).WithField("group", mapping.ExternalGroup).Warn("Directory sync: failed to read a group's members")
 			result.Errors++
 		default:
-			roles := user.Roles
-			user, allowed := s.applyProviderGroups(ctx, user, external)
-			if !allowed {
-				if s.deactivateForDirectory(ctx, user, "in no group mapped") {
-					result.Deactivated++
-				}
-				continue
-			}
-			if s.reactivateForDirectory(ctx, user) || !slices.Equal(roles, user.Roles) {
-				result.Updated++
-			}
+			_ = s.idpManager.Store().UpdateGroupMappingSyncTime(mapping.ID)
 		}
 	}
-	return result
+	return false
+}
+
+// syncDirectoryUser asks the directory about the user of id and follows its
+// answer, and reports whether the directory stopped answering.
+func (s *Server) syncDirectoryUser(ctx context.Context, provider *idp.IdentityProvider, id string, result *idp.SyncResult, log *logrus.Entry) (stopped bool) {
+	user, err := s.authManager.GetUser(ctx, id)
+	if err != nil {
+		result.Errors++
+		return false
+	}
+	external, err := s.idpManager.RevalidateSession(ctx, provider.ID, idp.Grant{Subject: user.ExternalID})
+	switch {
+	case errors.Is(err, idp.ErrUnavailable):
+		log.WithError(err).Warn("Directory sync stopped: the directory is unavailable")
+		result.Errors++
+		return true
+	case errors.Is(err, idp.ErrSessionEnded):
+		if s.deactivateForDirectory(ctx, user, err.Error()) {
+			result.Deactivated++
+		}
+	case err != nil || external == nil:
+		log.WithError(err).WithField("user", user.Username).Warn("Directory sync: failed to ask the directory about a user")
+		result.Errors++
+	default:
+		s.followDirectoryGroups(ctx, user, external, result)
+	}
+	return false
+}
+
+// followDirectoryGroups gives user the role its directory groups map to, and
+// deactivates it when they map to none.
+func (s *Server) followDirectoryGroups(ctx context.Context, user *auth.User, external *idp.ExternalUser, result *idp.SyncResult) {
+	roles := user.Roles
+	user, allowed := s.applyProviderGroups(ctx, user, external)
+	if !allowed {
+		if s.deactivateForDirectory(ctx, user, "in no group mapped") {
+			result.Deactivated++
+		}
+		return
+	}
+	if s.reactivateForDirectory(ctx, user) || !slices.Equal(roles, user.Roles) {
+		result.Updated++
+	}
 }
 
 // provisionMembers makes the members of mapping's group that have no user,

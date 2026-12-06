@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -195,252 +196,205 @@ func (s *Server) handleReceiveUserSync(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// upsertUser creates or updates a user in the local database
+// upsertUser takes a user another node sent when it changed after this node's
+// copy, in a later second.
 func (s *Server) upsertUser(ctx context.Context, user *cluster.UserData) error {
-	// Handle NULL values for tenant_id
-	var tenantID sql.NullString
-	if user.TenantID != "" {
-		tenantID = sql.NullString{String: user.TenantID, Valid: true}
+	var localUpdatedAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM users WHERE id = ?`, user.ID).Scan(&localUpdatedAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return s.insertSyncedUser(ctx, user)
+	case err != nil:
+		return fmt.Errorf("failed to read local user updated_at: %w", err)
+	case user.UpdatedAt <= localUpdatedAt:
+		logrus.WithField("user_id", user.ID).Debug("Skipping user update: local record is newer or equal (LWW)")
+		return nil
 	}
+	return s.updateSyncedUser(ctx, user)
+}
 
-	// Check if user exists
-	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)`, user.ID).Scan(&exists)
+// updateSyncedUser writes user over this node's copy, with the other node's
+// updated_at so all nodes agree on it. A lock set by failed sign-ins here
+// stays unless user was unlocked after them.
+func (s *Server) updateSyncedUser(ctx context.Context, user *cluster.UserData) error {
+	tenantID := sql.NullString{String: user.TenantID, Valid: user.TenantID != ""}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE users SET
+			username = ?,
+			password_hash = ?,
+			display_name = ?,
+			email = ?,
+			status = ?,
+			tenant_id = ?,
+			roles = ?,
+			policies = ?,
+			metadata = ?,
+			failed_login_attempts = CASE WHEN ? > COALESCE(unlocked_at, 0) AND ? >= COALESCE(last_failed_login, 0) THEN 0 ELSE failed_login_attempts END,
+			locked_until = CASE WHEN ? > COALESCE(unlocked_at, 0) AND ? >= COALESCE(last_failed_login, 0) THEN 0 ELSE locked_until END,
+			unlocked_at = MAX(COALESCE(unlocked_at, 0), ?),
+			theme_preference = ?,
+			language_preference = ?,
+			auth_provider = ?,
+			external_id = ?,
+			two_factor_enabled = ?,
+			two_factor_secret = ?,
+			two_factor_setup_at = ?,
+			backup_codes = ?,
+			backup_codes_used = ?,
+			updated_at = ?
+		WHERE id = ?
+	`,
+		user.Username,
+		user.PasswordHash,
+		user.DisplayName,
+		user.Email,
+		user.Status,
+		tenantID,
+		user.Roles,
+		user.Policies,
+		user.Metadata,
+		// Each node keeps the lock its failed sign-ins set: only an unlock
+		// later than them clears it, not whatever else changed in the user.
+		user.UnlockedAt, user.UnlockedAt,
+		user.UnlockedAt, user.UnlockedAt,
+		user.UnlockedAt,
+		user.ThemePreference,
+		user.LanguagePreference,
+		user.AuthProvider,
+		user.ExternalID,
+		user.TwoFactorEnabled,
+		nullableString(user.TwoFactorSecret),
+		sql.NullInt64{Int64: user.TwoFactorSetupAt, Valid: user.TwoFactorSetupAt != 0},
+		nullableString(user.BackupCodes),
+		nullableString(user.BackupCodesUsed),
+		user.UpdatedAt,
+		user.ID,
+	)
 	if err != nil {
-		return fmt.Errorf("failed to check user existence: %w", err)
+		return fmt.Errorf("failed to update user: %w", err)
 	}
-
-	if exists {
-		// LWW: only apply if the incoming record is strictly newer than the local one.
-		var localUpdatedAt int64
-		if err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM users WHERE id = ?`, user.ID).Scan(&localUpdatedAt); err != nil {
-			return fmt.Errorf("failed to read local user updated_at: %w", err)
-		}
-		if user.UpdatedAt <= localUpdatedAt {
-			logrus.WithField("user_id", user.ID).Debug("Skipping user update: local record is newer or equal (LWW)")
-			return nil
-		}
-
-		// Update existing user — preserve source updated_at so all nodes agree on the timestamp.
-		_, err = s.db.ExecContext(ctx, `
-			UPDATE users SET
-				username = ?,
-				password_hash = ?,
-				display_name = ?,
-				email = ?,
-				status = ?,
-				tenant_id = ?,
-				roles = ?,
-				policies = ?,
-				metadata = ?,
-				failed_login_attempts = CASE WHEN ? > COALESCE(unlocked_at, 0) AND ? >= COALESCE(last_failed_login, 0) THEN 0 ELSE failed_login_attempts END,
-				locked_until = CASE WHEN ? > COALESCE(unlocked_at, 0) AND ? >= COALESCE(last_failed_login, 0) THEN 0 ELSE locked_until END,
-				unlocked_at = MAX(COALESCE(unlocked_at, 0), ?),
-				theme_preference = ?,
-				language_preference = ?,
-				auth_provider = ?,
-				external_id = ?,
-				two_factor_enabled = ?,
-				two_factor_secret = ?,
-				two_factor_setup_at = ?,
-				backup_codes = ?,
-				backup_codes_used = ?,
-				updated_at = ?
-			WHERE id = ?
-		`,
-			user.Username,
-			user.PasswordHash,
-			user.DisplayName,
-			user.Email,
-			user.Status,
-			tenantID,
-			user.Roles,
-			user.Policies,
-			user.Metadata,
-			// Each node keeps the lock its failed sign-ins set: only an unlock
-			// later than them clears it, not whatever else changed in the user.
-			user.UnlockedAt, user.UnlockedAt,
-			user.UnlockedAt, user.UnlockedAt,
-			user.UnlockedAt,
-			user.ThemePreference,
-			user.LanguagePreference,
-			user.AuthProvider,
-			user.ExternalID,
-			user.TwoFactorEnabled,
-			nullableString(user.TwoFactorSecret),
-			sql.NullInt64{Int64: user.TwoFactorSetupAt, Valid: user.TwoFactorSetupAt != 0},
-			nullableString(user.BackupCodes),
-			nullableString(user.BackupCodesUsed),
-			user.UpdatedAt,
-			user.ID,
-		)
-		if err != nil {
-			return fmt.Errorf("failed to update user: %w", err)
-		}
-
-		logrus.WithField("user_id", user.ID).Debug("Updated existing user")
-	} else {
-		// Insert new user (preserve original created_at and updated_at from source)
-		_, err = s.db.ExecContext(ctx, `
-			INSERT INTO users (
-				id, username, password_hash, display_name, email, status, tenant_id,
-				roles, policies, metadata, failed_login_attempts, locked_until,
-				last_failed_login, theme_preference, language_preference,
-				auth_provider, external_id, two_factor_enabled, two_factor_secret, two_factor_setup_at,
-				backup_codes, backup_codes_used, created_at, updated_at, unlocked_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`,
-			user.ID,
-			user.Username,
-			user.PasswordHash,
-			user.DisplayName,
-			user.Email,
-			user.Status,
-			tenantID,
-			user.Roles,
-			user.Policies,
-			user.Metadata,
-			user.FailedLoginAttempts,
-			user.LockedUntil,
-			user.LastFailedLogin,
-			user.ThemePreference,
-			user.LanguagePreference,
-			user.AuthProvider,
-			user.ExternalID,
-			user.TwoFactorEnabled,
-			nullableString(user.TwoFactorSecret),
-			sql.NullInt64{Int64: user.TwoFactorSetupAt, Valid: user.TwoFactorSetupAt != 0},
-			nullableString(user.BackupCodes),
-			nullableString(user.BackupCodesUsed),
-			user.CreatedAt,
-			user.UpdatedAt,
-			user.UnlockedAt,
-		)
-		if err != nil {
-			if strings.Contains(err.Error(), "UNIQUE constraint failed: users.username") {
-				var conflictID string
-				if qErr := s.db.QueryRowContext(ctx,
-					`SELECT id FROM users WHERE username = ?`, user.Username,
-				).Scan(&conflictID); qErr == nil && conflictID != user.ID {
-					logrus.WithFields(logrus.Fields{
-						"incoming_id": user.ID,
-						"existing_id": conflictID,
-						"username":    user.Username,
-					}).Warn("Username conflict during user sync: re-keying local user to canonical ID from primary node")
-					// Re-key access_keys first to avoid FK issues, then re-key the user row.
-					if _, err2 := s.db.ExecContext(ctx,
-						`UPDATE access_keys SET user_id = ? WHERE user_id = ?`, user.ID, conflictID,
-					); err2 != nil {
-						return fmt.Errorf("failed to re-key access_keys for conflicting user %s: %w", conflictID, err2)
-					}
-					if _, err2 := s.db.ExecContext(ctx,
-						`UPDATE users SET id = ? WHERE id = ?`, user.ID, conflictID,
-					); err2 != nil {
-						return fmt.Errorf("failed to re-key conflicting user %s: %w", conflictID, err2)
-					}
-					// Now the row exists with the correct ID — retry as an update.
-					return s.upsertUser(ctx, user)
-				}
-			}
-			// Check if it's a unique constraint violation on id (race condition)
-			if err == sql.ErrNoRows || strings.Contains(err.Error(), "UNIQUE constraint failed: users.id") {
-				// Try update instead
-				logrus.WithField("user_id", user.ID).Debug("User created concurrently, updating instead")
-				return s.upsertUser(ctx, user) // Retry as update
-			}
-			return fmt.Errorf("failed to insert user: %w", err)
-		}
-
-		logrus.WithField("user_id", user.ID).Debug("Inserted new user")
-	}
-
+	logrus.WithField("user_id", user.ID).Debug("Updated existing user")
 	return nil
+}
+
+// insertSyncedUser adds user, with the other node's created_at and
+// updated_at. A user made here meanwhile is updated instead; one of the same
+// name under another ID is the same user, and takes its ID.
+func (s *Server) insertSyncedUser(ctx context.Context, user *cluster.UserData) error {
+	tenantID := sql.NullString{String: user.TenantID, Valid: user.TenantID != ""}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO users (
+			id, username, password_hash, display_name, email, status, tenant_id,
+			roles, policies, metadata, failed_login_attempts, locked_until,
+			last_failed_login, theme_preference, language_preference,
+			auth_provider, external_id, two_factor_enabled, two_factor_secret, two_factor_setup_at,
+			backup_codes, backup_codes_used, created_at, updated_at, unlocked_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		user.ID,
+		user.Username,
+		user.PasswordHash,
+		user.DisplayName,
+		user.Email,
+		user.Status,
+		tenantID,
+		user.Roles,
+		user.Policies,
+		user.Metadata,
+		user.FailedLoginAttempts,
+		user.LockedUntil,
+		user.LastFailedLogin,
+		user.ThemePreference,
+		user.LanguagePreference,
+		user.AuthProvider,
+		user.ExternalID,
+		user.TwoFactorEnabled,
+		nullableString(user.TwoFactorSecret),
+		sql.NullInt64{Int64: user.TwoFactorSetupAt, Valid: user.TwoFactorSetupAt != 0},
+		nullableString(user.BackupCodes),
+		nullableString(user.BackupCodesUsed),
+		user.CreatedAt,
+		user.UpdatedAt,
+		user.UnlockedAt,
+	)
+	switch {
+	case err == nil:
+		logrus.WithField("user_id", user.ID).Debug("Inserted new user")
+		return nil
+	case strings.Contains(err.Error(), "UNIQUE constraint failed: users.id"):
+		logrus.WithField("user_id", user.ID).Debug("User created concurrently, updating instead")
+		return s.upsertUser(ctx, user)
+	case strings.Contains(err.Error(), "UNIQUE constraint failed: users.username"):
+		rekeyed, rekeyErr := s.takeLocalUserNamed(ctx, user)
+		if rekeyErr != nil {
+			return rekeyErr
+		}
+		if rekeyed {
+			return s.upsertUser(ctx, user)
+		}
+	}
+	return fmt.Errorf("failed to insert user: %w", err)
+}
+
+// takeLocalUserNamed gives the local user named as user the ID of user, and
+// reports whether there was one under another ID.
+func (s *Server) takeLocalUserNamed(ctx context.Context, user *cluster.UserData) (bool, error) {
+	var localID string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM users WHERE username = ?`, user.Username).Scan(&localID); err != nil || localID == user.ID {
+		return false, nil
+	}
+	logrus.WithFields(logrus.Fields{
+		"incoming_id": user.ID,
+		"existing_id": localID,
+		"username":    user.Username,
+	}).Warn("Username conflict during user sync: re-keying local user to canonical ID from primary node")
+	if err := s.rekeyUser(ctx, localID, user.ID); err != nil {
+		return false, fmt.Errorf("failed to re-key conflicting user %s: %w", localID, err)
+	}
+	return true, nil
+}
+
+// userIDReferences move what names a user by its ID to another ID: the
+// statements take the new ID, then the old one.
+var userIDReferences = []string{
+	`UPDATE users SET id = ? WHERE id = ?`,
+	`UPDATE access_keys SET user_id = ? WHERE user_id = ?`,
+	`UPDATE bucket_permissions SET user_id = ? WHERE user_id = ?`,
+	`UPDATE group_members SET user_id = ? WHERE user_id = ?`,
+	`UPDATE user_capability_overrides SET user_id = ? WHERE user_id = ?`,
+	`UPDATE sts_sessions SET user_id = ? WHERE user_id = ?`,
+	`UPDATE console_sessions SET user_id = ? WHERE user_id = ?`,
+	`UPDATE OR IGNORE iam_inline_policies SET target_id = ? WHERE target_type = 'user' AND target_id = ?`,
+	`UPDATE OR IGNORE iam_policy_attachments SET target_id = ? WHERE target_type = 'user' AND target_id = ?`,
+}
+
+// rekeyUser gives the user from the ID to, with all that names it, in one
+// transaction: the foreign keys are checked when it commits.
+func (s *Server) rekeyUser(ctx context.Context, from, to string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys = ON`); err != nil {
+		return err
+	}
+	for _, query := range userIDReferences {
+		if _, err := tx.ExecContext(ctx, query, to, from); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // handleReceiveTenantDeleteSync handles incoming tenant deletion from cluster sync
 // POST /api/internal/cluster/tenant-delete-sync
 func (s *Server) handleReceiveTenantDeleteSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var deleteData struct {
-		ID        string `json:"id"`
-		DeletedAt int64  `json:"deleted_at"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&deleteData); err != nil {
-		logrus.WithError(err).Error("Failed to decode tenant deletion data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	if deleteData.ID == "" {
-		http.Error(w, "Missing tenant ID", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"tenant_id":      deleteData.ID,
-	}).Info("Receiving tenant deletion from synchronization")
-
-	if _, err := s.applyReceivedDeletion(ctx, cluster.EntityTypeTenant, deleteData.ID, receivedDeletionTime(deleteData.DeletedAt), sourceNodeID); err != nil {
-		logrus.WithError(err).WithField("id", deleteData.ID).Error("Failed to apply a received deletion")
-		http.Error(w, "Failed to apply deletion: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+	s.receiveDeletion(w, r, tenantDeletions)
 }
 
 // handleReceiveUserDeleteSync handles incoming user deletion from cluster sync
 // POST /api/internal/cluster/user-delete-sync
 func (s *Server) handleReceiveUserDeleteSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	var deleteData struct {
-		ID        string `json:"id"`
-		DeletedAt int64  `json:"deleted_at"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&deleteData); err != nil {
-		logrus.WithError(err).Error("Failed to decode user deletion data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	if deleteData.ID == "" {
-		http.Error(w, "Missing user ID", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"user_id":        deleteData.ID,
-	}).Info("Receiving user deletion from synchronization")
-
-	if _, err := s.applyReceivedDeletion(ctx, cluster.EntityTypeUser, deleteData.ID, receivedDeletionTime(deleteData.DeletedAt), sourceNodeID); err != nil {
-		logrus.WithError(err).WithField("id", deleteData.ID).Error("Failed to apply a received deletion")
-		http.Error(w, "Failed to apply deletion: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+	s.receiveDeletion(w, r, userDeletions)
 }

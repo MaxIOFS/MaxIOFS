@@ -41,7 +41,9 @@ type SyncJobStatus struct {
 	ErrorMessage         string     `json:"error_message,omitempty"`
 }
 
-// HASyncWorker copies all existing objects to new replica nodes whenever the
+// HASyncWorker copies the existing objects to new replica nodes when the
+// replication factor grows or a node joins. One goroutine per target node; a
+// checkpoint in the cluster DB lets a crash resume.
 type HASyncWorker struct {
 	objMgr    object.Manager
 	bucketMgr bucket.Manager

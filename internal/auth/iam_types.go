@@ -143,7 +143,9 @@ func ValidateIAMName(name string) error {
 	return nil
 }
 
-// builtinIAMPolicies are seeded on startup so a fresh install has something to
+// builtinIAMPolicies are seeded at startup, ready to attach. They cannot be
+// deleted, and only a missing one is written: an operator's edit survives a
+// restart.
 var builtinIAMPolicies = []struct {
 	Name        string
 	Description string

@@ -33,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- In a cluster, an access key deleted with IAM `DeleteAccessKey` kept working on the other nodes, and could come back on this one: it is deleted on every node.
+- In a cluster, a user deleted with IAM `DeleteUser` stayed on the other nodes, with its keys, and could come back: it is deleted on every node.
+- IAM `CreateAccessKey` ignored the tenant's access key quota: over it, it answers `409 LimitExceeded`.
+- IAM `CreateAccessKey` was audited as a user created, and `DeleteAccessKey` was not audited: both are audited as the console's access keys are.
+- In a cluster, a user that had the name of a user of another node, with access keys, groups or permissions, never synchronized: it takes the other node's user.
+- The password policy's minimum length counted bytes: it counts characters.
+- A password over 72 bytes failed with `500`: it is refused with a message.
+- Editing an identity provider took an empty name or a type MaxIOFS does not have.
+- With the console published under a path, a sign-in through an identity provider refused before reaching it (consent declined, a state that does not match) went back to `/login` outside that path.
 - A Microsoft identity provider without its tenant, as the Microsoft preset of the console set it up (`/common/`), let a user of any Microsoft tenant sign in, as the user of the console with the email that tenant's administrator typed in Entra. A provider names its tenant, and only ID tokens of that tenant sign in.
 - A console session signed in through an identity provider that gave no refresh token outlived the provider: deleted or turned inactive, it ends that session as it ends the others.
 - `maxiofs repair-pointers` could rebuild a pointer from an older version: when another key began with the same key and a colon, or when no version was marked latest and one was the null version. It takes the newest version.
