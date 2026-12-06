@@ -141,6 +141,8 @@
   "issuerUrl": "URL dell'emittente (Issuer)",
   "issuerUrlHelp": "Facoltativo. Con l'emittente, MaxIOFS verifica l'ID token e accetta i logout back-channel del provider.",
   "issuerUrlMicrosoftHelp": "L'emittente del tuo tenant, https://login.microsoftonline.com/<tenant-id>/v2.0: accede solo il tuo tenant e Auto Sync ne legge la directory.",
+  "microsoftTenantId": "ID directory (tenant)",
+  "microsoftTenantIdHelp": "In Microsoft Entra, nella Panoramica del tenant. Accedono solo gli utenti di questo tenant.",
   "directoryKey": "Chiave dell'account di servizio (JSON)",
   "directoryKeyHelp": "Facoltativo. Con la chiave di un account di servizio con un ruolo di amministratore di sola lettura, Auto Sync legge la directory di Workspace e gli accessi ottengono i gruppi dell'utente.",
   "backchannelLogoutUrl": "URL di logout back-channel",

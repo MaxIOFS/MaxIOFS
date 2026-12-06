@@ -56,12 +56,13 @@ func TestNewProvider(t *testing.T) {
 			ClientID:     "ms-client",
 			ClientSecret: "ms-secret",
 			RedirectURI:  "http://localhost/callback",
+			Issuer:       "https://login.microsoftonline.com/" + tenantID + "/v2.0",
 		}
 
 		p := NewProvider(config)
 		require.NotNil(t, p)
-		assert.Equal(t, "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", p.config.AuthURL)
-		assert.Equal(t, "https://login.microsoftonline.com/common/oauth2/v2.0/token", p.config.TokenURL)
+		assert.Equal(t, "https://login.microsoftonline.com/"+tenantID+"/oauth2/v2.0/authorize", p.config.AuthURL)
+		assert.Equal(t, "https://login.microsoftonline.com/"+tenantID+"/oauth2/v2.0/token", p.config.TokenURL)
 		assert.Equal(t, "https://graph.microsoft.com/oidc/userinfo", p.config.UserInfoURL)
 		assert.Contains(t, p.config.Scopes, "openid")
 	})

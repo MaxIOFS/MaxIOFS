@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Before upgrading
+- A Microsoft identity provider must name its tenant: one saved without it, or with `common` or `organizations`, signs nobody in after upgrading, and the console sessions it opened end. Set its **Directory (tenant) ID** in **Identity Providers**, before upgrading if you can. A custom provider whose URLs are Microsoft's sign-in is held to the same.
 - Webhooks set in a bucket's notifications in the console were never sent: after upgrading they are. Check them, in the bucket's **Notifications**, before upgrading.
 - A bucket created after upgrading has its ACLs off (Object Ownership `BucketOwnerEnforced`), as AWS creates one: an ACL other than `private` or `bucket-owner-full-control` set on it or its objects is refused with `400 AccessControlListNotSupported`, and no ACL decides access to it. Where clients set ACLs, create the bucket with `x-amz-object-ownership: ObjectWriter`, or choose *ACLs enabled* in the console. Buckets that exist keep their ACLs.
 - A bucket whose ACL grants READ to everyone (`public-read`) no longer opens its objects to requests without credentials, as in AWS: it lists them. Where objects are downloaded without credentials, add the bucket policy rule *Everyone can download* (`s3:GetObject` to `"*"`), or give the objects a `public-read` ACL, before upgrading. Share links, presigned URLs and static websites are not affected.
@@ -32,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- A Microsoft identity provider without its tenant, as the Microsoft preset of the console set it up (`/common/`), let a user of any Microsoft tenant sign in, as the user of the console with the email that tenant's administrator typed in Entra. A provider names its tenant, and only ID tokens of that tenant sign in.
+- A console session signed in through an identity provider that gave no refresh token outlived the provider: deleted or turned inactive, it ends that session as it ends the others.
 - `maxiofs repair-pointers` could rebuild a pointer from an older version: when another key began with the same key and a colon, or when no version was marked latest and one was the null version. It takes the newest version.
 - After an unclean shutdown, a lost version newer than the null version came back as not the latest, so reads served the null version: it is the latest.
 - `maxiofs recover` indexed a file whose sidecar does not name its object as an object named after its path, served as it is, ciphertext too: it is a failure of the report, as in the reconciliation after an unclean shutdown.

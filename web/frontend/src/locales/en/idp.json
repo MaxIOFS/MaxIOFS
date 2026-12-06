@@ -141,6 +141,8 @@
   "issuerUrl": "Issuer URL",
   "issuerUrlHelp": "Optional. With the issuer, MaxIOFS checks the ID token and accepts the provider's back-channel logouts.",
   "issuerUrlMicrosoftHelp": "Your tenant's issuer, https://login.microsoftonline.com/<tenant-id>/v2.0: only your tenant signs in, and Auto Sync reads its directory.",
+  "microsoftTenantId": "Directory (tenant) ID",
+  "microsoftTenantIdHelp": "In Microsoft Entra, on the tenant's Overview. Only this tenant's users sign in.",
   "directoryKey": "Service account key (JSON)",
   "directoryKeyHelp": "Optional. With the key of a service account that has a read-only administrator role, Auto Sync reads the Workspace directory and sign-ins get the user's groups.",
   "backchannelLogoutUrl": "Back-channel logout URL",

@@ -141,6 +141,8 @@
   "issuerUrl": "URL del emisor (Issuer)",
   "issuerUrlHelp": "Opcional. Con el emisor, MaxIOFS comprueba el ID token y acepta los cierres de sesión por back-channel del proveedor.",
   "issuerUrlMicrosoftHelp": "El emisor de tu tenant, https://login.microsoftonline.com/<tenant-id>/v2.0: solo inicia sesión tu tenant, y Auto Sync lee su directorio.",
+  "microsoftTenantId": "Id. de directorio (inquilino)",
+  "microsoftTenantIdHelp": "En Microsoft Entra, en la Información general del inquilino. Solo inician sesión los usuarios de ese inquilino.",
   "directoryKey": "Clave de la cuenta de servicio (JSON)",
   "directoryKeyHelp": "Opcional. Con la clave de una cuenta de servicio con un rol de administrador de solo lectura, Auto Sync lee el directorio de Workspace y los inicios de sesión obtienen los grupos del usuario.",
   "backchannelLogoutUrl": "URL de cierre de sesión back-channel",

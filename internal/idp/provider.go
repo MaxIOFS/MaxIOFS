@@ -21,6 +21,10 @@ var ErrProviderNotFound = errors.New("identity provider not found")
 // it did not verify: anyone may have typed it there.
 var ErrEmailNotVerified = errors.New("the identity provider did not verify the email")
 
+// ErrInvalidConfig is the error of a provider configured as it may not be: it
+// is not saved, and one saved before signs nobody in.
+var ErrInvalidConfig = errors.New("the identity provider's configuration is refused")
+
 // Grant is what a provider gave for a sign-in, kept to ask it again: the
 // user's subject (a DN for LDAP), the provider's session and its refresh token.
 type Grant struct {

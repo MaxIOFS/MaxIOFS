@@ -141,6 +141,8 @@
   "issuerUrl": "颁发者 URL (Issuer)",
   "issuerUrlHelp": "可选。设置颁发者后，MaxIOFS 会校验 ID 令牌，并接受提供方的后端通道注销。",
   "issuerUrlMicrosoftHelp": "您租户的颁发者 https://login.microsoftonline.com/<tenant-id>/v2.0：仅您的租户可以登录，Auto Sync 将读取其目录。",
+  "microsoftTenantId": "目录(租户) ID",
+  "microsoftTenantIdHelp": "位于 Microsoft Entra 租户的“概述”页面。只有该租户的用户可以登录。",
   "directoryKey": "服务账号密钥 (JSON)",
   "directoryKeyHelp": "可选。使用具有只读管理员角色的服务账号密钥，Auto Sync 将读取 Workspace 目录，登录时可获取用户的组。",
   "backchannelLogoutUrl": "后端通道注销 URL",

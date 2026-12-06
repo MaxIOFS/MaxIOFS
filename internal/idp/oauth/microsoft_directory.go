@@ -48,15 +48,10 @@ type microsoftDirectory struct {
 	directoryAPI
 }
 
-func newMicrosoftDirectory(config *idp.OAuth2Config, tenant string) *microsoftDirectory {
-	// A token of the application's own is the tenant's: the sign-in's token URL
-	// may name no tenant.
-	tokenURL := config.TokenURL
-	for _, shared := range []string{"/common/", "/organizations/"} {
-		tokenURL = strings.Replace(tokenURL, shared, "/"+tenant+"/", 1)
-	}
+// The token URL is the tenant's: a Microsoft provider names its tenant.
+func newMicrosoftDirectory(config *idp.OAuth2Config) *microsoftDirectory {
 	credentials := &clientcredentials.Config{
-		ClientID: config.ClientID, ClientSecret: config.ClientSecret, TokenURL: tokenURL,
+		ClientID: config.ClientID, ClientSecret: config.ClientSecret, TokenURL: config.TokenURL,
 		Scopes: []string{"https://graph.microsoft.com/.default"}, AuthStyle: oauth2.AuthStyleInParams,
 	}
 	return &microsoftDirectory{directoryAPI{

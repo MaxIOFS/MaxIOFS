@@ -66,11 +66,18 @@ MaxIOFS supports Single Sign-On (SSO) via OAuth2/OIDC providers. Users authentic
 |-------|-------|
 | Name | Microsoft |
 | Preset | Microsoft |
+| Directory (tenant) ID | The tenant's ID, in Entra's **Overview**. It fills the Issuer URL and the authorization and token URLs |
 | Client ID | From [Azure Portal](https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade) |
 | Client Secret | From Azure Portal |
 | Redirect URI | `https://your-maxiofs-domain/api/v1/auth/oauth/callback` |
 | Scopes | `openid email profile` |
 | Issuer URL | `https://login.microsoftonline.com/<tenant-id>/v2.0` |
+
+The tenant is required. Only its users sign in: MaxIOFS checks that the ID token
+is the tenant's. A provider without it, or with `common`, `organizations` or
+`consumers`, is refused. With those, any Microsoft tenant would sign in, and
+Entra's email is a field each tenant's administrator types, unverified. The
+same holds for a custom provider whose URLs are Microsoft's sign-in.
 
 **Azure Portal setup:**
 1. Register a new application in Azure AD
@@ -79,9 +86,8 @@ MaxIOFS supports Single Sign-On (SSO) via OAuth2/OIDC providers. Users authentic
 4. Under "API Permissions", add Microsoft Graph: `openid`, `email`, `profile`
 
 **Group mappings and Auto Sync** need the directory: Microsoft's userinfo gives no groups.
-1. Set the **Issuer URL** with the tenant's ID, not a domain. Only that tenant can then sign in.
-2. Under "API Permissions", add the **application** permissions `User.Read.All` and `GroupMember.Read.All` of Microsoft Graph, and grant an administrator's consent. MaxIOFS reads with the client's own ID and secret.
-3. Name each group in its mapping by its **Object ID**. The members of a group inside it count too.
+1. Under "API Permissions", add the **application** permissions `User.Read.All` and `GroupMember.Read.All` of Microsoft Graph, and grant an administrator's consent. MaxIOFS reads with the client's own ID and secret.
+2. Name each group in its mapping by its **Object ID**. The members of a group inside it count too.
 
 #### Keycloak (or another OpenID Connect provider)
 
@@ -270,6 +276,7 @@ When a user matches multiple authorization rules, the highest-privilege role is 
 | `oauth_denied` | User cancelled the SSO login | User should try again |
 | `exchange_failed` | The provider refused the code or the token | Check the client ID, the client secret and the redirect URI |
 | `provider_unavailable` | The provider could not be reached, answered with a server error, or did not answer within 15 seconds | Check provider status and network connectivity |
+| `provider_misconfigured` | The provider is configured as it may not be: a Microsoft provider without its tenant | Set the provider's **Directory (tenant) ID** |
 | `account_inactive` | The user's account exists but is deactivated | Admin must reactivate the account |
 | `account_locked` | Too many failed login attempts | Wait for the lockout period to expire |
 

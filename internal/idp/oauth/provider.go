@@ -40,6 +40,9 @@ func init() {
 		if provider.Config.OAuth2 == nil {
 			return nil, fmt.Errorf("OAuth2 config is required for OAuth2 provider")
 		}
+		if err := microsoftTenantRefusal(provider.Config.OAuth2); err != nil {
+			return nil, err
+		}
 		return NewProvider(provider.Config.OAuth2), nil
 	})
 }
@@ -255,11 +258,12 @@ func applyPreset(config *idp.OAuth2Config) *idp.OAuth2Config {
 	case "google":
 		cfg = ApplyGooglePreset(&cfg)
 	case "microsoft":
+		// The tenant's own sign-in, the one its issuer names.
 		if cfg.AuthURL == "" {
-			cfg.AuthURL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+			cfg.AuthURL = tenantEndpoint(cfg.Issuer, "authorize")
 		}
 		if cfg.TokenURL == "" {
-			cfg.TokenURL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+			cfg.TokenURL = tenantEndpoint(cfg.Issuer, "token")
 		}
 		if cfg.UserInfoURL == "" {
 			cfg.UserInfoURL = "https://graph.microsoft.com/oidc/userinfo"

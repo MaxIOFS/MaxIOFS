@@ -141,6 +141,8 @@
   "issuerUrl": "Aussteller-URL (Issuer)",
   "issuerUrlHelp": "Optional. Mit dem Aussteller prüft MaxIOFS das ID-Token und nimmt Back-Channel-Abmeldungen des Anbieters an.",
   "issuerUrlMicrosoftHelp": "Der Aussteller Ihres Mandanten, https://login.microsoftonline.com/<tenant-id>/v2.0: Nur Ihr Mandant kann sich anmelden, und Auto Sync liest dessen Verzeichnis.",
+  "microsoftTenantId": "Verzeichnis-ID (Mandant)",
+  "microsoftTenantIdHelp": "In Microsoft Entra in der Übersicht des Mandanten. Nur Benutzer dieses Mandanten melden sich an.",
   "directoryKey": "Schlüssel des Dienstkontos (JSON)",
   "directoryKeyHelp": "Optional. Mit dem Schlüssel eines Dienstkontos mit schreibgeschützter Administratorrolle liest Auto Sync das Workspace-Verzeichnis, und Anmeldungen erhalten die Gruppen des Benutzers.",
   "backchannelLogoutUrl": "Back-Channel-Abmelde-URL",

@@ -353,6 +353,30 @@ describe('Identity Providers Page', () => {
     })));
   });
 
+  it('creates a Microsoft provider of the tenant it names, never of /common/', async () => {
+    const user = userEvent.setup();
+    const tenant = '6f1c0a2e-3b4d-4e5f-8a9b-0c1d2e3f4a5b';
+    vi.mocked(APIClient.createIDP).mockResolvedValue(mockIDPs[1]);
+    render(<IdentityProvidersPage />);
+
+    await user.click(await screen.findByRole('button', { name: /Add Provider/i }));
+    await user.type(screen.getByPlaceholderText('e.g., Corporate AD, Google SSO'), 'Entra');
+    await user.click(screen.getByRole('button', { name: /OAuth2/i }));
+    await user.selectOptions(screen.getByDisplayValue('Custom'), 'microsoft');
+    expect(screen.queryByDisplayValue(/\/common\//)).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText('00000000-0000-0000-0000-000000000000'), tenant);
+    await user.click(screen.getByRole('button', { name: /^Create$/ }));
+
+    await waitFor(() => expect(APIClient.createIDP).toHaveBeenCalledWith(expect.objectContaining({
+      config: { oauth2: expect.objectContaining({
+        preset: 'microsoft',
+        issuer: `https://login.microsoftonline.com/${tenant}/v2.0`,
+        auth_url: `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize`,
+        token_url: `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`,
+      }) },
+    })));
+  });
+
   it('creates a group mapping of the group it is given', async () => {
     const user = userEvent.setup();
     vi.mocked(APIClient.listGroupMappings).mockResolvedValue([]);

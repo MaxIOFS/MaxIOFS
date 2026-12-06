@@ -141,6 +141,8 @@
   "issuerUrl": "発行者 URL (Issuer)",
   "issuerUrlHelp": "任意。発行者を設定すると、MaxIOFS は ID トークンを検証し、プロバイダーのバックチャネル ログアウトを受け付けます。",
   "issuerUrlMicrosoftHelp": "テナントの発行者 https://login.microsoftonline.com/<tenant-id>/v2.0 を指定すると、そのテナントのみサインインでき、Auto Sync がそのディレクトリを読み取ります。",
+  "microsoftTenantId": "ディレクトリ (テナント) ID",
+  "microsoftTenantIdHelp": "Microsoft Entra のテナントの [概要] にあります。このテナントのユーザーだけがサインインします。",
   "directoryKey": "サービス アカウント キー (JSON)",
   "directoryKeyHelp": "任意。読み取り専用の管理者ロールを持つサービス アカウントのキーを設定すると、Auto Sync が Workspace のディレクトリを読み取り、サインイン時にユーザーのグループを取得します。",
   "backchannelLogoutUrl": "バックチャネル ログアウト URL",

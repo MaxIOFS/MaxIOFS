@@ -123,17 +123,21 @@ func startIssuer(t *testing.T) *fakeIssuer {
 		}
 		switch r.Form.Get("grant_type") {
 		case "authorization_code":
-			if code := r.Form.Get("code"); code != "good" && code != "for-another-client" {
+			code := r.Form.Get("code")
+			if code != "good" && code != "for-another-client" && code != "from-another-issuer" {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "Code not valid"})
 				return
 			}
-			aud := fakeClientID
-			if r.Form.Get("code") == "for-another-client" {
-				aud = "another-client"
+			claims := map[string]any{"aud": fakeClientID, "sub": "sub-1", "sid": "sid-1", "exp": time.Now().Add(time.Hour).Unix()}
+			switch code {
+			case "for-another-client":
+				claims["aud"] = "another-client"
+			case "from-another-issuer":
+				claims["iss"] = "https://login.microsoftonline.com/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d/v2.0"
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"access_token": "at-1", "token_type": "Bearer", "refresh_token": "rt-1", "expires_in": 300,
-				"id_token": f.sign(t, f.key, map[string]any{"aud": aud, "sub": "sub-1", "sid": "sid-1", "exp": time.Now().Add(time.Hour).Unix()}),
+				"id_token": f.sign(t, f.key, claims),
 			})
 		case "refresh_token":
 			switch r.Form.Get("refresh_token") {

@@ -86,8 +86,8 @@ export function CreateIDPModal({ idp, onClose, onSuccess }: CreateIDPModalProps)
       updated.claim_email = 'email';
       updated.claim_name = 'name';
     } else if (preset === 'microsoft') {
-      updated.auth_url = 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize';
-      updated.token_url = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
+      // The tenant ID fills the issuer and the tenant's own sign-in.
+      Object.assign(updated, microsoftTenantURLs(''));
       updated.userinfo_url = 'https://graph.microsoft.com/oidc/userinfo';
       updated.scopes = ['openid', 'profile', 'email'];
     }
@@ -290,11 +290,27 @@ function LDAPFields({ config, onChange }: { config: LDAPConfig; onChange: (c: LD
   );
 }
 
+const MICROSOFT_SIGN_IN = 'https://login.microsoftonline.com/';
+
+// The issuer and the sign-in of a Microsoft tenant, by its ID.
+function microsoftTenantURLs(tenant: string): Pick<OAuth2Config, 'issuer' | 'auth_url' | 'token_url'> {
+  const id = tenant.trim();
+  if (!id) return { issuer: '', auth_url: '', token_url: '' };
+  return {
+    issuer: `${MICROSOFT_SIGN_IN}${id}/v2.0`,
+    auth_url: `${MICROSOFT_SIGN_IN}${id}/oauth2/v2.0/authorize`,
+    token_url: `${MICROSOFT_SIGN_IN}${id}/oauth2/v2.0/token`,
+  };
+}
+
 function OAuthFields({ config, onChange, onPresetChange, providerId }: { config: OAuth2Config; onChange: (c: OAuth2Config) => void; onPresetChange: (p: string) => void; providerId?: string }) {
   const { t } = useTranslation('idp');
   const update = (key: keyof OAuth2Config, value: any) => onChange({ ...config, [key]: value });
   const callbackUrl = `${window.location.origin}/api/v1/auth/oauth/callback`;
   const backchannelUrl = providerId ? `${window.location.origin}/api/v1/auth/oauth/${providerId}/backchannel-logout` : '';
+  const microsoftTenant = (config.issuer || '').startsWith(MICROSOFT_SIGN_IN)
+    ? (config.issuer || '').slice(MICROSOFT_SIGN_IN.length).split('/')[0]
+    : '';
 
   return (
     <div className="space-y-4">
@@ -321,6 +337,18 @@ function OAuthFields({ config, onChange, onPresetChange, providerId }: { config:
           <Input type="password" value={config.client_secret} onChange={(e) => update('client_secret', e.target.value)} placeholder="your-client-secret" />
         </div>
       </div>
+
+      {config.preset === 'microsoft' && (
+        <div>
+          <label className="block text-xs font-medium text-muted-foreground mb-1">{t('microsoftTenantId')}</label>
+          <Input
+            value={microsoftTenant}
+            onChange={(e) => onChange({ ...config, ...microsoftTenantURLs(e.target.value) })}
+            placeholder="00000000-0000-0000-0000-000000000000"
+          />
+          <p className="text-xs text-muted-foreground mt-1">{t('microsoftTenantIdHelp')}</p>
+        </div>
+      )}
 
       <h3 className="text-sm font-semibold text-foreground border-b border-border pb-2 pt-2">{t('endpoints')}</h3>
       <div>

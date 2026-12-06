@@ -141,6 +141,8 @@
   "issuerUrl": "URL de l'émetteur (Issuer)",
   "issuerUrlHelp": "Facultatif. Avec l'émetteur, MaxIOFS vérifie l'ID token et accepte les déconnexions back-channel du fournisseur.",
   "issuerUrlMicrosoftHelp": "L'émetteur de votre tenant, https://login.microsoftonline.com/<tenant-id>/v2.0 : seul votre tenant peut se connecter, et Auto Sync lit son annuaire.",
+  "microsoftTenantId": "ID de l'annuaire (locataire)",
+  "microsoftTenantIdHelp": "Dans Microsoft Entra, sur la Vue d'ensemble du locataire. Seuls les utilisateurs de ce locataire se connectent.",
   "directoryKey": "Clé du compte de service (JSON)",
   "directoryKeyHelp": "Facultatif. Avec la clé d'un compte de service doté d'un rôle d'administrateur en lecture seule, Auto Sync lit l'annuaire Workspace et les connexions obtiennent les groupes de l'utilisateur.",
   "backchannelLogoutUrl": "URL de déconnexion back-channel",

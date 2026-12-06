@@ -38,7 +38,7 @@ func (p *Provider) directory() directory {
 			}
 		case "microsoft":
 			if tenant := microsoftTenant(p.config.Issuer); tenant != "" {
-				p.dir = newMicrosoftDirectory(p.config, tenant)
+				p.dir = newMicrosoftDirectory(p.config)
 			}
 		default:
 			if admin := keycloakAdmin(p.config.Issuer); admin != "" {

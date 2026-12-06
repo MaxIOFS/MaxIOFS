@@ -301,7 +301,14 @@ func (s *Server) revalidateSession(ctx context.Context, user *auth.User, sess *a
 		return user, nil
 	}
 	grant := idp.Grant{Subject: sess.IdPSubject, Session: sess.IdPSession, RefreshToken: s.openIdPToken(sess.IdPRefreshToken)}
+	log := logrus.WithFields(logrus.Fields{"user": user.Username, "provider_id": sess.ProviderID, "session": sess.ID})
+	// Without a refresh token the provider cannot be asked about the user:
+	// only whether it ended every sign-in it gave.
 	if sess.Method == auth.SessionMethodOAuth && grant.RefreshToken == "" {
+		if err := s.idpManager.SignInsEnded(ctx, sess.ProviderID); errors.Is(err, idp.ErrSessionEnded) {
+			log.WithError(err).Info("Console session ended by its identity provider")
+			return nil, &errSessionEnded{"the identity provider ended the sign-in"}
+		}
 		return user, nil
 	}
 	if sess.Method == auth.SessionMethodLDAP && grant.Subject == "" {
@@ -309,7 +316,6 @@ func (s *Server) revalidateSession(ctx context.Context, user *auth.User, sess *a
 	}
 
 	external, err := s.idpManager.RevalidateSession(ctx, sess.ProviderID, grant)
-	log := logrus.WithFields(logrus.Fields{"user": user.Username, "provider_id": sess.ProviderID, "session": sess.ID})
 	switch {
 	case errors.Is(err, idp.ErrSessionEnded):
 		log.WithError(err).Info("Console session ended by its identity provider")

@@ -65,6 +65,9 @@ func generateID(prefix string) string {
 
 // CreateProvider creates a new identity provider
 func (m *Manager) CreateProvider(ctx context.Context, idp *IdentityProvider) error {
+	if err := refusedConfig(idp, m.cryptoSecret()); err != nil {
+		return err
+	}
 	if idp.ID == "" {
 		idp.ID = generateID("idp-")
 	}
@@ -100,6 +103,9 @@ func (m *Manager) CreateProvider(ctx context.Context, idp *IdentityProvider) err
 
 // UpdateProvider updates an existing identity provider
 func (m *Manager) UpdateProvider(ctx context.Context, idp *IdentityProvider) error {
+	if err := refusedConfig(idp, m.cryptoSecret()); err != nil {
+		return err
+	}
 	idp.UpdatedAt = time.Now().Unix()
 
 	// Encrypt sensitive fields before storage
@@ -314,6 +320,27 @@ func (m *Manager) HandleOAuthCallback(ctx context.Context, providerID, code stri
 // signed in. A provider deleted or turned inactive ended every sign-in; one
 // that cannot tell answers nil.
 func (m *Manager) RevalidateSession(ctx context.Context, providerID string, grant Grant) (*ExternalUser, error) {
+	provider, err := m.sessionProvider(providerID)
+	if err != nil {
+		return nil, err
+	}
+	revalidator, ok := provider.(SessionRevalidator)
+	if !ok {
+		return nil, nil
+	}
+	return revalidator.Revalidate(ctx, grant)
+}
+
+// SignInsEnded is, as ErrSessionEnded, the end of every sign-in providerID
+// gave: it was deleted, turned inactive, or is configured as it may not be.
+func (m *Manager) SignInsEnded(ctx context.Context, providerID string) error {
+	_, err := m.sessionProvider(providerID)
+	return err
+}
+
+// sessionProvider is the provider the sign-ins it gave are asked about, or
+// ErrSessionEnded when it ended them all.
+func (m *Manager) sessionProvider(providerID string) (Provider, error) {
 	stored, err := m.store.GetProvider(providerID)
 	if errors.Is(err, ErrProviderNotFound) {
 		return nil, fmt.Errorf("%w: the identity provider was deleted", ErrSessionEnded)
@@ -325,14 +352,19 @@ func (m *Manager) RevalidateSession(ctx context.Context, providerID string, gran
 		return nil, fmt.Errorf("%w: the identity provider is inactive", ErrSessionEnded)
 	}
 	provider, err := m.getOrCreateProvider(providerID)
-	if err != nil {
-		return nil, err
+	if errors.Is(err, ErrInvalidConfig) {
+		return nil, fmt.Errorf("%w: %w", ErrSessionEnded, err)
 	}
-	revalidator, ok := provider.(SessionRevalidator)
-	if !ok {
-		return nil, nil
+	return provider, err
+}
+
+// refusedConfig is the refusal of a configuration provider may not have; nil
+// for any other.
+func refusedConfig(provider *IdentityProvider, cryptoSecret string) error {
+	if _, err := NewProvider(provider, cryptoSecret); errors.Is(err, ErrInvalidConfig) {
+		return err
 	}
-	return revalidator.Revalidate(ctx, grant)
+	return nil
 }
 
 // VerifyLogoutToken checks a back-channel logout token a provider sent and

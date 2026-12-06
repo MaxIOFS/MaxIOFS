@@ -131,6 +131,10 @@ func (s *Server) handleCreateIDP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.idpManager.CreateProvider(r.Context(), &provider); err != nil {
+		if errors.Is(err, idp.ErrInvalidConfig) {
+			s.writeError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		logrus.WithError(err).Error("Failed to create identity provider")
 		s.writeError(w, "Failed to create identity provider", http.StatusInternalServerError)
 		return
@@ -248,6 +252,10 @@ func (s *Server) handleUpdateIDP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.idpManager.UpdateProvider(r.Context(), &updated); err != nil {
+		if errors.Is(err, idp.ErrInvalidConfig) {
+			s.writeError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		logrus.WithError(err).Error("Failed to update identity provider")
 		s.writeError(w, "Failed to update identity provider", http.StatusInternalServerError)
 		return
@@ -882,6 +890,11 @@ func (s *Server) startOAuthFlow(w http.ResponseWriter, r *http.Request, provider
 	})
 
 	authURL, err := s.idpManager.GetOAuthAuthURL(r.Context(), providerID, state, loginHint)
+	if errors.Is(err, idp.ErrInvalidConfig) {
+		logrus.WithError(err).WithField("provider_id", providerID).Warn("OAuth sign-in refused: the provider's configuration is refused")
+		http.Redirect(w, r, s.consoleRelativePath("/login?error=provider_misconfigured"), http.StatusFound)
+		return
+	}
 	if err != nil {
 		logrus.WithError(err).Error("Failed to get OAuth auth URL")
 		http.Redirect(w, r, "/login?error=provider_unavailable", http.StatusFound)
@@ -982,6 +995,11 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	})
 
 	externalUser, err := s.idpManager.HandleOAuthCallback(r.Context(), providerID, code)
+	if errors.Is(err, idp.ErrInvalidConfig) {
+		logrus.WithError(err).WithField("provider_id", providerID).Warn("OAuth sign-in refused: the provider's configuration is refused")
+		http.Redirect(w, r, s.consoleRelativePath("/login?error=provider_misconfigured"), http.StatusFound)
+		return
+	}
 	if errors.Is(err, idp.ErrEmailNotVerified) {
 		logrus.WithError(err).WithField("provider_id", providerID).Warn("OAuth sign-in refused: the provider did not verify the email")
 		http.Redirect(w, r, s.consoleRelativePath("/login?error=email_not_verified"), http.StatusFound)

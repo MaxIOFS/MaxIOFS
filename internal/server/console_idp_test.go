@@ -633,6 +633,7 @@ func TestHandleListOAuthProviders(t *testing.T) {
 					ClientID:     "ms-client",
 					ClientSecret: "ms-secret",
 					RedirectURI:  "http://localhost/callback",
+					Issuer:       "https://login.microsoftonline.com/6f1c0a2e-3b4d-4e5f-8a9b-0c1d2e3f4a5b/v2.0",
 				},
 			},
 		}

@@ -51,20 +51,15 @@ func startEntra(t *testing.T) *fakeEntra {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/"+entraTenant+"/oauth2/v2.0/token", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
-		if r.Form.Get("grant_type") != "client_credentials" || r.Form.Get("client_id") != "maxiofs" ||
-			r.Form.Get("client_secret") != "secret" || r.Form.Get("scope") != "https://graph.microsoft.com/.default" {
+		if r.Form.Get("grant_type") != "client_credentials" {
+			reply(w, http.StatusOK, map[string]any{"access_token": "user-token", "token_type": "Bearer", "refresh_token": "refresh", "expires_in": 3600})
+			return
+		}
+		if r.Form.Get("client_id") != "maxiofs" || r.Form.Get("client_secret") != "secret" || r.Form.Get("scope") != "https://graph.microsoft.com/.default" {
 			reply(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized_client"})
 			return
 		}
 		reply(w, http.StatusOK, map[string]any{"access_token": "graph-token", "token_type": "Bearer", "expires_in": 3600})
-	})
-	mux.HandleFunc("/common/oauth2/v2.0/token", func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		if r.Form.Get("grant_type") == "client_credentials" {
-			reply(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "AADSTS90002: a tenant is needed"})
-			return
-		}
-		reply(w, http.StatusOK, map[string]any{"access_token": "user-token", "token_type": "Bearer", "refresh_token": "refresh", "expires_in": 3600})
 	})
 	mux.HandleFunc("/oidc/userinfo", func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
@@ -205,7 +200,7 @@ func (e *fakeEntra) provider() *Provider {
 	u := e.server.URL
 	return NewProvider(&idp.OAuth2Config{
 		Preset: "microsoft", ClientID: "maxiofs", ClientSecret: "secret", RedirectURI: fakeRedirectURI,
-		AuthURL: u + "/common/oauth2/v2.0/authorize", TokenURL: u + "/common/oauth2/v2.0/token", UserInfoURL: u + "/oidc/userinfo",
+		AuthURL: u + "/" + entraTenant + "/oauth2/v2.0/authorize", TokenURL: u + "/" + entraTenant + "/oauth2/v2.0/token", UserInfoURL: u + "/oidc/userinfo",
 		Issuer: u + "/" + entraTenant + "/v2.0",
 	})
 }

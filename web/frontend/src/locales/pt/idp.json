@@ -141,6 +141,8 @@
   "issuerUrl": "URL do emissor (Issuer)",
   "issuerUrlHelp": "Opcional. Com o emissor, o MaxIOFS verifica o ID token e aceita os logouts back-channel do provedor.",
   "issuerUrlMicrosoftHelp": "O emissor do seu tenant, https://login.microsoftonline.com/<tenant-id>/v2.0: apenas o seu tenant faz login, e o Auto Sync lê o diretório dele.",
+  "microsoftTenantId": "ID do diretório (locatário)",
+  "microsoftTenantIdHelp": "No Microsoft Entra, na Visão geral do locatário. Só entram os usuários desse locatário.",
   "directoryKey": "Chave da conta de serviço (JSON)",
   "directoryKeyHelp": "Opcional. Com a chave de uma conta de serviço com um papel de administrador somente leitura, o Auto Sync lê o diretório do Workspace e os logins obtêm os grupos do usuário.",
   "backchannelLogoutUrl": "URL de logout back-channel",
