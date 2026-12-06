@@ -74,9 +74,8 @@ func (s *Server) writeJSONWithStatus(w http.ResponseWriter, statusCode int, data
 // =============================================================================
 
 func (s *Server) handleListIDPs(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -95,9 +94,8 @@ func (s *Server) handleListIDPs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateIDP(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -156,9 +154,8 @@ func (s *Server) maskedProvider(ctx context.Context, provider *idp.IdentityProvi
 }
 
 func (s *Server) handleGetIDP(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -198,9 +195,8 @@ func (s *Server) writeProviderSaveError(w http.ResponseWriter, err error, verb s
 }
 
 func (s *Server) handleUpdateIDP(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -246,9 +242,8 @@ func (s *Server) handleUpdateIDP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteIDP(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -297,9 +292,8 @@ func (s *Server) handleDeleteIDP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestIDPConnection(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -358,9 +352,8 @@ func (s *Server) handleIDPSearchGroups(w http.ResponseWriter, r *http.Request) {
 // 100 results, 50 when the request asks for none or more.
 func searchProvider[T any](s *Server, w http.ResponseWriter, r *http.Request,
 	search func(ctx context.Context, providerID, query string, limit int) ([]T, error), failure string) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 	var req struct {
@@ -387,9 +380,8 @@ func searchProvider[T any](s *Server, w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleIDPGroupMembers(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -415,9 +407,8 @@ func (s *Server) handleIDPGroupMembers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIDPImportUsers(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -545,9 +536,8 @@ func (s *Server) handleIDPImportUsers(w http.ResponseWriter, r *http.Request) {
 // =============================================================================
 
 func (s *Server) handleListGroupMappings(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -565,9 +555,8 @@ func (s *Server) handleListGroupMappings(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleCreateGroupMapping(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -609,9 +598,8 @@ func (s *Server) handleCreateGroupMapping(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleUpdateGroupMapping(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -653,9 +641,8 @@ func (s *Server) handleUpdateGroupMapping(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDeleteGroupMapping(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -685,9 +672,8 @@ func (s *Server) handleDeleteGroupMapping(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleSyncGroupMapping(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -717,9 +703,8 @@ func (s *Server) handleSyncGroupMapping(w http.ResponseWriter, r *http.Request) 
 // handleSyncAllMappings reads the provider's directory now, as the directory
 // sync does every hour.
 func (s *Server) handleSyncAllMappings(w http.ResponseWriter, r *http.Request) {
-	user := s.getAuthUser(r)
-	if user == nil || !s.isAdmin(user) {
-		s.writeError(w, "Access denied", http.StatusForbidden)
+	user := s.idpAdministrator(w, r)
+	if user == nil {
 		return
 	}
 
@@ -1226,6 +1211,16 @@ func (s *Server) handleListOAuthProviders(w http.ResponseWriter, r *http.Request
 func (s *Server) getAuthUser(r *http.Request) *auth.User {
 	user, ok := r.Context().Value("user").(*auth.User)
 	if !ok {
+		return nil
+	}
+	return user
+}
+
+// idpAdministrator is the caller when it administers identity providers.
+func (s *Server) idpAdministrator(w http.ResponseWriter, r *http.Request) *auth.User {
+	user := s.getAuthUser(r)
+	if user == nil || !s.isAdmin(user) {
+		s.writeError(w, "Access denied", http.StatusForbidden)
 		return nil
 	}
 	return user

@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/gorilla/mux"
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/cluster"
 	"github.com/sirupsen/logrus"
@@ -127,11 +128,15 @@ func (s *Server) handleCreateIAMPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	change := iamPolicyChange(audit.EventTypePolicyCreated, req.Name, nil)
 	if existing, err := im.GetIAMPolicy(r.Context(), req.Name); err == nil && existing != nil {
-		if _, err := im.CreateIAMPolicyVersion(r.Context(), req.Name, document, true); err != nil {
+		version, err := im.CreateIAMPolicyVersion(r.Context(), req.Name, document, true)
+		if err != nil {
 			s.writeIAMConsoleError(w, err)
 			return
 		}
+		change = iamPolicyChange(audit.EventTypePolicyUpdated, req.Name,
+			map[string]interface{}{"version": version.VersionID, "default": true})
 		// The console is global-admin only, so a policy created here belongs to
 		// the deployment and every tenant may attach it.
 	} else if _, err := im.CreateIAMPolicy(r.Context(), req.Name, "/", req.Description, document, ""); err != nil {
@@ -139,6 +144,7 @@ func (s *Server) handleCreateIAMPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.auditIAMChange(r, change)
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
@@ -159,6 +165,7 @@ func (s *Server) handleDeleteIAMPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.recordIAMDeletions(r.Context(), gone)
+	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyDeleted, name, nil))
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
@@ -243,58 +250,68 @@ func (s *Server) handleCreateIAMRole(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	var req struct {
-		Name               string          `json:"name"`
-		Description        string          `json:"description"`
-		TrustPolicy        json.RawMessage `json:"trustPolicy"`
-		Permissions        json.RawMessage `json:"permissions"`
-		MaxSessionDuration int             `json:"maxSessionDuration"`
-		TenantID           string          `json:"tenantId"`
-		Policies           []string        `json:"policies"`
-	}
+	var req consoleIAMRole
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-
-	// A trust policy is optional: without one the role is assigned to users,
-	// with one it can also be assumed through AssumeRole.
-	trust := decodeIAMDocument(req.TrustPolicy)
-
-	if existing, err := im.GetIAMRole(r.Context(), req.Name); err == nil && existing != nil {
-		if trust != "" {
-			if err := im.UpdateIAMRoleTrustPolicy(r.Context(), req.Name, trust); err != nil {
-				s.writeIAMConsoleError(w, err)
-				return
-			}
-		}
-	} else if _, err := im.CreateIAMRole(r.Context(), req.Name, "/", req.Description,
-		trust, req.MaxSessionDuration, req.TenantID); err != nil {
+	change, err := saveIAMRole(r.Context(), im, &req)
+	if err == nil {
+		err = grantIAMRole(r.Context(), im, &req)
+	}
+	if err != nil {
 		s.writeIAMConsoleError(w, err)
 		return
 	}
-
-	// What the role may do is stored as an inline policy on it — the same shape
-	// every other permission takes.
-	if permissions := decodeIAMDocument(req.Permissions); permissions != "" {
-		if err := im.PutIAMInlinePolicy(r.Context(), auth.IAMTargetRole, req.Name,
-			"permissions", permissions); err != nil {
-			s.writeIAMConsoleError(w, err)
-			return
-		}
-	}
-
-	for _, policyName := range req.Policies {
-		if err := im.AttachIAMPolicy(r.Context(), policyName, auth.IAMTargetRole, req.Name); err != nil {
-			s.writeIAMConsoleError(w, err)
-			return
-		}
-	}
-
+	s.auditIAMChange(r, change)
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+}
+
+// consoleIAMRole is a role as the console creates or edits it.
+type consoleIAMRole struct {
+	Name               string          `json:"name"`
+	Description        string          `json:"description"`
+	TrustPolicy        json.RawMessage `json:"trustPolicy"`
+	Permissions        json.RawMessage `json:"permissions"`
+	MaxSessionDuration int             `json:"maxSessionDuration"`
+	TenantID           string          `json:"tenantId"`
+	Policies           []string        `json:"policies"`
+}
+
+// saveIAMRole creates the role req names, or gives the one that exists req's
+// trust policy, and says which it did. A trust policy is optional: without
+// one the role is assigned to users, with one it can also be assumed through
+// AssumeRole.
+func saveIAMRole(ctx context.Context, im auth.IAMManager, req *consoleIAMRole) (iamChange, error) {
+	trust := decodeIAMDocument(req.TrustPolicy)
+	if existing, err := im.GetIAMRole(ctx, req.Name); err == nil && existing != nil {
+		if trust != "" {
+			if err := im.UpdateIAMRoleTrustPolicy(ctx, req.Name, trust); err != nil {
+				return iamChange{}, err
+			}
+		}
+		return iamRoleChange(audit.EventTypeRoleUpdated, req.Name), nil
+	}
+	_, err := im.CreateIAMRole(ctx, req.Name, "/", req.Description, trust, req.MaxSessionDuration, req.TenantID)
+	return iamRoleChange(audit.EventTypeRoleCreated, req.Name), err
+}
+
+// grantIAMRole gives the role what req says it may do: its permissions, as an
+// inline policy on it like every other permission, and the policies to attach.
+func grantIAMRole(ctx context.Context, im auth.IAMManager, req *consoleIAMRole) error {
+	if permissions := decodeIAMDocument(req.Permissions); permissions != "" {
+		if err := im.PutIAMInlinePolicy(ctx, auth.IAMTargetRole, req.Name, "permissions", permissions); err != nil {
+			return err
+		}
+	}
+	for _, policyName := range req.Policies {
+		if err := im.AttachIAMPolicy(ctx, policyName, auth.IAMTargetRole, req.Name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // handleDeleteIAMRole removes a role. Sessions issued from it stop working
@@ -307,13 +324,18 @@ func (s *Server) handleDeleteIAMRole(w http.ResponseWriter, r *http.Request) {
 
 	name := mux.Vars(r)["name"]
 	role := s.iamAboutToDelete(r.Context(), cluster.EntityTypeIAMRole, name)
-	inline, attached := s.iamHeldBy(r.Context(), im, auth.IAMTargetRole, name)
+	held, err := s.iamHeldByTargets(r.Context(), auth.IAMTargetRole, name)
+	if err != nil {
+		s.writeError(w, "Failed to read what the role holds: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	if err := im.DeleteIAMRole(r.Context(), name); err != nil {
 		s.writeIAMConsoleError(w, err)
 		return
 	}
-	s.recordIAMDeletions(r.Context(), role, inline, attached)
+	s.recordIAMDeletions(r.Context(), role, held)
+	s.auditIAMChange(r, iamRoleChange(audit.EventTypeRoleDeleted, name))
 
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
@@ -444,32 +466,51 @@ func (s *Server) handleSetUserPermissions(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	// Each administration permission is of one kind of user: a tenant is
-	// administered by one of its users, the deployment by a user of no tenant.
-	if target.TenantID == "" && selects(&permissions, auth.ActionTenantAdmin) {
-		s.writeError(w, "The tenant administrator permission is for a user that belongs to a tenant", http.StatusBadRequest)
+	if refusal := administrationKindRefusal(target, &permissions); refusal != "" {
+		s.writeError(w, refusal, http.StatusBadRequest)
 		return
 	}
-	if target.TenantID != "" && selects(&permissions, auth.ActionSuperAdmin) {
-		s.writeError(w, "The super administrator permission is for a user that belongs to no tenant", http.StatusBadRequest)
-		return
-	}
-	current, err := store.GetUserPermissions(target.ID)
-	if err != nil {
-		s.writeIAMConsoleError(w, err)
-		return
-	}
-	if s.refuseBeyondCaller(w, r, auth.SelectionDocuments(addedPermissions(&permissions, current))) {
-		return
-	}
-	if err := store.SetUserPermissions(target.ID, &permissions); err != nil {
-		s.writeIAMConsoleError(w, err)
+	if !s.storeUserPermissions(w, r, store, target, &permissions) {
 		return
 	}
 
+	s.auditIAMChange(r, iamChange{event: audit.EventTypePermissionsChanged, resourceType: audit.ResourceTypeUser,
+		id: target.ID, name: target.Username})
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
+}
+
+// administrationKindRefusal is why permissions do not fit target, or "".
+// Each administration permission is of one kind of user: a tenant is
+// administered by one of its users, the deployment by a user of no tenant.
+func administrationKindRefusal(target *auth.User, permissions *auth.UserPermissions) string {
+	if target.TenantID == "" && selects(permissions, auth.ActionTenantAdmin) {
+		return "The tenant administrator permission is for a user that belongs to a tenant"
+	}
+	if target.TenantID != "" && selects(permissions, auth.ActionSuperAdmin) {
+		return "The super administrator permission is for a user that belongs to no tenant"
+	}
+	return ""
+}
+
+// storeUserPermissions gives target permissions when the caller holds what
+// they add, and otherwise answers the request and reports false.
+func (s *Server) storeUserPermissions(w http.ResponseWriter, r *http.Request, store userPermissionStore,
+	target *auth.User, permissions *auth.UserPermissions) bool {
+	current, err := store.GetUserPermissions(target.ID)
+	if err != nil {
+		s.writeIAMConsoleError(w, err)
+		return false
+	}
+	if s.refuseBeyondCaller(w, r, auth.SelectionDocuments(addedPermissions(permissions, current))) {
+		return false
+	}
+	if err := store.SetUserPermissions(target.ID, permissions); err != nil {
+		s.writeIAMConsoleError(w, err)
+		return false
+	}
+	return true
 }
 
 // grantsAdministration reports whether a selection contains either of the
@@ -534,10 +575,13 @@ func (s *Server) administeredUser(w http.ResponseWriter, r *http.Request, id str
 
 // permissionStore resolves the store of users' permissions; who may use it
 // on a user is administeredUser's to decide.
-func (s *Server) permissionStore(w http.ResponseWriter) (interface {
+// userPermissionStore reads and writes what a user is permitted.
+type userPermissionStore interface {
 	GetUserPermissions(userID string) (*auth.UserPermissions, error)
 	SetUserPermissions(userID string, permissions *auth.UserPermissions) error
-}, bool) {
+}
+
+func (s *Server) permissionStore(w http.ResponseWriter) (userPermissionStore, bool) {
 	store, ok := s.authManager.(interface {
 		GetUserPermissions(userID string) (*auth.UserPermissions, error)
 		SetUserPermissions(userID string, permissions *auth.UserPermissions) error

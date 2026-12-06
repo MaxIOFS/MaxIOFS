@@ -127,7 +127,7 @@ func TestIAMXML_TenantAdminCannotManageGlobalAdminIdentity(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	assert.Equal(t, "AccessDenied", iamErrorCodeOf(t, rec.Body.String()))
 
-	rec = postIAMForm(t, url.Values{"Action": {"DeleteAccessKey"}, "AccessKeyId": {globalKey.AccessKeyID}}, tenantAdmin)
+	rec = postIAMForm(t, url.Values{"Action": {"DeleteAccessKey"}, "AccessKeyId": {globalKey.AccessKeyID}, "UserName": {globalUser.Username}}, tenantAdmin)
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	assert.Equal(t, "AccessDenied", iamErrorCodeOf(t, rec.Body.String()))
 }

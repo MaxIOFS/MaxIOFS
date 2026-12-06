@@ -502,6 +502,7 @@ SQLite-based immutable audit trail tracking 20+ event types.
 | 2FA | 2FA enabled/disabled, verification success/failure |
 | User Management | User created/updated/deleted, password changed |
 | Access Keys | Key generated/revoked |
+| IAM | Role created/updated/deleted, managed policy created/updated/deleted, permissions of a user, group or role changed; by the IAM API or the console |
 | Bucket Operations | Created/deleted, versioning/policy/CORS/ACL changed |
 | Object Operations | Uploaded/downloaded/deleted, multipart, lock/retention |
 | Security | Account locked/unlocked, rate limit triggered |

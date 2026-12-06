@@ -25,6 +25,18 @@ const (
 	EventTypeUserStatusChanged = "user_status_changed"
 )
 
+// Event Types - IAM Events. A change to what an identity holds (inline
+// policies, attachments, permissions) is permissions_changed on the identity.
+const (
+	EventTypeRoleCreated        = "role_created"
+	EventTypeRoleUpdated        = "role_updated"
+	EventTypeRoleDeleted        = "role_deleted"
+	EventTypePolicyCreated      = "policy_created"
+	EventTypePolicyUpdated      = "policy_updated"
+	EventTypePolicyDeleted      = "policy_deleted"
+	EventTypePermissionsChanged = "permissions_changed"
+)
+
 // Event Types - Bucket Management Events
 const (
 	EventTypeBucketCreated = "bucket_created"
@@ -82,6 +94,9 @@ const (
 	ResourceTypeAccessKey  = "access_key"
 	ResourceTypeSTSSession = "sts_session"
 	ResourceTypeTenant     = "tenant"
+	ResourceTypeGroup      = "group"
+	ResourceTypeRole       = "role"
+	ResourceTypePolicy     = "policy"
 	ResourceTypeSystem     = "system"
 )
 

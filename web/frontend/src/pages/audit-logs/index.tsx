@@ -31,16 +31,21 @@ import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import { APIClient } from '@/lib/api';
 import { AuditLogFilters, AuditLogsResponse } from '@/types';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
-import { formatDistanceToNow } from 'date-fns';
+import { formatDistanceToNow, type Locale } from 'date-fns';
+import { de, enUS, es, fr, it, ja, ptBR, ru, zhCN } from 'date-fns/locale';
 import { cn } from '@/lib/utils';
 import { EmptyState } from '@/components/ui/EmptyState';
 import ModalManager from '@/lib/modals';
+import { EVENT_TYPES, RESOURCE_TYPES, localeKey } from './auditTypes';
 
 // Event type badges color mapping - gray for all events
 const getEventTypeColor = (_eventType: string | undefined): string => {
   // All events use gray color for professional appearance
   return 'bg-secondary text-foreground';
 };
+
+// The date-fns locale of each language of the console.
+const DATE_LOCALES: Record<string, Locale> = { de, en: enUS, es, fr, it, ja, pt: ptBR, ru, zh: zhCN };
 
 // Format event type for display
 const formatEventType = (eventType: string | undefined): string => {
@@ -68,7 +73,7 @@ const formatTimestamp = (timestamp: number): string => {
 };
 
 export default function AuditLogsPage() {
-  const { t } = useTranslation('auditLogs');
+  const { t, i18n } = useTranslation('auditLogs');
   const { isGlobalAdmin, isTenantAdmin } = useCurrentUser();
   const [searchTerm, setSearchTerm] = useState('');
   const [showFilters, setShowFilters] = useState(false);
@@ -195,19 +200,16 @@ export default function AuditLogsPage() {
 
   // Get active date range description
   const getDateRangeDescription = (): string => {
-    if (!filters.startDate && !filters.endDate) return 'All time';
-
     const formatDate = (timestamp: number) => new Date(timestamp * 1000).toLocaleDateString();
 
     if (filters.startDate && filters.endDate) {
-      return `${formatDate(filters.startDate)} - ${formatDate(filters.endDate)}`;
+      return t('dateRange', { start: formatDate(filters.startDate), end: formatDate(filters.endDate) });
     } else if (filters.startDate) {
-      return `From ${formatDate(filters.startDate)}`;
+      return t('dateFrom', { date: formatDate(filters.startDate) });
     } else if (filters.endDate) {
-      return `Until ${formatDate(filters.endDate)}`;
+      return t('dateUntil', { date: formatDate(filters.endDate) });
     }
-
-    return 'All time';
+    return t('allTimeRange');
   };
 
   // Export to CSV — fetches ALL records matching the current filters by
@@ -415,22 +417,9 @@ export default function AuditLogsPage() {
                 className="w-full px-3 py-2 text-sm rounded-md border border-border bg-white dark:bg-gray-700 text-foreground focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               >
                 <option value="">{t('allEvents')}</option>
-                <option value="login_success">{t('loginSuccess')}</option>
-                <option value="login_failed">{t('loginFailed')}</option>
-                <option value="logout">{t('logout')}</option>
-                <option value="user_created">{t('userCreated')}</option>
-                <option value="user_deleted">{t('userDeleted')}</option>
-                <option value="user_updated">{t('userUpdated')}</option>
-                <option value="bucket_created">{t('bucketCreated')}</option>
-                <option value="bucket_deleted">{t('bucketDeleted')}</option>
-                <option value="access_key_created">{t('accessKeyCreated')}</option>
-                <option value="access_key_deleted">{t('accessKeyDeleted')}</option>
-                <option value="tenant_created">{t('tenantCreated')}</option>
-                <option value="tenant_deleted">{t('tenantDeleted')}</option>
-                <option value="tenant_updated">{t('tenantUpdated')}</option>
-                <option value="password_changed">{t('passwordChanged')}</option>
-                <option value="2fa_enabled">{t('2faEnabled')}</option>
-                <option value="2fa_disabled">{t('2faDisabled')}</option>
+                {EVENT_TYPES.map((type) => (
+                  <option key={type} value={type}>{t(localeKey(type))}</option>
+                ))}
               </select>
             </div>
 
@@ -459,11 +448,9 @@ export default function AuditLogsPage() {
                 className="w-full px-3 py-2 text-sm rounded-md border border-border bg-white dark:bg-gray-700 text-foreground focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               >
                 <option value="">{t('allResources')}</option>
-                <option value="user">{t('user')}</option>
-                <option value="bucket">{t('bucket')}</option>
-                <option value="access_key">{t('accessKey')}</option>
-                <option value="tenant">{t('tenant')}</option>
-                <option value="system">{t('system')}</option>
+                {RESOURCE_TYPES.map((type) => (
+                  <option key={type} value={type}>{t(localeKey(type))}</option>
+                ))}
               </select>
             </div>
 
@@ -577,7 +564,7 @@ export default function AuditLogsPage() {
           <TableHeader>
             <TableRow>
               <TableHead>{t('timestamp')}</TableHead>
-              <TableHead>User</TableHead>
+              <TableHead>{t('user')}</TableHead>
               <TableHead>{t('eventTypeHeader')}</TableHead>
               <TableHead>{t('resource')}</TableHead>
               <TableHead>{t('action')}</TableHead>
@@ -613,7 +600,10 @@ export default function AuditLogsPage() {
                           {formatTimestamp(log.timestamp)}
                         </span>
                         <span className="text-xs text-muted-foreground">
-                          {formatDistanceToNow(new Date(log.timestamp * 1000), { addSuffix: true })}
+                          {formatDistanceToNow(new Date(log.timestamp * 1000), {
+                            addSuffix: true,
+                            locale: DATE_LOCALES[i18n.language.split('-')[0]],
+                          })}
                         </span>
                       </div>
                     </TableCell>
@@ -635,7 +625,7 @@ export default function AuditLogsPage() {
                             log.event_type
                           )}`}
                         >
-                          {formatEventType(log.event_type)}
+                          {t(localeKey(log.event_type), { defaultValue: formatEventType(log.event_type) })}
                         </span>
                       </div>
                     </TableCell>
@@ -647,7 +637,7 @@ export default function AuditLogsPage() {
                           </span>
                           {log.resource_type && (
                             <span className="text-xs text-muted-foreground">
-                              {log.resource_type}
+                              {t(localeKey(log.resource_type), { defaultValue: log.resource_type })}
                             </span>
                           )}
                         </div>
@@ -656,8 +646,8 @@ export default function AuditLogsPage() {
                       )}
                     </TableCell>
                     <TableCell>
-                      <span className="text-sm text-foreground capitalize">
-                        {log.action}
+                      <span className="text-sm text-foreground">
+                        {log.action && t(localeKey('action_' + log.action), { defaultValue: formatEventType(log.action) })}
                       </span>
                     </TableCell>
                     <TableCell>

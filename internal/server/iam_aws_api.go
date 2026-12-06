@@ -50,10 +50,8 @@ var iamHandlers = map[string]iamHandler{
 
 	// Credentials
 	"CreateAccessKey": byCaller((*Server).iamCreateAccessKey),
-	"DeleteAccessKey": func(s *Server, w http.ResponseWriter, r *http.Request, _ auth.IAMManager, caller *auth.User, _ string) {
-		s.iamDeleteAccessKey(w, r, caller)
-	},
-	"ListAccessKeys": byCaller((*Server).iamListAccessKeys),
+	"DeleteAccessKey": byCaller((*Server).iamDeleteAccessKey),
+	"ListAccessKeys":  byCaller((*Server).iamListAccessKeys),
 
 	// Managed policies
 	"CreatePolicy": byCaller((*Server).iamCreatePolicy),
@@ -270,7 +268,7 @@ func (s *Server) iamCreateUser(w http.ResponseWriter, r *http.Request, im auth.I
 		return
 	}
 
-	s.auditIAMChange(r, caller, "CreateUser", userName)
+	s.auditIAMChange(r, iamChange{event: audit.EventTypeUserCreated, resourceType: audit.ResourceTypeUser, id: user.ID, name: user.Username})
 	s.afterIAMWrite(r.Context())
 
 	writeIAMXML(w, r, "CreateUser", &iamUserDoc{
@@ -307,14 +305,19 @@ func (s *Server) iamDeleteUser(w http.ResponseWriter, r *http.Request, im auth.I
 		}
 	}
 	userChanged := s.changedAt(r.Context(), cluster.EntityTypeUser, userID)
-	inline, attached := s.iamHeldBy(r.Context(), im, auth.IAMTargetUser, userID)
+	held, err := s.iamHeldByTargets(r.Context(), auth.IAMTargetUser, userID)
+	if err != nil {
+		writeIAMError(w, r, http.StatusInternalServerError, "ServiceFailure", "Failed to read what the user holds.")
+		return
+	}
 
 	if err := im.DeleteIAMUser(r.Context(), userName); err != nil {
 		writeIAMErrorFor(w, r, err)
 		return
 	}
 	s.recordClusterDeletion(r.Context(), cluster.EntityTypeUser, userID, userChanged, "user")
-	s.recordIAMDeletions(r.Context(), inline, attached)
+	s.recordIAMDeletions(r.Context(), held)
+	s.auditIAMChange(r, iamChange{event: audit.EventTypeUserDeleted, resourceType: audit.ResourceTypeUser, id: userID, name: target.Username})
 
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeleteUser")
@@ -322,12 +325,7 @@ func (s *Server) iamDeleteUser(w http.ResponseWriter, r *http.Request, im auth.I
 
 func (s *Server) iamGetUser(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) {
 	// AWS treats GetUser with no UserName as "describe me".
-	userName := r.PostForm.Get("UserName")
-	if userName == "" {
-		userName = caller.Username
-	}
-
-	user, err := s.iamGetUserForCaller(r, im, caller, userName)
+	user, err := s.iamUserOfRequest(r, im, caller)
 	if err != nil {
 		writeIAMErrorFor(w, r, err)
 		return
@@ -372,12 +370,7 @@ func (s *Server) iamListUsers(w http.ResponseWriter, r *http.Request, im auth.IA
 // --- credentials ---
 
 func (s *Server) iamCreateAccessKey(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) {
-	userName := r.PostForm.Get("UserName")
-	if userName == "" {
-		userName = caller.Username
-	}
-
-	user, err := s.iamGetUserForCaller(r, im, caller, userName)
+	user, err := s.iamUserOfRequest(r, im, caller)
 	if err != nil {
 		writeIAMErrorFor(w, r, err)
 		return
@@ -404,27 +397,24 @@ func (s *Server) iamCreateAccessKey(w http.ResponseWriter, r *http.Request, im a
 	})
 }
 
-func (s *Server) iamDeleteAccessKey(w http.ResponseWriter, r *http.Request, caller *auth.User) {
+func (s *Server) iamDeleteAccessKey(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) {
 	accessKeyID := r.PostForm.Get("AccessKeyId")
 	if accessKeyID == "" {
 		writeIAMError(w, r, http.StatusBadRequest, "ValidationError", "AccessKeyId is required.")
 		return
 	}
+	user, err := s.iamUserOfRequest(r, im, caller)
+	if err != nil {
+		writeIAMErrorFor(w, r, err)
+		return
+	}
+	// As in AWS, a key of another user than the one named does not exist here.
 	key, err := s.authManager.GetAccessKey(r.Context(), accessKeyID)
-	if err != nil {
+	if err != nil || key.UserID != user.ID {
 		writeIAMError(w, r, http.StatusNotFound, "NoSuchEntity", "The access key does not exist.")
 		return
 	}
-	keyUser, err := s.authManager.GetUser(r.Context(), key.UserID)
-	if err != nil {
-		writeIAMError(w, r, http.StatusNotFound, "NoSuchEntity", "The access key does not exist.")
-		return
-	}
-	if caller.TenantID != "" && keyUser.TenantID != caller.TenantID {
-		writeIAMErrorFor(w, r, auth.ErrAccessDenied)
-		return
-	}
-	if err := s.deleteAccessKey(r, caller, keyUser.TenantID, key); err != nil {
+	if err := s.deleteAccessKey(r, caller, user.TenantID, key); err != nil {
 		writeIAMErrorFor(w, r, err)
 		return
 	}
@@ -433,12 +423,7 @@ func (s *Server) iamDeleteAccessKey(w http.ResponseWriter, r *http.Request, call
 }
 
 func (s *Server) iamListAccessKeys(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) {
-	userName := r.PostForm.Get("UserName")
-	if userName == "" {
-		userName = caller.Username
-	}
-
-	user, err := s.iamGetUserForCaller(r, im, caller, userName)
+	user, err := s.iamUserOfRequest(r, im, caller)
 	if err != nil {
 		writeIAMErrorFor(w, r, err)
 		return
@@ -480,6 +465,7 @@ func (s *Server) iamCreatePolicy(w http.ResponseWriter, r *http.Request, im auth
 		writeIAMErrorFor(w, r, err)
 		return
 	}
+	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyCreated, policy.Name, nil))
 	s.afterIAMWrite(r.Context())
 	writeIAMXML(w, r, "CreatePolicy", iamPolicyDocOf(policy, 0))
 }
@@ -527,6 +513,7 @@ func (s *Server) iamDeletePolicy(w http.ResponseWriter, r *http.Request, im auth
 		return
 	}
 	s.recordIAMDeletions(r.Context(), gone)
+	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyDeleted, policy.Name, nil))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeletePolicy")
 }
@@ -550,6 +537,8 @@ func (s *Server) iamCreatePolicyVersion(w http.ResponseWriter, r *http.Request, 
 		writeIAMErrorFor(w, r, err)
 		return
 	}
+	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
+		map[string]interface{}{"version": version.VersionID, "default": setDefault}))
 	s.afterIAMWrite(r.Context())
 	writeIAMXML(w, r, "CreatePolicyVersion", iamPolicyVersionDocOf(version))
 }
@@ -602,6 +591,8 @@ func (s *Server) iamDeletePolicyVersion(w http.ResponseWriter, r *http.Request, 
 		writeIAMErrorFor(w, r, err)
 		return
 	}
+	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
+		map[string]interface{}{"version": r.PostForm.Get("VersionId")}))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeletePolicyVersion")
 }
@@ -624,6 +615,8 @@ func (s *Server) iamSetDefaultPolicyVersion(w http.ResponseWriter, r *http.Reque
 		writeIAMErrorFor(w, r, err)
 		return
 	}
+	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
+		map[string]interface{}{"version": version.VersionID, "default": true}))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "SetDefaultPolicyVersion")
 }
@@ -644,6 +637,7 @@ func (s *Server) iamPutInlinePolicy(w http.ResponseWriter, r *http.Request, im a
 		writeIAMErrorFor(w, r, err)
 		return
 	}
+	s.auditIAMChange(r, iamPermissionsChange(r, targetType, targetID, r.PostForm.Get("PolicyName")))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, action)
 }
@@ -691,6 +685,7 @@ func (s *Server) iamDeleteInlinePolicy(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	s.recordIAMDeletions(r.Context(), gone)
+	s.auditIAMChange(r, iamPermissionsChange(r, targetType, targetID, policyName))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, action)
 }
@@ -757,11 +752,10 @@ func (s *Server) iamAttachPolicy(w http.ResponseWriter, r *http.Request, im auth
 		return
 	}
 
-	if attach {
-		s.triggerIAMSync(r.Context())
-	} else {
+	if !attach {
 		s.recordIAMDeletions(r.Context(), gone)
 	}
+	s.auditIAMChange(r, iamPermissionsChange(r, targetType, targetID, policyName))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, action)
 }
@@ -811,7 +805,7 @@ func (s *Server) iamCreateRole(w http.ResponseWriter, r *http.Request, im auth.I
 		return
 	}
 
-	s.auditIAMChange(r, caller, "CreateRole", role.Name)
+	s.auditIAMChange(r, iamRoleChange(audit.EventTypeRoleCreated, role.Name))
 	s.afterIAMWrite(r.Context())
 	writeIAMXML(w, r, "CreateRole", iamRoleDocOf(role))
 }
@@ -854,13 +848,18 @@ func (s *Server) iamDeleteRole(w http.ResponseWriter, r *http.Request, im auth.I
 		return
 	}
 	role := s.iamAboutToDelete(r.Context(), cluster.EntityTypeIAMRole, roleName)
-	inline, attached := s.iamHeldBy(r.Context(), im, auth.IAMTargetRole, roleName)
+	held, err := s.iamHeldByTargets(r.Context(), auth.IAMTargetRole, roleName)
+	if err != nil {
+		writeIAMError(w, r, http.StatusInternalServerError, "ServiceFailure", "Failed to read what the role holds.")
+		return
+	}
 
 	if err := im.DeleteIAMRole(r.Context(), roleName); err != nil {
 		writeIAMErrorFor(w, r, err)
 		return
 	}
-	s.recordIAMDeletions(r.Context(), role, inline, attached)
+	s.recordIAMDeletions(r.Context(), role, held)
+	s.auditIAMChange(r, iamRoleChange(audit.EventTypeRoleDeleted, roleName))
 
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeleteRole")
@@ -876,6 +875,7 @@ func (s *Server) iamUpdateAssumeRolePolicy(w http.ResponseWriter, r *http.Reques
 		writeIAMErrorFor(w, r, err)
 		return
 	}
+	s.auditIAMChange(r, iamRoleChange(audit.EventTypeRoleUpdated, roleName))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "UpdateAssumeRolePolicy")
 }
@@ -953,6 +953,22 @@ func iamVisibleToCaller(caller *auth.User, ownerTenant string) bool {
 	return caller.TenantID == "" || ownerTenant == "" || ownerTenant == caller.TenantID
 }
 
+// iamScopeRefusal is why the caller may not use, with scope, the entity of
+// kind named name that belongs to entityTenant, or nil. A tenant uses its own
+// entities and reads the deployment's; one of another tenant answers as if it
+// did not exist, the way AWS answers for an entity of another account.
+func iamScopeRefusal(caller *auth.User, entityTenant string, scope iamScope, kind, name string) error {
+	switch {
+	case caller.TenantID == "", entityTenant == caller.TenantID:
+		return nil
+	case entityTenant == "" && scope == iamRead:
+		return nil
+	case entityTenant == "":
+		return fmt.Errorf("%w: %s %q belongs to the deployment", auth.ErrAccessDenied, kind, name)
+	}
+	return fmt.Errorf("%w: %s %q", auth.ErrIAMNoSuchEntity, kind, name)
+}
+
 // iamRoleForCaller resolves RoleName within the caller's namespace. A role of
 // another tenant answers as if it did not exist, the way AWS answers for an
 // entity of another account.
@@ -964,16 +980,20 @@ func (s *Server) iamRoleForCaller(r *http.Request, im auth.IAMManager, caller *a
 	if err != nil {
 		return nil, err
 	}
-
-	switch {
-	case caller.TenantID == "", role.TenantID == caller.TenantID:
-		return role, nil
-	case role.TenantID == "" && scope == iamRead:
-		return role, nil
-	case role.TenantID == "":
-		return nil, fmt.Errorf("%w: role %q belongs to the deployment", auth.ErrAccessDenied, name)
+	if err := iamScopeRefusal(caller, role.TenantID, scope, "role", name); err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("%w: role %q", auth.ErrIAMNoSuchEntity, name)
+	return role, nil
+}
+
+// iamUserOfRequest is the user an IAM request names in UserName, or the
+// caller when it names none, as AWS does.
+func (s *Server) iamUserOfRequest(r *http.Request, im auth.IAMManager, caller *auth.User) (*auth.User, error) {
+	userName := r.PostForm.Get("UserName")
+	if userName == "" {
+		userName = caller.Username
+	}
+	return s.iamGetUserForCaller(r, im, caller, userName)
 }
 
 func (s *Server) iamGetUserForCaller(r *http.Request, im auth.IAMManager, caller *auth.User, userName string) (*auth.User, error) {
@@ -1019,16 +1039,10 @@ func (s *Server) iamPolicyForCaller(r *http.Request, im auth.IAMManager, caller 
 	if err != nil {
 		return nil, err
 	}
-
-	switch {
-	case caller.TenantID == "", policy.TenantID == caller.TenantID:
-		return policy, nil
-	case policy.TenantID == "" && scope == iamRead:
-		return policy, nil
-	case policy.TenantID == "":
-		return nil, fmt.Errorf("%w: policy %q belongs to the deployment", auth.ErrAccessDenied, name)
+	if err := iamScopeRefusal(caller, policy.TenantID, scope, "policy", name); err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("%w: policy %q", auth.ErrIAMNoSuchEntity, name)
+	return policy, nil
 }
 
 // iamRefuseBeyondCaller answers AccessDenied when documents grant what the
@@ -1106,22 +1120,6 @@ func iamPathOf(user *auth.User) string {
 
 func iamTime(unix int64) string {
 	return time.Unix(unix, 0).UTC().Format(time.RFC3339)
-}
-
-func (s *Server) auditIAMChange(r *http.Request, caller *auth.User, action, target string) {
-	s.logAuditEvent(r.Context(), &audit.AuditEvent{
-		TenantID:     caller.TenantID,
-		UserID:       caller.ID,
-		Username:     caller.Username,
-		EventType:    audit.EventTypeUserCreated,
-		ResourceType: audit.ResourceTypeUser,
-		ResourceName: target,
-		Action:       audit.ActionCreate,
-		Status:       audit.StatusSuccess,
-		IPAddress:    getClientIP(r, s.proxyTrust()),
-		UserAgent:    r.Header.Get("User-Agent"),
-		Details:      map[string]interface{}{"method": "aws-iam", "iam_action": action},
-	})
 }
 
 func (s *Server) auditIAMDenial(r *http.Request, action, reason string) {

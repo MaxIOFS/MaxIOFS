@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A form upload takes `${filename}` in its key, replaced by the name of the file sent, as in AWS.
 - The client key of a syslog target over TLS can be removed: **Remove key**, in the target's form, asks first and deletes it on save. The form shows when a key is stored.
 - A form upload without a policy or signature is taken where an upload without credentials is, as in AWS: a bucket policy allowing `s3:PutObject` to everyone, or a bucket ACL granting WRITE to everyone.
+- Changes to IAM roles and managed policies, and to the permissions of users, groups and roles, are audited, from the IAM API and the console: `role_*`, `policy_*` and `permissions_changed`.
+- The audit log page filters by every event and resource type the server records, and shows events, resources, actions and times in the console's language.
 
 ### Changed
 - The log level is set in the console only, **Settings > Logging**: `log_level` in `config.yaml` and `MAXIOFS_LOG_LEVEL` are gone, and `--log-level` is accepted and ignored.
@@ -37,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a cluster, a user deleted with IAM `DeleteUser` stayed on the other nodes, with its keys, and could come back: it is deleted on every node.
 - IAM `CreateAccessKey` ignored the tenant's access key quota: over it, it answers `409 LimitExceeded`.
 - IAM `CreateAccessKey` was audited as a user created, and `DeleteAccessKey` was not audited: both are audited as the console's access keys are.
+- IAM `CreateRole` was audited as a user created, IAM `CreateUser` was audited twice, and IAM `CreateUser` and `DeleteUser` named the user created or deleted as who did it.
+- IAM `DeleteAccessKey` deleted a key of any user it could see: it deletes a key of the user named in `UserName`, or of the caller when none is named, as AWS does.
+- The console deleted a key under the path of a user it did not belong to: a key is deleted under its own user's path.
 - In a cluster, a user that had the name of a user of another node, with access keys, groups or permissions, never synchronized: it takes the other node's user.
 - The password policy's minimum length counted bytes: it counts characters.
 - A password over 72 bytes failed with `500`: it is refused with a message.

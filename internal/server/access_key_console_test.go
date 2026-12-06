@@ -115,8 +115,9 @@ func TestAnAccessKeyIsDeletedByItsUserOrWhoAdministersIt(t *testing.T) {
 		require.NoError(t, err)
 		return created.AccessKeyID
 	}
-	remove := func(caller *auth.User, id string) *httptest.ResponseRecorder {
-		return keyCall(s, caller, s.handleDeleteAccessKey, http.MethodDelete, map[string]string{"accessKey": id})
+	// The console deletes a key under the path of its owner.
+	remove := func(caller *auth.User, owner, id string) *httptest.ResponseRecorder {
+		return keyCall(s, caller, s.handleDeleteAccessKey, http.MethodDelete, map[string]string{"user": owner, "accessKey": id})
 	}
 	gone := func(id string) bool {
 		_, err := s.authManager.GetAccessKey(ctx, id)
@@ -125,29 +126,29 @@ func TestAnAccessKeyIsDeletedByItsUserOrWhoAdministersIt(t *testing.T) {
 
 	members, betas := key(member.ID), key(betaUser.ID)
 	for _, tc := range []struct {
-		caller *auth.User
-		id     string
-		status int
+		caller    *auth.User
+		owner, id string
+		status    int
 	}{
-		{nil, members, http.StatusForbidden},
-		{betaUser, members, http.StatusForbidden},
-		{tenantAdmin, betas, http.StatusForbidden},
-		{admin, "AKIANOSUCHKEY", http.StatusNotFound},
+		{nil, member.ID, members, http.StatusForbidden},
+		{betaUser, member.ID, members, http.StatusForbidden},
+		{tenantAdmin, betaUser.ID, betas, http.StatusForbidden},
+		{admin, admin.ID, "AKIANOSUCHKEY", http.StatusNotFound},
 	} {
-		assert.Equal(t, tc.status, remove(tc.caller, tc.id).Code, tc.id)
+		assert.Equal(t, tc.status, remove(tc.caller, tc.owner, tc.id).Code, tc.id)
 	}
 	assert.False(t, gone(members))
 	assert.False(t, gone(betas))
 
-	assert.Equal(t, http.StatusOK, remove(member, members).Code, "its own")
+	assert.Equal(t, http.StatusOK, remove(member, member.ID, members).Code, "its own")
 	assert.True(t, gone(members))
-	assert.Equal(t, http.StatusOK, remove(admin, betas).Code)
+	assert.Equal(t, http.StatusOK, remove(admin, betaUser.ID, betas).Code)
 	assert.True(t, gone(betas))
 
 	unreadable := key(betaUser.ID)
 	working := s.authManager
 	s.authManager = ownerUnreadable{working, betaUser.ID}
-	assert.NotEqual(t, http.StatusOK, remove(tenantAdmin, unreadable).Code, "a key whose user cannot be read")
+	assert.NotEqual(t, http.StatusOK, remove(tenantAdmin, betaUser.ID, unreadable).Code, "a key whose user cannot be read")
 	s.authManager = working
 	assert.False(t, gone(unreadable))
 }

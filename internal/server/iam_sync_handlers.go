@@ -424,27 +424,6 @@ func (s *Server) iamHeldByTenantUsers(ctx context.Context, tenantID string) ([]i
 	return out, nil
 }
 
-// iamHeldBy reads the inline policies and attachments an identity about to be
-// deleted holds, with the time each last changed.
-func (s *Server) iamHeldBy(ctx context.Context, im auth.IAMManager, targetType, targetID string) (inline, attached []iamDeletion) {
-	if targetID == "" {
-		return nil, nil
-	}
-	if policies, err := im.ListIAMInlinePolicies(ctx, targetType, targetID); err == nil {
-		for _, p := range policies {
-			inline = append(inline, s.iamAboutToDelete(ctx, cluster.EntityTypeIAMInlinePolicy,
-				cluster.IAMInlinePolicyID(targetType, targetID, p.Name))...)
-		}
-	}
-	if policies, err := im.ListAttachedIAMPolicies(ctx, targetType, targetID); err == nil {
-		for _, p := range policies {
-			attached = append(attached, s.iamAboutToDelete(ctx, cluster.EntityTypeIAMAttachment,
-				cluster.IAMAttachmentID(p.Name, targetType, targetID))...)
-		}
-	}
-	return inline, attached
-}
-
 func nullableString(s string) interface{} {
 	if s == "" {
 		return nil

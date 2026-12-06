@@ -2418,7 +2418,8 @@ func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	accessKey, err := s.authManager.GetAccessKey(r.Context(), mux.Vars(r)["accessKey"])
-	if errors.Is(err, auth.ErrAccessKeyNotFound) {
+	// A key exists only under the path of the user it belongs to.
+	if errors.Is(err, auth.ErrAccessKeyNotFound) || (err == nil && accessKey.UserID != mux.Vars(r)["user"]) {
 		s.writeError(w, "Access key not found", http.StatusNotFound)
 		return
 	}

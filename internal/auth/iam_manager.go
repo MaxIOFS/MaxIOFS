@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/maxiofs/maxiofs/internal/audit"
 )
 
 // IAMManager is the set of operations the AWS IAM protocol handler needs.
@@ -91,18 +89,6 @@ func (am *authManager) CreateIAMUser(ctx context.Context, username, path, tenant
 		return nil, err
 	}
 
-	am.logAuditEvent(ctx, &audit.AuditEvent{
-		TenantID:     tenantID,
-		UserID:       user.ID,
-		Username:     username,
-		EventType:    audit.EventTypeUserCreated,
-		ResourceType: audit.ResourceTypeUser,
-		ResourceID:   user.ID,
-		ResourceName: username,
-		Action:       audit.ActionCreate,
-		Status:       audit.StatusSuccess,
-		Details:      map[string]interface{}{"created_via": "iam"},
-	})
 	am.usersChanged()
 	return user, nil
 }
@@ -124,17 +110,6 @@ func (am *authManager) DeleteIAMUser(ctx context.Context, username string) error
 		return err
 	}
 
-	am.logAuditEvent(ctx, &audit.AuditEvent{
-		TenantID:     user.TenantID,
-		UserID:       user.ID,
-		Username:     username,
-		EventType:    audit.EventTypeUserDeleted,
-		ResourceType: audit.ResourceTypeUser,
-		ResourceID:   user.ID,
-		ResourceName: username,
-		Action:       audit.ActionDelete,
-		Status:       audit.StatusSuccess,
-	})
 	am.usersChanged()
 	return nil
 }
