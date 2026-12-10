@@ -89,6 +89,10 @@ held to the bucket's Object Ownership.
 - **The address in the link** comes from the endpoint the client used. To
   hand out links that work outside your network, sign them against the public
   name (`https://s3.example.com`), not `localhost`.
+- **Any operation can be presigned**, the parts of a multipart upload too.
+- **An `x-amz-*` header must be signed.** A request with one the link was not
+  signed with is refused with `403`: whoever has the link cannot turn an
+  upload into a copy of another object, or change its ACL.
 - **Block Public Access** does not affect presigned URLs: they carry a
   signature, so they are not public access.
 - For links managed from the console, with no expiry and a button to end

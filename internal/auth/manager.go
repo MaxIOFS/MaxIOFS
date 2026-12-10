@@ -1353,25 +1353,8 @@ func (am *authManager) Middleware() func(http.Handler) http.Handler {
 				return
 			}
 
-			// Public routes that don't require authentication
-			publicRoutes := []string{
-				"/auth/login",
-				"/auth/register",
-				"/health",
-			}
-
-			// Check if this is a public route
-			for _, route := range publicRoutes {
-				if strings.Contains(r.URL.Path, route) {
-					next.ServeHTTP(w, r)
-					return
-				}
-			}
-
 			// Check if this is a presigned URL request (bypass auth middleware)
-			query := r.URL.Query()
-			isPresigned := query.Get("X-Amz-Algorithm") != "" || query.Get("AWSAccessKeyId") != ""
-			if isPresigned {
+			if IsPresigned(r) {
 				// Presigned URLs are validated in the S3 handler itself
 				logrus.WithFields(logrus.Fields{
 					"method": r.Method,
@@ -1451,6 +1434,13 @@ func (am *authManager) Middleware() func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// IsPresigned reports whether r is a presigned URL's: its signature is in its
+// query.
+func IsPresigned(r *http.Request) bool {
+	query := r.URL.Query()
+	return query.Get("X-Amz-Algorithm") != "" || query.Get("AWSAccessKeyId") != ""
 }
 
 // accessKeyOf is the access key an Authorization header names. The signature
@@ -2182,9 +2172,19 @@ func stringToSignV2(r *http.Request, path string) string {
 		date = ""
 	}
 
-	// Canonicalize x-amz-* headers: lowercase name, trimmed value, sorted.
+	// CanonicalizedResource = path + recognized sub-resource query params (sorted).
+	// Ref: https://docs.aws.amazon.com/AmazonS3/latest/userguide/RESTAuthentication.html
+	resource := CanonicalizedResourceV2(path, r.URL.Query())
+
+	return fmt.Sprintf("%s\n%s\n%s\n%s\n%s%s",
+		method, contentMD5, contentType, date, CanonicalizedAmzHeadersV2(r.Header), resource)
+}
+
+// CanonicalizedAmzHeadersV2 is the CanonicalizedAmzHeaders of a SigV2 string
+// to sign: the x-amz-* headers, names in lowercase, values trimmed, sorted.
+func CanonicalizedAmzHeadersV2(header http.Header) string {
 	amzHeaders := make(map[string][]string)
-	for name, values := range r.Header {
+	for name, values := range header {
 		lower := strings.ToLower(name)
 		if strings.HasPrefix(lower, "x-amz-") {
 			amzHeaders[lower] = append(amzHeaders[lower], values...)
@@ -2205,13 +2205,7 @@ func stringToSignV2(r *http.Request, path string) string {
 		}
 		canonAmzHeaders.WriteString(k + ":" + strings.Join(trimmed, ",") + "\n")
 	}
-
-	// CanonicalizedResource = path + recognized sub-resource query params (sorted).
-	// Ref: https://docs.aws.amazon.com/AmazonS3/latest/userguide/RESTAuthentication.html
-	resource := canonicalizedResourceV2(path, r.URL.Query())
-
-	return fmt.Sprintf("%s\n%s\n%s\n%s\n%s%s",
-		method, contentMD5, contentType, date, canonAmzHeaders.String(), resource)
+	return canonAmzHeaders.String()
 }
 
 // s3v2SubResources is the set of query-string parameters that AWS SigV2 requires
@@ -2254,10 +2248,13 @@ var s3v2SubResources = map[string]bool{
 	"website":                      true,
 }
 
-// canonicalizedResourceV2 builds the CanonicalizedResource component of the
+// SignedByV2 reports whether a SigV2 signature covers the query parameter.
+func SignedByV2(parameter string) bool { return s3v2SubResources[parameter] }
+
+// CanonicalizedResourceV2 builds the CanonicalizedResource component of the
 // AWS SigV2 StringToSign. Any recognized sub-resource query parameters are
 // appended to the path, sorted lexicographically, as required by the spec.
-func canonicalizedResourceV2(path string, query url.Values) string {
+func CanonicalizedResourceV2(path string, query url.Values) string {
 	var subParts []string
 	for k, vals := range query {
 		if !s3v2SubResources[k] {

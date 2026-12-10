@@ -294,7 +294,7 @@ func New(cfg *config.Config) (*Server, error) {
 		return nil, err
 	}
 
-	clusterManager := cluster.NewManager(db, cfg.PublicAPIURL, clusterURLOf(cfg))
+	clusterManager := cluster.NewManager(db)
 	observeTasks(taskObserver, lifecycleWorker, inventoryWorker, replicationManager, clusterManager, auditManager)
 
 	// Get local node ID from cluster config (if cluster is initialized)
@@ -680,21 +680,6 @@ func moveConsoleNotifications(store *metadata.PebbleStore, buckets bucket.Manage
 	if err := notifications.MoveToBuckets(context.Background(), store, buckets); err != nil {
 		logrus.WithError(err).Warn("Notifications set in the console could not all be moved to their buckets")
 	}
-}
-
-// clusterURLOf is where the other nodes reach this one: the host of the
-// public API URL on the cluster port, or the public API URL itself when no
-// cluster port is set.
-func clusterURLOf(cfg *config.Config) string {
-	if cfg.ClusterListen == "" {
-		return cfg.PublicAPIURL
-	}
-	port := cfg.ClusterListen[strings.LastIndex(cfg.ClusterListen, ":")+1:]
-	u, err := url.Parse(cfg.PublicAPIURL)
-	if err != nil || port == "" {
-		return cfg.PublicAPIURL
-	}
-	return u.Scheme + "://" + u.Hostname() + ":" + port
 }
 
 // jwtSecretSeed is the JWT secret the encryption secret may be seeded from:
@@ -1333,9 +1318,7 @@ func (s *Server) enableClusterTLS() error {
 		IdleTimeout:       120 * time.Second,
 	}
 	// Re-register cluster routes on the new server.
-	clusterRouter := newRouter()
-	s.setupClusterRoutes(clusterRouter)
-	clusterServer.Handler = handlers.RecoveryHandler()(clusterRouter)
+	clusterServer.Handler = s.clusterHandler()
 
 	// Wrap with TLS and serve in background — port is already bound above.
 	tlsListener := tls.NewListener(ln, tlsCfg)
@@ -1493,9 +1476,7 @@ func (s *Server) setupRoutes() error {
 
 	// Setup cluster inter-node routes (dedicated port, not exposed to clients)
 	if s.clusterServer != nil {
-		clusterRouter := newRouter()
-		s.setupClusterRoutes(clusterRouter)
-		s.clusterServer.Handler = handlers.RecoveryHandler()(clusterRouter)
+		s.clusterServer.Handler = s.clusterHandler()
 	}
 
 	return nil
@@ -1585,6 +1566,10 @@ func (s *Server) useS3Middleware(s3Router *mux.Router, apiHandler *api.Handler) 
 		enabled, _ := s.settingsManager.GetBool("system.maintenance_mode")
 		return enabled
 	}))
+
+	// A presigned URL's signer is its user, before the request goes to
+	// another node as that user.
+	s3Router.Use(apiHandler.AuthenticatePresigned)
 
 	// A request about a bucket that lives on another node goes there.
 	s3Router.Use(apiHandler.BucketRoutingMiddleware)
@@ -1721,6 +1706,21 @@ func keepOnHangUp(h http.HandlerFunc) http.HandlerFunc {
 
 // setupClusterRoutes registers all inter-node cluster communication routes on the
 // dedicated cluster port (default :8082).
+// clusterHandler serves the cluster port: the nodes' own API, and the S3
+// requests they send on, which the S3 API authenticates.
+func (s *Server) clusterHandler() http.Handler {
+	router := newRouter()
+	s.setupClusterRoutes(router)
+	return handlers.RecoveryHandler()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-MaxIOFS-Proxied") == "true" {
+			r.TLS = nil // the nodes' connection, not the client's
+			s.httpServer.Handler.ServeHTTP(w, r)
+			return
+		}
+		router.ServeHTTP(w, r)
+	}))
+}
+
 func (s *Server) setupClusterRoutes(router *mux.Router) {
 	if s.clusterManager == nil {
 		return
@@ -1760,6 +1760,7 @@ func (s *Server) setupClusterRoutes(router *mux.Router) {
 	hmac.HandleFunc("/kek-sync", keepOnHangUp(s.handleReceiveKEKSync)).Methods("POST")
 	hmac.HandleFunc("/encryption-secret", s.handleEncryptionSecretFingerprint).Methods("GET")
 	hmac.HandleFunc("/encryption-secret", s.handleReceiveEncryptionSecret).Methods("POST")
+	hmac.HandleFunc("/ca-key", s.handleGetCAKey).Methods("GET")
 	hmac.HandleFunc("/audit-logs", s.handleGetLocalAuditLogs).Methods("GET")
 	hmac.HandleFunc("/ha/objects/{key:.*}", s.handleHAGetObject).Methods("GET")
 	hmac.HandleFunc("/ha/objects/{key:.*}", s.handleHAReceivePut).Methods("PUT")

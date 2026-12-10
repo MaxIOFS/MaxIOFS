@@ -13,8 +13,8 @@ A server in no cluster offers two buttons:
 ![Cluster: not initialized](../assets/screenshots/cluster-dark.png#only-dark)
 
 - **Initialize Cluster** makes this node the first of a new cluster. It asks
-  for a node name and, optionally, a region and the node's S3 address (by
-  default `public_api_url`).
+  for a node name, optionally a region, and the IP address the other nodes
+  reach this one at.
 - **Join code** prepares this node to be added to an existing cluster: it
   shows a code, good once for 15 minutes.
 

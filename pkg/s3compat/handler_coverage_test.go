@@ -1486,10 +1486,10 @@ func TestBuildCanonicalQueryString_MultipleValues(t *testing.T) {
 }
 
 // ============================================
-// Tests for HandlePresignedRequest (0% coverage)
+// Tests for AuthenticatePresigned
 // ============================================
 
-func TestHandlePresignedRequest_InvalidSignature(t *testing.T) {
+func TestAuthenticatePresigned_InvalidSignature(t *testing.T) {
 	env := setupCoverageTestEnvironment(t)
 	defer env.cleanup()
 
@@ -1498,7 +1498,7 @@ func TestHandlePresignedRequest_InvalidSignature(t *testing.T) {
 	req = mux.SetURLVars(req, map[string]string{"bucket": "test-bucket", "key": "test.txt"})
 
 	w := httptest.NewRecorder()
-	env.handler.HandlePresignedRequest(w, req)
+	env.handler.AuthenticatePresigned(http.HandlerFunc(env.handler.GetObject)).ServeHTTP(w, req)
 
 	// Should fail validation
 	assert.Equal(t, http.StatusBadRequest, w.Code)

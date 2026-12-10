@@ -85,6 +85,8 @@ func (m *GlobalConfigSyncManager) syncAll(ctx context.Context) {
 		return
 	}
 
+	m.clusterManager.EnsureCAKey(ctx)
+
 	localNodeID, err := m.clusterManager.GetLocalNodeID(ctx)
 	if err != nil {
 		m.log.WithError(err).Error("Failed to get local node ID")

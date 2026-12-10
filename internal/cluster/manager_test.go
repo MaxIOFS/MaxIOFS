@@ -50,7 +50,7 @@ func TestInitializeCluster(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	token, err := manager.InitializeCluster(ctx, "test-node", "us-east-1", "http://localhost:8082")
@@ -85,7 +85,7 @@ func TestInitializeCluster_AlreadyInitialized(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Initialize once
@@ -105,7 +105,7 @@ func TestAddNode(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	node := &Node{
@@ -131,7 +131,7 @@ func TestGetNode(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Add a node
@@ -168,7 +168,7 @@ func TestGetNode_NotFound(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	_, err := manager.GetNode(ctx, "non-existent-id")
@@ -181,7 +181,7 @@ func TestListNodes(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Add multiple nodes
@@ -216,7 +216,7 @@ func TestUpdateNode(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Add a node
@@ -262,7 +262,7 @@ func TestRemoveNode(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Add a node
@@ -297,7 +297,7 @@ func TestGetHealthyNodes(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Add healthy node
@@ -358,7 +358,7 @@ func TestGetClusterStatus(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Initialize cluster first
@@ -420,7 +420,7 @@ func TestIsClusterEnabled(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Initially, cluster should not be enabled
@@ -444,7 +444,7 @@ func TestLeaveCluster(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 	ctx := context.Background()
 
 	// Initialize cluster
@@ -474,7 +474,7 @@ func TestClose(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	manager := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	manager := NewManager(db)
 
 	// Close should not panic
 	err := manager.Close()

@@ -172,7 +172,7 @@ func TestClassifyDivergence_Multipart_MtimeDiffersBeyondTolerance_LWW(t *testing
 func TestScrubCheckpoint_SaveAndLoad(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	rawKV := newFakeRawKV()
 	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, rawKV)
 
@@ -207,7 +207,7 @@ func TestScrubCheckpoint_SaveAndLoad(t *testing.T) {
 func TestScrubCheckpoint_LoadEmpty(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, newFakeRawKV())
 
 	assert.Nil(t, scrubber.loadCheckpoint(context.Background()))
@@ -216,7 +216,7 @@ func TestScrubCheckpoint_LoadEmpty(t *testing.T) {
 func TestScrubCheckpoint_NilRawKV(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, nil)
 
 	// All checkpoint operations must be no-ops when the store is nil.
@@ -230,7 +230,7 @@ func TestScrubCheckpoint_NilRawKV(t *testing.T) {
 func TestScrubConfig_DefaultsWhenMissing(t *testing.T) {
 	db, cleanup := setupTestDB(t) // bare schema, no cluster_global_config
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, nil)
 
 	ctx := context.Background()
@@ -243,7 +243,7 @@ func TestScrubConfig_DefaultsWhenMissing(t *testing.T) {
 func TestScrubConfig_HonorsOverrides(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, nil)
 	ctx := context.Background()
 
@@ -263,7 +263,7 @@ func TestScrubConfig_HonorsOverrides(t *testing.T) {
 func TestRunCycle_ClusterDisabled_NoOp(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, newFakeRawKV())
 
 	// Must NOT panic and must NOT insert into ha_scrub_runs (table doesn't exist
@@ -276,7 +276,7 @@ func TestRunCycle_ClusterDisabled_NoOp(t *testing.T) {
 func TestHealthyPeers_EveryOtherHealthyNode(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	ctx := context.Background()
 
 	_, err := mgr.InitializeCluster(ctx, "local-node", "us-east-1", "http://localhost:8082")
@@ -316,7 +316,7 @@ func TestHealthyPeers_EveryOtherHealthyNode(t *testing.T) {
 func TestListRecentRuns_OrderAndLimit(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, nil)
 	ctx := context.Background()
 
@@ -341,7 +341,7 @@ func TestListRecentRuns_OrderAndLimit(t *testing.T) {
 func TestPruneRuns_KeepsRecent(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, nil)
 	ctx := context.Background()
 

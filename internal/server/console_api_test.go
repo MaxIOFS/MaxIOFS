@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -1515,6 +1516,40 @@ func TestHandleGetBucket(t *testing.T) {
 	err = json.NewDecoder(getRR.Body).Decode(&response)
 	assert.NoError(t, err)
 	assert.True(t, response.Success)
+}
+
+// A bucket's answer has its CORS configuration, as its settings page shows it,
+// until it is deleted.
+func TestABucketsAnswerHasItsCORS(t *testing.T) {
+	server, _, cleanup := setupTestServer(t)
+	defer cleanup()
+	ctx := context.Background()
+	user, err := server.authManager.ValidateJWT(ctx, getAdminToken(t, server))
+	require.NoError(t, err)
+	require.NoError(t, server.bucketManager.CreateBucket(ctx, "", "cors-bucket", user.ID))
+
+	call := func(handler http.HandlerFunc, method, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/v1/buckets/cors-bucket", strings.NewReader(body))
+		req = mux.SetURLVars(req.WithContext(context.WithValue(req.Context(), "user", user)), map[string]string{"bucket": "cors-bucket"})
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		require.Less(t, rr.Code, 300, rr.Body.String())
+		return rr
+	}
+	cors := func() *bucket.CORSConfig {
+		var answer struct{ Data BucketResponse }
+		require.NoError(t, json.Unmarshal(call(server.handleGetBucket, "GET", "").Body.Bytes(), &answer))
+		return answer.Data.CORS
+	}
+
+	assert.Nil(t, cors())
+	call(server.handlePutBucketCors, "PUT", `<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>`)
+	got := cors()
+	require.NotNil(t, got)
+	require.Len(t, got.CORSRules, 1)
+	assert.Equal(t, []string{"https://app.example.com"}, got.CORSRules[0].AllowedOrigins)
+	call(server.handleDeleteBucketCors, "DELETE", "")
+	assert.Nil(t, cors())
 }
 
 // TestHandleDeleteBucket tests the DELETE /buckets/{bucket} endpoint

@@ -31,7 +31,7 @@ func setupQuorumTestDB(t *testing.T) (*sql.DB, func()) {
 func TestClusterCanAcceptWrites_ClusterDisabled(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 
 	ok, err := mgr.ClusterCanAcceptWrites(context.Background())
 	require.NoError(t, err)
@@ -41,7 +41,7 @@ func TestClusterCanAcceptWrites_ClusterDisabled(t *testing.T) {
 func TestClusterCanAcceptWrites_FactorOneAlwaysOK(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	ctx := context.Background()
 
 	_, err := mgr.InitializeCluster(ctx, "local-node", "us-east-1", "http://localhost:8082")
@@ -56,7 +56,7 @@ func TestClusterCanAcceptWrites_FactorOneAlwaysOK(t *testing.T) {
 func TestClusterCanAcceptWrites_FactorTwoAcceptsWithNoHealthyPeers(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	ctx := context.Background()
 
 	_, err := mgr.InitializeCluster(ctx, "local-node", "us-east-1", "http://localhost:8082")
@@ -71,7 +71,7 @@ func TestClusterCanAcceptWrites_FactorTwoAcceptsWithNoHealthyPeers(t *testing.T)
 func TestClusterCanAcceptWrites_FactorTwoAcceptsWithOneHealthyPeer(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	ctx := context.Background()
 
 	_, err := mgr.InitializeCluster(ctx, "local-node", "us-east-1", "http://localhost:8082")
@@ -96,7 +96,7 @@ func TestClusterCanAcceptWrites_FactorTwoAcceptsWithOneHealthyPeer(t *testing.T)
 func TestClusterCanAcceptWrites_FactorThreeAcceptsWithOneHealthyPeer(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	ctx := context.Background()
 
 	_, err := mgr.InitializeCluster(ctx, "local-node", "us-east-1", "http://localhost:8082")
@@ -121,7 +121,7 @@ func TestClusterCanAcceptWrites_FactorThreeAcceptsWithOneHealthyPeer(t *testing.
 func TestClusterCanAcceptWrites_FactorThreeAcceptsWithTwoHealthyPeers(t *testing.T) {
 	db, cleanup := setupQuorumTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	ctx := context.Background()
 
 	_, err := mgr.InitializeCluster(ctx, "local-node", "us-east-1", "http://localhost:8082")
@@ -158,7 +158,7 @@ func TestGlobalConfigSyncListParsesModerncTimestampWithOffset(t *testing.T) {
 		"test.timestamp_offset", "2", rawUpdatedAt, rawUpdatedAt)
 	require.NoError(t, err)
 
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	syncMgr := NewGlobalConfigSyncManager(db, mgr)
 	entries, err := syncMgr.listGlobalConfig(ctx)
 	require.NoError(t, err)
@@ -177,7 +177,7 @@ func TestGlobalConfigSyncListParsesModerncTimestampWithOffset(t *testing.T) {
 func TestCollectAndCheckQuorum_AllSuccess(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	h := &HAObjectManager{mgr: mgr}
 
 	ch := make(chan fanoutResult, 2)
@@ -191,7 +191,7 @@ func TestCollectAndCheckQuorum_AllSuccess(t *testing.T) {
 func TestCollectAndCheckQuorum_QuorumMet(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	// Pre-seed the node so the UPDATE side-effect can find it.
 	_, err := db.ExecContext(context.Background(),
 		`INSERT INTO cluster_nodes (id, name, endpoint, api_url, node_token, region, priority,
@@ -217,7 +217,7 @@ func TestCollectAndCheckQuorum_QuorumMet(t *testing.T) {
 func TestCollectAndCheckQuorum_QuorumMissed(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	h := &HAObjectManager{mgr: mgr}
 
 	ch := make(chan fanoutResult, 2)
@@ -234,7 +234,7 @@ func TestRollbackLocalPutSkipsNonVersionedWrite(t *testing.T) {
 	recorder := &rollbackRecorderManager{}
 	h := &HAObjectManager{
 		Manager: recorder,
-		mgr:     NewManager(db, "http://localhost:8080", "http://localhost:8082"),
+		mgr:     NewManager(db),
 	}
 
 	h.rollbackLocalPut(context.Background(), "bucket", "key", "", "PutObject")
@@ -248,7 +248,7 @@ func TestRollbackLocalPutDeletesOnlySpecificVersion(t *testing.T) {
 	recorder := &rollbackRecorderManager{}
 	h := &HAObjectManager{
 		Manager: recorder,
-		mgr:     NewManager(db, "http://localhost:8080", "http://localhost:8082"),
+		mgr:     NewManager(db),
 	}
 
 	h.rollbackLocalPut(context.Background(), "bucket", "key", "v123", "PutObject")

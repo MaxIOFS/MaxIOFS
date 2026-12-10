@@ -121,30 +121,35 @@ func (s *EncryptionSecretSync) send(ctx context.Context, node *Node, localID str
 // EncryptionSecretFingerprint asks node for the fingerprint of its encryption
 // secret.
 func (m *Manager) EncryptionSecretFingerprint(ctx context.Context, node *Node) (string, error) {
+	var out struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if err := m.askNode(ctx, node, encryptionSecretPath, &out); err != nil {
+		return "", err
+	}
+	return out.Fingerprint, nil
+}
+
+// askNode gets path from another node into out.
+func (m *Manager) askNode(ctx context.Context, node *Node, path string, out any) error {
 	localID, err := m.GetLocalNodeID(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	client := NewProxyClient(m.GetTLSConfig())
-	req, err := client.CreateAuthenticatedRequest(ctx, http.MethodGet, node.Endpoint+encryptionSecretPath, nil, localID, node.NodeToken)
+	req, err := client.CreateAuthenticatedRequest(ctx, http.MethodGet, node.Endpoint+path, nil, localID, node.NodeToken)
 	if err != nil {
-		return "", err
+		return err
 	}
 	resp, err := client.DoAuthenticatedRequest(req)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("status %d", resp.StatusCode)
+		return fmt.Errorf("status %d", resp.StatusCode)
 	}
-	var out struct {
-		Fingerprint string `json:"fingerprint"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	return out.Fingerprint, nil
+	return json.NewDecoder(resp.Body).Decode(out)
 }

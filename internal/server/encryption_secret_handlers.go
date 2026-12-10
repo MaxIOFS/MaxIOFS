@@ -15,6 +15,14 @@ func (s *Server) handleEncryptionSecretFingerprint(w http.ResponseWriter, r *htt
 	json.NewEncoder(w).Encode(map[string]string{"fingerprint": s.encSecret.Fingerprint()}) //nolint:errcheck
 }
 
+// handleGetCAKey gives another node the cluster's CA key, empty when this node
+// does not hold it.
+// GET /api/internal/cluster/ca-key
+func (s *Server) handleGetCAKey(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"ca_key": s.clusterManager.GetCAKeyPEM()}) //nolint:errcheck
+}
+
 // handleReceiveEncryptionSecret adopts the coordinator's encryption secret,
 // re-encrypting the credentials this node stores. Only the coordinator sets
 // it.

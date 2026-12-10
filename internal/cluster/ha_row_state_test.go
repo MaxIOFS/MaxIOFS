@@ -32,7 +32,7 @@ func rowsNode(t *testing.T) (*sql.DB, *RowStates) {
 	})
 	require.NoError(t, migrations.NewMigrationManager(db, nil).Migrate())
 	require.NoError(t, InitSchema(db))
-	return db, NewRowStates(NewManager(db, "", ""))
+	return db, NewRowStates(NewManager(db))
 }
 
 func execRows(t *testing.T, db *sql.DB, query string, args ...any) {

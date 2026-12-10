@@ -1125,13 +1125,6 @@ func TestPresignedURL_SpecialCharactersInObjectKey(t *testing.T) {
 	}
 }
 
-// TestHandlePresignedRequest_Integration tests full presigned request handling
-func TestHandlePresignedRequest_Integration(t *testing.T) {
-	// This test would require full handler setup with object manager, etc.
-	// Marking as integration test placeholder
-	t.Skip("Integration test - requires full handler setup")
-}
-
 // A presigned URL dated ahead of the clock would outlast its X-Amz-Expires:
 // it is refused, within the skew a clock is allowed.
 func TestValidatePresignedURLV4_RefusesADateAheadOfTheClock(t *testing.T) {

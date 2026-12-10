@@ -155,7 +155,7 @@ func TestIAMPayloadCarriesDeletionTimes(t *testing.T) {
 	id := IAMInlinePolicyID("user", "u1", "p")
 	require.NoError(t, RecordDeletion(ctx, db, EntityTypeIAMInlinePolicy, id, "n", 4242))
 	require.NoError(t, RecordDeletion(ctx, db, EntityTypeIAMRole, "r", "n", 4343))
-	m := NewIAMSyncManager(db, NewManager(db, "", ""))
+	m := NewIAMSyncManager(db, NewManager(db))
 	payload, err := m.buildPayload(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, payload)

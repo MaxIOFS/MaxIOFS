@@ -56,6 +56,7 @@ type BucketResponse struct {
 	Encryption          *bucket.EncryptionConfig  `json:"encryption,omitempty"`
 	PublicAccessBlock   *bucket.PublicAccessBlock `json:"publicAccessBlock,omitempty"`
 	Lifecycle           *bucket.LifecycleConfig   `json:"lifecycle,omitempty"`
+	CORS                *bucket.CORSConfig        `json:"cors,omitempty"` // of one bucket, not in a list
 	Tags                map[string]string         `json:"tags,omitempty"`
 	Metadata            map[string]string         `json:"metadata,omitempty"`
 }
@@ -1108,6 +1109,7 @@ func (s *Server) handleGetBucket(w http.ResponseWriter, r *http.Request) {
 		Encryption:        bucketInfo.Encryption,
 		PublicAccessBlock: bucketInfo.PublicAccessBlock,
 		Lifecycle:         bucketInfo.Lifecycle,
+		CORS:              bucketInfo.CORS,
 		Tags:              bucketInfo.Tags,
 		Metadata:          bucketInfo.Metadata,
 	}

@@ -93,10 +93,10 @@ Inter-node communication is both **encrypted** (TLS) and **authenticated** (HMAC
 
 **TLS Encryption (automatic):**
 - On cluster initialization, an internal CA (ECDSA P-256, 10-year validity) is generated
-- Each node gets a certificate signed by the CA (1-year validity, auto-renewed)
+- Each node gets a certificate signed by the CA (1-year validity). It renews it itself within 30 days of its end: it checks when it starts and every day, and needs no restart
+- Every node holds the CA's key, as it holds the cluster token and the encryption keys. A node that lost it asks the others for it
 - All inter-node HTTP communication uses TLS; the calling node verifies the other node's certificate against the internal CA. The caller is authenticated by the HMAC signature below, not by a client certificate
 - No configuration required — fully automatic and transparent
-- Certificate auto-renewal runs monthly; hot-swapped without restart
 
 **Joining a node:** the join package carries the CA's key, the cluster token, the JWT secret, the cluster KEK and the encryption secret. It crosses the network sealed with a join code the new node's administrator opened (160 random bits, good once for 15 minutes, closed by five packages it does not open): AES-256-GCM, with a key derived from the code. The new node seals its answer with the same key. A node in the middle, or at a mistyped address, reads nothing and cannot pass for the new node; no credentials of the new node are sent.
 

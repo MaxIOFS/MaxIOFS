@@ -43,7 +43,7 @@ func fanoutToRecorder(t *testing.T, obj *object.Object) http.Header {
 	t.Cleanup(peer.Close)
 
 	ctx := context.Background()
-	mgr := NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	mgr := NewManager(db)
 	_, err := mgr.InitializeCluster(ctx, "local-node", "us-east-1", "http://localhost:8082")
 	require.NoError(t, err)
 	require.NoError(t, mgr.SetReplicationFactor(ctx, 2))

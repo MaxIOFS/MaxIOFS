@@ -7,8 +7,11 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -57,7 +60,9 @@ func renewalNode(t *testing.T, valid time.Duration) (*Manager, string) {
 		VALUES ('node-a', 'node-a', 'token', 1, ?, ?, ?, ?)`, string(caCert), string(caKey), string(nodeCert), string(nodeKey))
 	require.NoError(t, err)
 	m := newTestManager(t, db)
-	m.publicAPIURL = "https://127.0.0.1:8080"
+	_, err = db.Exec(`INSERT INTO cluster_nodes (id, name, endpoint, node_token, created_at, updated_at)
+		VALUES ('node-a', 'node-a', 'https://10.0.0.1:8082', 'token', ?, ?)`, time.Now(), time.Now())
+	require.NoError(t, err)
 	require.NoError(t, m.loadTLSConfig())
 	return m, string(nodeCert)
 }
@@ -87,6 +92,7 @@ func TestANodeCertificateIsRenewedWhenTheNodeStarts(t *testing.T) {
 	leaf, err := x509.ParseCertificate(served.Certificate[0])
 	require.NoError(t, err)
 	assert.True(t, leaf.NotAfter.After(time.Now().Add(300*24*time.Hour)), "the renewed certificate is served")
+	assert.NoError(t, leaf.VerifyHostname("10.0.0.1"), "the other nodes reach it at its endpoint")
 }
 
 // A certificate far from its end is kept.
@@ -94,4 +100,41 @@ func TestANodeCertificateFarFromItsEndIsKept(t *testing.T) {
 	m, current := renewalNode(t, 200*24*time.Hour)
 	m.checkAndRenewCert()
 	assert.Equal(t, current, storedNodeCert(t, m))
+}
+
+// A node joined with an earlier release, without the CA key, takes it from a
+// node that holds it and renews its certificate, one that ended too. A key
+// that is not its CA's is not taken.
+func TestANodeWithoutTheCAKeyTakesItFromAnother(t *testing.T) {
+	m, ended := renewalNode(t, -time.Minute)
+	var caKey string
+	require.NoError(t, m.db.QueryRow(`SELECT ca_key FROM cluster_config`).Scan(&caKey))
+	_, err := m.db.Exec(`UPDATE cluster_config SET ca_key = ''`)
+	require.NoError(t, err)
+	_, anothersKey, err := GenerateCA()
+	require.NoError(t, err)
+
+	var given string
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, caKeyPath, r.URL.Path)
+		assert.NotEmpty(t, r.Header.Get("X-MaxIOFS-Signature"))
+		json.NewEncoder(w).Encode(map[string]string{"ca_key": given}) //nolint:errcheck
+	}))
+	defer peer.Close()
+	_, err = m.db.Exec(`INSERT INTO cluster_nodes (id, name, endpoint, node_token, created_at, updated_at) VALUES ('node-b', 'node-b', ?, 'token', ?, ?)`,
+		peer.URL, time.Now(), time.Now())
+	require.NoError(t, err)
+
+	for _, given = range []string{"", "not a key", string(anothersKey)} {
+		m.EnsureCAKey(context.Background())
+		assert.Empty(t, m.GetCAKeyPEM())
+	}
+	assert.Equal(t, ended, storedNodeCert(t, m))
+
+	given = caKey
+	m.EnsureCAKey(context.Background())
+	assert.Equal(t, caKey, m.GetCAKeyPEM())
+	soon, err := IsCertExpiringSoon([]byte(storedNodeCert(t, m)), 300)
+	require.NoError(t, err)
+	assert.False(t, soon, "renewed for a year")
 }

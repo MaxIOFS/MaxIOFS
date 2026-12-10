@@ -1536,7 +1536,7 @@ type objectRead struct {
 }
 
 // readableObject is the object the request reads, once it may: a presigned
-// URL arrives with its signer as the user, set by HandlePresignedRequest, so
+// URL arrives with its signer as the user, set by AuthenticatePresigned, so
 // a signature alone grants nothing. An anonymous request is allowed by an
 // active share of the object; without one, the bucket's public access
 // decides. False when it answered the request.

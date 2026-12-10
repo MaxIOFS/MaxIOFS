@@ -70,7 +70,7 @@ func deletionSyncCluster(t *testing.T, deletions ...[2]string) (*sql.DB, *Manage
 	for i, d := range deletions {
 		require.NoError(t, RecordDeletion(context.Background(), db, d[0], d[1], "local-node", int64(1000+i)))
 	}
-	return db, NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	return db, NewManager(db)
 }
 
 // A sync sends each deletion of its kind, and only of its kind, to every

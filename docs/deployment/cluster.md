@@ -151,9 +151,9 @@ Each MaxIOFS node exposes three independent ports:
 | **8082** | Cluster inter-node — coordination, sync, CSR signing | Other cluster nodes only (firewall off from public) |
 
 Every node of a cluster listens on these default ports. Add Node registers the
-new node's S3 API on port 8080 and its cluster port on the cluster port of the
-node that adds it: a node on other ports is registered at the wrong addresses,
-and its health checks, synchronization and the requests forwarded to it fail.
+new node's cluster port on the cluster port of the node that adds it: a node on
+another is registered at the wrong address, and its health checks,
+synchronization and the requests forwarded to it fail.
 
 ### Cluster Components
 
@@ -199,7 +199,7 @@ and its health checks, synchronization and the requests forwarded to it fail.
 ### Prerequisites
 
 - 2+ MaxIOFS instances on different servers
-- Network connectivity on all three ports (8080, 8081, 8082) between all nodes
+- Network connectivity on port 8082 between all nodes, and on 8081 to add one
 - Firewall: port 8082 open between node IPs only (not to the public internet)
 - Admin access to all nodes
 
@@ -375,11 +375,10 @@ Environment variable equivalent: `MAXIOFS_CLUSTER_LISTEN=:8082`
 > ⚠️ **A node of a cluster listens on the default ports: S3 API 8080, console
 > 8081, cluster 8082.**
 >
-> When you add a node, the primary registers the new node's S3 API on port
-> 8080 and its cluster port on the **primary's own** `cluster_listen` port; it
-> does not ask the new node for them. A node on other ports is registered at
-> the wrong addresses: health checks fail, the node never votes, and requests
-> forwarded to it fail.
+> When you add a node, the primary registers the new node's cluster port on the
+> **primary's own** `cluster_listen` port; it does not ask the new node for it.
+> A node on another is registered at the wrong address: health checks fail, the
+> node never votes, and requests forwarded to it fail.
 
 ### Cluster Initialization Parameters
 
@@ -387,7 +386,7 @@ Environment variable equivalent: `MAXIOFS_CLUSTER_LISTEN=:8082`
 |-----------|------|----------|-------------|
 | `node_name` | string | Yes | Human-readable name (e.g., "node-east-1") |
 | `region` | string | No | Geographic region (e.g., "us-east-1") |
-| `local_endpoint` | string | No | Override S3 API endpoint other nodes should use to reach this node. Leave empty to use `public_api_url`. |
+| `node_address` | string | Yes | IP address the other nodes reach this node at. `public_api_url` is for clients: the nodes do not use it |
 
 ### Add Node Parameters (from the primary node's console)
 
@@ -658,7 +657,7 @@ A bucket deleted by a client takes with it its shares, replication rules, invent
 ### Dialogs
 
 **Initialize Cluster:**
-- Node Name, Region (optional), Local S3 API Endpoint (optional — leave empty to use `public_api_url`)
+- Node Name, Region (optional), IP address the other nodes reach this node at
 - Shows the cluster token: the nodes authenticate to each other with it. Other nodes are added with Add Node
 
 **Join code** (on a node in no cluster):
@@ -722,10 +721,10 @@ Primary endpoint groups:
 
 ### Firewall Configuration
 
-Nodes reach each other on port 8082 for everything between nodes, health checks included; on port 8080 to send a multipart upload request to the node the upload was started on; and on port 8081 when Add Node sends the join package to the new node's console. Clients need ports 8080 and 8081 only.
+Nodes reach each other on port 8082 for everything between nodes, health checks and the multipart upload requests they send on included; and on port 8081 when Add Node sends the join package to the new node's console. Clients need ports 8080 and 8081 only.
 
 ```bash
-# S3 and console: clients, the load balancer and the other nodes
+# S3: clients and the load balancer. Console: also the other nodes
 iptables -A INPUT -p tcp --dport 8080 -j ACCEPT
 iptables -A INPUT -p tcp --dport 8081 -j ACCEPT
 

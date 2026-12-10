@@ -167,21 +167,8 @@ func (h *Handler) RegisterRoutes(router *mux.Router) {
 	subresources.HandleFunc("", h.s3Handler.GetObjectTagging).Methods("GET").Queries("tagging", "").Name("GetObjectTagging")
 	subresources.HandleFunc("", h.s3Handler.PutObjectTagging).Methods("PUT").Queries("tagging", "").Name("PutObjectTagging")
 
-	// Presigned URL operations (must be before basic object operations)
-	// V4 presigned URLs contain X-Amz-Algorithm query parameter
-	presigned := objectRouter.MatcherFunc(hasQuery).Subrouter()
-	presigned.HandleFunc("", h.s3Handler.HandlePresignedRequest).Methods("GET").Queries("X-Amz-Algorithm", "{algorithm}").Name("GetObject")
-	presigned.HandleFunc("", h.s3Handler.HandlePresignedRequest).Methods("PUT").Queries("X-Amz-Algorithm", "{algorithm}").Name("PutObject")
-	presigned.HandleFunc("", h.s3Handler.HandlePresignedRequest).Methods("DELETE").Queries("X-Amz-Algorithm", "{algorithm}").Name("DeleteObject")
-	presigned.HandleFunc("", h.s3Handler.HandlePresignedRequest).Methods("HEAD").Queries("X-Amz-Algorithm", "{algorithm}").Name("HeadObject")
-	// V2 presigned URLs contain AWSAccessKeyId query parameter
-	presigned.HandleFunc("", h.s3Handler.HandlePresignedRequest).Methods("GET").Queries("AWSAccessKeyId", "{keyid}").Name("GetObject")
-	presigned.HandleFunc("", h.s3Handler.HandlePresignedRequest).Methods("PUT").Queries("AWSAccessKeyId", "{keyid}").Name("PutObject")
-	presigned.HandleFunc("", h.s3Handler.HandlePresignedRequest).Methods("DELETE").Queries("AWSAccessKeyId", "{keyid}").Name("DeleteObject")
-	presigned.HandleFunc("", h.s3Handler.HandlePresignedRequest).Methods("HEAD").Queries("AWSAccessKeyId", "{keyid}").Name("HeadObject")
-
-	// A copy, before PutObject and after the presigned PUT, which PutObject
-	// copies too: a source that is not empty, as PutObject tells one.
+	// A copy, before PutObject: a source that is not empty, as PutObject tells
+	// one.
 	objectRouter.HandleFunc("", h.s3Handler.CopyObject).Methods("PUT").MatcherFunc(hasCopySource).Name("CopyObject")
 
 	// Basic object operations (without query parameters - registered LAST)
@@ -343,6 +330,11 @@ func refusePreflight(w http.ResponseWriter, r *http.Request) {
 // the upload was started on.
 func (h *Handler) BucketRoutingMiddleware(next http.Handler) http.Handler {
 	return h.s3Handler.BucketRoutingMiddleware(next)
+}
+
+// AuthenticatePresigned makes the signer of a presigned URL its request's user.
+func (h *Handler) AuthenticatePresigned(next http.Handler) http.Handler {
+	return h.s3Handler.AuthenticatePresigned(next)
 }
 
 // S3ClientMiddleware redirects non-S3 client requests to the web console.

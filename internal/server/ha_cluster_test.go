@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -66,7 +67,7 @@ type haNode struct {
 }
 
 // haCluster is n complete nodes of one cluster with a replication factor,
-// each reaching the others on their cluster port and their S3 API.
+// each reaching the others on their cluster port.
 type haCluster struct {
 	nodes []*haNode
 }
@@ -159,7 +160,7 @@ func newHAClusterWith(t *testing.T, n, factor int, tweak func(*config.Config)) *
 		// The nodes of a cluster share its token.
 		_, err = node.db.ExecContext(ctx, `UPDATE cluster_config SET cluster_token = ?`, token)
 		require.NoError(t, err)
-		_, err = node.db.ExecContext(ctx, `UPDATE cluster_nodes SET node_token = ?, api_url = ? WHERE id = ?`, token, apiURLs[i], node.id)
+		_, err = node.db.ExecContext(ctx, `UPDATE cluster_nodes SET node_token = ? WHERE id = ?`, token, node.id)
 		require.NoError(t, err)
 
 		// Made before the node knows its peers, which a user is sent to.
@@ -188,7 +189,7 @@ func newHAClusterWith(t *testing.T, n, factor int, tweak func(*config.Config)) *
 			var changed int64
 			require.NoError(t, peer.db.QueryRowContext(ctx, `SELECT changed_at FROM cluster_nodes WHERE id = ?`, peer.id).Scan(&changed))
 			require.NoError(t, node.clusterManager.AddNode(ctx, &cluster.Node{ID: peer.id, Name: fmt.Sprintf("node-%d", j),
-				Endpoint: clusterURLs[j], APIURL: apiURLs[j], NodeToken: token, Region: "us-east-1", Priority: 100, Metadata: "{}",
+				Endpoint: clusterURLs[j], APIURL: clusterURLs[j], NodeToken: token, Region: "us-east-1", Priority: 100, Metadata: "{}",
 				ChangedAt: changed}))
 			_, err := node.db.ExecContext(ctx, `UPDATE cluster_nodes SET health_status = ? WHERE id = ?`, cluster.HealthStatusHealthy, peer.id)
 			require.NoError(t, err)
@@ -257,6 +258,52 @@ func TestAMultipartUploadWorksWhicheverNodeEachRequestReaches(t *testing.T) {
 	require.NoError(t, err)
 	_, err = a.objectManager.ListParts(ctx, *second.UploadId)
 	assert.Error(t, err, "aborted on a")
+}
+
+// A request sent on to another node goes on its cluster port, whether or not
+// its S3 API could be reached: it may serve it over TLS.
+func TestARequestIsSentToAnotherNodeOnItsClusterPort(t *testing.T) {
+	c := newHACluster(t, 2, 2)
+	a, b := c.nodes[0], c.nodes[1]
+	ctx := context.Background()
+	require.NoError(t, a.bucketManager.CreateBucket(ctx, "", "uploads", routingAdminID))
+	upload, err := a.s3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String("uploads"), Key: aws.String("k")})
+	require.NoError(t, err)
+	a.s3Down.Store(true)
+	_, err = b.s3.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String("uploads"), Key: aws.String("k"), UploadId: upload.UploadId,
+		PartNumber: aws.Int32(1), Body: strings.NewReader("data")})
+	assert.NoError(t, err)
+}
+
+// The cluster port serves an S3 request another node sends on as the S3 API
+// does: what does not prove it is a node's has no one's access, and the
+// connection between the nodes is not taken for the client's.
+func TestAnS3RequestOnTheClusterPort(t *testing.T) {
+	s, c := presignedBucket(t, nil)
+	ctx := context.Background()
+	for _, key := range []string{"open.txt", "closed.txt"} {
+		_, err := c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bkt"), Key: aws.String(key), Body: strings.NewReader("data")})
+		require.NoError(t, err)
+	}
+	_, err := c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: aws.String("bkt")})
+	require.NoError(t, err)
+	_, err = c.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String("bkt"), Policy: aws.String(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/open.txt"},
+		{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::bkt/closed.txt","Condition":{"Bool":{"aws:SecureTransport":"true"}}}]}`)})
+	require.NoError(t, err)
+
+	for path, want := range map[string]int{
+		"/bkt/open.txt":                http.StatusOK,
+		"/bkt/closed.txt":              http.StatusForbidden,
+		"/api/internal/cluster/ca-key": http.StatusNotFound, // an object of a bucket named api
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.TLS = &tls.ConnectionState{}
+		r.Header.Set("X-MaxIOFS-Proxied", "true")
+		w := httptest.NewRecorder()
+		s.clusterServer.Handler.ServeHTTP(w, r)
+		assert.Equal(t, want, w.Code, "%s: %s", path, w.Body.String())
+	}
 }
 
 // A request about an upload whose node does not answer is answered 503: the

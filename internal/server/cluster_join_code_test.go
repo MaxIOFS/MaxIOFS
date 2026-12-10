@@ -90,6 +90,14 @@ func TestANodeJoinsWithTheCodeItOpened(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, nodes, 2)
 
+	// The node that joined coordinates too, and adds the next.
+	third := newClusterTestNodeWith(t, func(c *config.Config) { c.ClusterListen = "127.0.0.1:0" })
+	consoleThird := httptest.NewServer(third.consoleRouter)
+	t.Cleanup(consoleThird.Close)
+	w = addNodeWithCode(t, b, consoleThird.URL, openJoinCodeOn(t, third))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, a.clusterManager.GetCAKeyPEM(), third.clusterManager.GetCAKeyPEM())
+
 	again := newClusterTestNode(t)
 	w = addNodeWithCode(t, again, consoleB.URL, code)
 	assert.Equal(t, http.StatusConflict, w.Code, "the code was used")

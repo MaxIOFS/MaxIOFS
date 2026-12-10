@@ -150,7 +150,7 @@ func (h *Handler) generatePresignedURLV2(config PresignedURLConfig) (string, err
 }
 
 // presignedValidationError carries an AWS-compatible error code alongside
-// the human-readable message so that HandlePresignedRequest can return
+// the human-readable message so that AuthenticatePresigned can return
 // the correct HTTP status code and XML error code to the client.
 type presignedValidationError struct {
 	code    string // AWS S3 error code, e.g. "SignatureDoesNotMatch"
@@ -159,61 +159,32 @@ type presignedValidationError struct {
 
 func (e *presignedValidationError) Error() string { return e.message }
 
-// s3v2SubResources is the canonical set of query-string parameters that AWS
-// SigV2 requires to be included in the CanonicalizedResource.
-// Ref: https://docs.aws.amazon.com/AmazonS3/latest/userguide/RESTAuthentication.html
-var s3v2SubResources = map[string]bool{
-	"acl":                          true,
-	"delete":                       true,
-	"lifecycle":                    true,
-	"location":                     true,
-	"logging":                      true,
-	"notification":                 true,
-	"partNumber":                   true,
-	"policy":                       true,
-	"requestPayment":               true,
-	"response-cache-control":       true,
-	"response-content-disposition": true,
-	"response-content-encoding":    true,
-	"response-content-language":    true,
-	"response-content-type":        true,
-	"response-expires":             true,
-	"torrent":                      true,
-	"uploadId":                     true,
-	"uploads":                      true,
-	"versionId":                    true,
-	"versioning":                   true,
-	"website":                      true,
+// presignedV4 reports whether a presigned URL's query is signed with V4.
+func presignedV4(query url.Values) bool {
+	return query.Get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256"
 }
 
-// canonicalizedResourceV2 builds the CanonicalizedResource component of the
-// AWS SigV2 StringToSign. It appends any recognized sub-resource query
-// parameters to the path, sorted lexicographically, as required by the spec.
-func canonicalizedResourceV2(path string, query url.Values) string {
-	var subParts []string
-	for k, vals := range query {
-		if !s3v2SubResources[k] {
-			continue
-		}
-		if len(vals) > 0 && vals[0] != "" {
-			subParts = append(subParts, k+"="+vals[0])
-		} else {
-			subParts = append(subParts, k)
-		}
+// presignedKey is the access key a presigned URL is signed with: the one its
+// signature is checked against, and whose user its request is.
+func presignedKey(query url.Values) string {
+	if presignedV4(query) {
+		key, _, _ := strings.Cut(query.Get("X-Amz-Credential"), "/")
+		return key
 	}
-	if len(subParts) == 0 {
-		return path
-	}
-	sort.Strings(subParts)
-	return path + "?" + strings.Join(subParts, "&")
+	return query.Get("AWSAccessKeyId")
 }
 
 // ValidatePresignedURL validates a presigned URL request
 func (h *Handler) ValidatePresignedURL(w http.ResponseWriter, r *http.Request) error {
-	query := r.URL.Query()
+	// The router reads a parameter beside a ";" or a bad escape, which the
+	// signature does not cover.
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return &presignedValidationError{"InvalidRequest", "The query is not valid"}
+	}
 
 	// Check if it's V4 or V2 presigned URL
-	if query.Get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256" {
+	if presignedV4(query) {
 		return h.validatePresignedURLV4(r)
 	} else if query.Get("AWSAccessKeyId") != "" {
 		return h.validatePresignedURLV2(r)
@@ -277,7 +248,7 @@ func (h *Handler) validatePresignedURLV4(r *http.Request) error {
 	if len(credParts) < 5 {
 		return fmt.Errorf("invalid credential format")
 	}
-	accessKey := credParts[0]
+	accessKey := presignedKey(query)
 	dateStamp := credParts[1]
 	region := credParts[2]
 	service := credParts[3]
@@ -306,6 +277,10 @@ func (h *Handler) validatePresignedURLV4(r *http.Request) error {
 	}
 	canonicalQueryString := canonicalQueryStringV4(canonicalQuery, false)
 
+	if name := unsignedHeader(r, signedHeaders); name != "" {
+		return &presignedValidationError{"AccessDenied", "There were headers present in the request which were not signed: " + strings.ToLower(name)}
+	}
+
 	// Build canonical headers from X-Amz-SignedHeaders and require every signed
 	// non-host header to be present in the actual request.
 	canonicalHeaders, err := canonicalHeadersFromRequestV4(r, signedHeaders, host)
@@ -313,11 +288,17 @@ func (h *Handler) validatePresignedURLV4(r *http.Request) error {
 		return &presignedValidationError{"SignatureDoesNotMatch", err.Error()}
 	}
 
+	// A bucket named in the host is not in the path its client signed.
+	path := r.URL.Path
+	if signed, ok := auth.OriginalSigV4PathFromContext(r.Context()); ok {
+		path = signed
+	}
+
 	// Build canonical request
 	payloadHash := "UNSIGNED-PAYLOAD"
 	canonicalRequest := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s",
 		r.Method,
-		s3URLEncode(r.URL.Path),
+		s3URLEncode(path),
 		canonicalQueryString,
 		canonicalHeaders,
 		signedHeaders,
@@ -466,7 +447,7 @@ func (h *Handler) validatePresignedURLV2(r *http.Request) error {
 	query := r.URL.Query()
 
 	// Extract query parameters
-	accessKey := query.Get("AWSAccessKeyId")
+	accessKey := presignedKey(query)
 	expires := query.Get("Expires")
 	providedSignature := query.Get("Signature")
 
@@ -497,8 +478,12 @@ func (h *Handler) validatePresignedURLV2(r *http.Request) error {
 		return &presignedValidationError{"InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records."}
 	}
 
-	canonResource := canonicalizedResourceV2(s3URLEncode(r.URL.Path), query)
-	stringToSign := fmt.Sprintf("%s\n\n\n%s\n%s", r.Method, expires, canonResource)
+	if name := unsignedParameterV2(r); name != "" {
+		return &presignedValidationError{"AccessDenied", "The signature does not cover the query parameter " + name}
+	}
+	canonResource := auth.CanonicalizedResourceV2(s3URLEncode(r.URL.Path), query)
+	stringToSign := fmt.Sprintf("%s\n\n\n%s\n%s%s", r.Method, expires,
+		auth.CanonicalizedAmzHeadersV2(askingHeaders(r.Header)), canonResource)
 
 	// Calculate expected signature
 	expectedSignature := h.calculateSignatureV2(stringToSign, secretKey)
@@ -514,63 +499,86 @@ func (h *Handler) validatePresignedURLV2(r *http.Request) error {
 	return nil
 }
 
-// HandlePresignedRequest handles presigned URL requests
-func (h *Handler) HandlePresignedRequest(w http.ResponseWriter, r *http.Request) {
-	if err := h.ValidatePresignedURL(w, r); err != nil {
-		h.recordAuth("s3_presigned", presignedFailure(err))
-		if pe, ok := err.(*presignedValidationError); ok {
-			h.writeError(w, pe.code, pe.message, r.URL.Path, r)
-		} else {
-			h.writeError(w, "InvalidRequest", err.Error(), r.URL.Path, r)
+// AuthenticatePresigned makes the signer of a presigned URL the user of its
+// request, whatever the request is, and refuses a URL that is not valid. The
+// handlers evaluate that user's permissions: a signature alone grants nothing.
+func (h *Handler) AuthenticatePresigned(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A request another node forwarded has its user already, and a
+		// browser's preflight only carries the URL it asks about.
+		if user, _ := auth.GetUserFromContext(r.Context()); user != nil || r.Method == http.MethodOptions || !auth.IsPresigned(r) {
+			next.ServeHTTP(w, r)
+			return
 		}
-		return
-	}
-
-	query := r.URL.Query()
-	accessKeyID := ""
-	if cred := query.Get("X-Amz-Credential"); cred != "" {
-		// V4: credential=<ACCESS_KEY>/<date>/<region>/<service>/aws4_request
-		if idx := strings.Index(cred, "/"); idx > 0 {
-			accessKeyID = cred[:idx]
+		if err := h.ValidatePresignedURL(w, r); err != nil {
+			code := presignedFailure(err)
+			h.recordAuth("s3_presigned", code)
+			h.writeError(w, code, err.Error(), r.URL.Path, r)
+			return
 		}
-	} else if query.Get("AWSAccessKeyId") != "" {
-		// V2: AWSAccessKeyId=<ACCESS_KEY>&Signature=...
-		accessKeyID = query.Get("AWSAccessKeyId")
+		signer, err := h.presignedSigner(r, presignedKey(r.URL.Query()), r.URL.Query().Get("X-Amz-Security-Token"))
+		if err != nil {
+			h.recordAuth("s3_presigned", "AccessDenied")
+			h.writeError(w, "AccessDenied", "Access Denied.", r.URL.Path, r)
+			return
+		}
+		h.recordAuth("s3_presigned", "")
+		ctx := context.WithValue(r.Context(), "user", signer)
+		if set := h.policySetFor(ctx, signer); set != nil {
+			ctx = auth.WithPolicySet(ctx, set)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// incidentalHeaders are the x-amz- headers a client or a proxy puts on any
+// request, which ask for nothing.
+var incidentalHeaders = map[string]bool{
+	"X-Amz-Cf-Id":          true,
+	"X-Amz-Content-Sha256": true,
+	"X-Amz-Date":           true,
+	"X-Amz-User-Agent":     true,
+}
+
+// askingHeaders are the x-amz- headers that make a request what it is. A
+// presigned URL's signature has to cover them: whoever holds the URL would
+// otherwise add one, such as x-amz-copy-source, and act as its signer.
+func askingHeaders(header http.Header) http.Header {
+	asking := http.Header{}
+	for name, values := range header {
+		if strings.HasPrefix(strings.ToLower(name), "x-amz-") && !incidentalHeaders[name] {
+			asking[name] = values
+		}
 	}
+	return asking
+}
 
-	// The signer has to become a principal: the handlers downstream evaluate IAM
-	// against the user in the context, and a request that arrives without one
-	// takes the unauthenticated path, where a valid signature alone would grant
-	// access. Failing to resolve the signer is a denial, not a downgrade.
-	signer, err := h.presignedSigner(r, accessKeyID, query.Get("X-Amz-Security-Token"))
-	if err != nil {
-		h.recordAuth("s3_presigned", "AccessDenied")
-		h.writeError(w, "AccessDenied", "Access Denied.", r.URL.Path, r)
-		return
+// unsignedHeader is an x-amz- header of r its V4 signature leaves out, ""
+// when it covers them all.
+func unsignedHeader(r *http.Request, signedHeaders string) string {
+	signed := strings.Split(strings.ToLower(signedHeaders), ";")
+	for name := range askingHeaders(r.Header) {
+		if !slices.Contains(signed, strings.ToLower(name)) {
+			return name
+		}
 	}
-	h.recordAuth("s3_presigned", "")
-	r = r.WithContext(context.WithValue(r.Context(), "user", signer))
+	return ""
+}
 
-	// Extract bucket and object from URL
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	objectKey := vars["object"]
-
-	// Route to appropriate handler based on method
-	switch r.Method {
-	case "GET":
-		h.GetObject(w, r)
-	case "PUT":
-		h.PutObject(w, r)
-	case "DELETE":
-		h.DeleteObject(w, r)
-	case "HEAD":
-		h.HeadObject(w, r)
-	default:
-		h.writeError(w, "MethodNotAllowed", fmt.Sprintf("Method %s not allowed for presigned URLs", r.Method), r.URL.Path, r)
+// unsignedParameterV2 is a query parameter that makes r the request it is and
+// a V2 signature leaves out, "" when it covers them all.
+func unsignedParameterV2(r *http.Request) string {
+	route := mux.CurrentRoute(r)
+	if route == nil {
+		return ""
 	}
-
-	logrus.Debugf("Presigned request processed: %s %s/%s", r.Method, bucketName, objectKey)
+	queries, _ := route.GetQueriesTemplates()
+	for _, query := range queries {
+		if name, _, _ := strings.Cut(query, "="); !auth.SignedByV2(name) {
+			return name
+		}
+	}
+	return ""
 }
 
 // presignedSigner resolves the credential that signed a presigned URL into the

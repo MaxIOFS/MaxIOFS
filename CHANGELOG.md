@@ -35,6 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
 
 ### Fixed
+- A presigned URL could be turned into a copy of any object its signer reads: an `x-amz-copy-source` header it was not signed with was obeyed. A request with an `x-amz-*` header its presigned URL does not sign is refused with `403`, as in AWS.
+- Presigned URLs worked only for downloading, uploading and deleting an object: they work for any request, the parts of a multipart upload too (GitHub issue #20).
+- A presigned URL of a bucket named in the host (`bucket.s3.example.com`) was refused with `403 SignatureDoesNotMatch`.
+- A presigned URL naming another access key beside the one that signed it was taken as that key's user: it is its signer's.
+- A signed request for an object whose key holds `/health`, `/auth/login` or `/auth/register` was taken as one without credentials.
+- The console showed CORS as not configured on every bucket (GitHub issue #21).
+- In a cluster, multipart uploads failed behind a load balancer, as the node that created it was reached at `public_api_url` (GitHub issue #22), and between nodes with `enable_tls`: nodes send them to each other on the cluster port, over its TLS. A cluster is corrected as its nodes are upgraded.
+- In a cluster, only the node that created it could add nodes or renew its certificate, as it alone held the CA key: the others' certificates ended a year after they joined. Every node holds it, and a node without it takes it from another.
+- In a cluster, the node that created it renewed its certificate for the host of `public_api_url`: where that is another, the other nodes stopped reaching it. It is renewed for its own address.
 - In a cluster, an access key deleted with IAM `DeleteAccessKey` kept working on the other nodes, and could come back on this one: it is deleted on every node.
 - In a cluster, a user deleted with IAM `DeleteUser` stayed on the other nodes, with its keys, and could come back: it is deleted on every node.
 - IAM `CreateAccessKey` ignored the tenant's access key quota: over it, it answers `409 LimitExceeded`.

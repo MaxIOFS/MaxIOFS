@@ -27,8 +27,6 @@ var ErrClusterDegraded = errors.New("cluster degraded — write quorum unavailab
 // Manager handles cluster operations
 type Manager struct {
 	db                  *sql.DB
-	publicAPIURL        string
-	clusterURL          string // cluster inter-node URL (scheme://host:clusterPort)
 	healthCheckInterval time.Duration
 	bgwork.Worker
 	log               *logrus.Entry
@@ -134,12 +132,9 @@ func (m *Manager) SetStoragePressureEmitter(fn StoragePressureEmitter) {
 var ErrNodeNotFound = errors.New("node not found")
 
 // NewManager creates a new cluster manager.
-// publicAPIURL is the S3 API URL (port 8080); clusterURL is the inter-node URL (port 8082).
-func NewManager(db *sql.DB, publicAPIURL, clusterURL string) *Manager {
+func NewManager(db *sql.DB) *Manager {
 	m := &Manager{
 		db:                  db,
-		publicAPIURL:        publicAPIURL,
-		clusterURL:          clusterURL,
 		healthCheckInterval: 30 * time.Second,
 		log:                 logrus.WithField("component", "cluster-manager"),
 	}
@@ -151,8 +146,20 @@ func NewManager(db *sql.DB, publicAPIURL, clusterURL string) *Manager {
 	}
 
 	m.repairEmptyNodeTokens()
+	m.repairS3URL()
 
 	return m
+}
+
+// repairS3URL keeps this node's row saying that it takes the S3 requests other
+// nodes send it on its cluster port. Earlier releases had its S3 API there, or
+// the cluster's public URL, often a load balancer's. The other nodes take the
+// row as they take any change to it.
+func (m *Manager) repairS3URL() {
+	if _, err := m.db.Exec(`UPDATE cluster_nodes SET api_url = endpoint, changed_at = MAX(?, changed_at + 1)
+		WHERE id = (SELECT node_id FROM cluster_config LIMIT 1) AND api_url != endpoint`, time.Now().Unix()); err != nil {
+		m.log.WithError(err).Warn("Failed to store where this node takes S3 requests")
+	}
 }
 
 // repairEmptyNodeTokens fills node_token for any cluster_nodes row where it is empty,
@@ -227,7 +234,7 @@ func (m *Manager) InitializeCluster(ctx context.Context, nodeName, region, nodeE
 			id, name, endpoint, api_url, node_token, region, priority,
 			health_status, latency_ms, capacity_total, capacity_used, bucket_count, changed_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, nodeID, nodeName, nodeEndpoint, m.publicAPIURL, clusterToken, region, 100,
+	`, nodeID, nodeName, nodeEndpoint, nodeEndpoint, clusterToken, region, 100,
 		HealthStatusHealthy, 0, 0, 0, 0, time.Now().Unix())
 	if err != nil {
 		return "", fmt.Errorf("failed to add node to cluster: %w", err)
@@ -397,11 +404,12 @@ func (m *Manager) AcceptClusterJoin(ctx context.Context, pkg *ClusterJoinPackage
 		return fmt.Errorf("failed to empty this node before it joins: %w", err)
 	}
 
-	// Store CA cert but NOT the CA key — this node doesn't need to sign more certs.
+	// Every node holds the CA key: it renews its own certificate with it, and
+	// adds nodes when it coordinates.
 	_, err = m.db.ExecContext(ctx, `
 		INSERT INTO cluster_config (node_id, node_name, cluster_token, is_cluster_enabled, region, ca_cert, ca_key, node_cert, node_key)
-		VALUES (?, ?, ?, 1, ?, ?, '', ?, ?)
-	`, pkg.NodeID, pkg.NodeName, pkg.ClusterToken, pkg.Region, pkg.CACertPEM, string(nodeCertPEM), string(nodeKeyPEM))
+		VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
+	`, pkg.NodeID, pkg.NodeName, pkg.ClusterToken, pkg.Region, pkg.CACertPEM, pkg.CAKeyPEM, string(nodeCertPEM), string(nodeKeyPEM))
 	if err != nil {
 		return fmt.Errorf("failed to store cluster config: %w", err)
 	}
@@ -907,6 +915,47 @@ func (m *Manager) StartCertRenewal(ctx context.Context) {
 	})
 }
 
+// caKeyPath is where a node asks another for the CA key.
+const caKeyPath = "/api/internal/cluster/ca-key"
+
+// EnsureCAKey asks the other nodes for the cluster's CA key when this one,
+// joined with an earlier release, does not hold it, and renews its certificate
+// if it was due. This node asks, as the others may not reach it: its
+// certificate may have ended.
+func (m *Manager) EnsureCAKey(ctx context.Context) {
+	var localID, caCert, caKey string
+	err := m.db.QueryRowContext(ctx, `SELECT node_id, ca_cert, ca_key FROM cluster_config LIMIT 1`).Scan(&localID, &caCert, &caKey)
+	if err != nil || caCert == "" || caKey != "" {
+		return
+	}
+	nodes, err := m.ListNodes(ctx)
+	if err != nil {
+		return
+	}
+	for _, node := range nodes {
+		if node.ID == localID {
+			continue
+		}
+		var answer struct {
+			CAKey string `json:"ca_key"`
+		}
+		if err := m.askNode(ctx, node, caKeyPath, &answer); err != nil {
+			m.log.WithError(err).WithField("node_id", node.ID).Debug("A node did not give the cluster's CA key")
+			continue
+		}
+		if _, err := ParseCertKeyPEM([]byte(caCert), []byte(answer.CAKey)); err != nil {
+			continue // it holds none, or not this CA's
+		}
+		if _, err := m.db.ExecContext(ctx, `UPDATE cluster_config SET ca_key = ?`, answer.CAKey); err != nil {
+			m.log.WithError(err).Error("Failed to store the cluster's CA key")
+			return
+		}
+		m.log.WithField("node_id", node.ID).Info("Took the cluster's CA key from another node")
+		m.checkAndRenewCert()
+		return
+	}
+}
+
 // checkAndRenewCert checks if the node certificate is expiring soon and renews it.
 func (m *Manager) checkAndRenewCert() {
 	var nodeCert, caCert, caKey string
@@ -929,15 +978,17 @@ func (m *Manager) checkAndRenewCert() {
 
 	m.log.Info("Node certificate expiring soon, renewing...")
 
-	// Get node name for the new cert
-	var nodeName string
-	if err := m.db.QueryRow("SELECT node_name FROM cluster_config LIMIT 1").Scan(&nodeName); err != nil {
+	// The node's name for the new cert, and the address the nodes reach it at,
+	// which they check the cert against.
+	var nodeName, endpoint string
+	if err := m.db.QueryRow(`SELECT c.node_name, n.endpoint FROM cluster_config c JOIN cluster_nodes n ON n.id = c.node_id LIMIT 1`).
+		Scan(&nodeName, &endpoint); err != nil {
 		m.log.WithError(err).Error("Failed to get node name for cert renewal")
 		return
 	}
 
 	// Generate new node cert
-	newCertPEM, newKeyPEM, err := GenerateNodeCert([]byte(caCert), []byte(caKey), nodeName, m.publicAPIURL)
+	newCertPEM, newKeyPEM, err := GenerateNodeCert([]byte(caCert), []byte(caKey), nodeName, endpoint)
 	if err != nil {
 		m.log.WithError(err).Error("Failed to generate renewed node certificate")
 		return

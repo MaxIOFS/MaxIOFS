@@ -35,7 +35,7 @@ func setupServerWithCluster(t *testing.T) (*Server, *cluster.Manager, func()) {
 	require.NoError(t, err)
 
 	// Create cluster manager
-	clusterManager := cluster.NewManager(db, "http://localhost:8080", "http://localhost:8082")
+	clusterManager := cluster.NewManager(db)
 
 	// Initialize cluster
 	ctx := context.Background()

@@ -614,7 +614,7 @@ func (s *Server) joinPackageFor(ctx context.Context, req addNodeRequest) (cluste
 		ID:        nodeID,
 		Name:      cmp.Or(req.name, fmt.Sprintf("node-%s", nodeID[:8])),
 		Endpoint:  s.remoteClusterURL(req.endpoint),
-		APIURL:    cluster.NodeS3URL(req.endpoint), // B's S3 API: its console's host, port 8080
+		APIURL:    s.remoteClusterURL(req.endpoint), // B takes S3 requests from the other nodes on its cluster port
 		NodeToken: config.ClusterToken,
 		Region:    config.Region,
 		Priority:  5,

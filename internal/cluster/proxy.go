@@ -497,36 +497,20 @@ func clusterProxySignature(req *http.Request, clusterToken, nodeID, timestamp, n
 	})
 }
 
-// buildInternalS3URL is the base URL of a node's S3 API: its API URL without
-// a path, or, for a node without one, NodeS3URL of its endpoint.
+// buildInternalS3URL is where a node takes the S3 requests another sends it:
+// its API URL without a path, or, without one that parses, its endpoint. A
+// node of an earlier release has its S3 API there, one of this its cluster
+// port.
 func buildInternalS3URL(node *Node) string {
 	if api, err := url.Parse(node.APIURL); err == nil && api.Scheme != "" && api.Host != "" {
 		return api.Scheme + "://" + api.Host
 	}
-	return NodeS3URL(node.Endpoint)
-}
-
-// NodeS3URL is the URL of the S3 API of the node at endpoint: its host on port
-// 8080, where a node serves it; "" when endpoint names no host.
-func NodeS3URL(endpoint string) string {
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" {
-		return ""
-	}
-	return "http://" + net.JoinHostPort(u.Hostname(), "8080")
+	return strings.TrimRight(node.Endpoint, "/")
 }
 
 // ProxyToNodeAPIURL proxies an S3 request to a remote node's S3 API URL.
 func (p *ProxyClient) ProxyToNodeAPIURL(ctx context.Context, node *Node, originalReq *http.Request, nodeID, clusterToken, userID, tenantID, roles string) (*http.Response, error) {
-	baseURL := buildInternalS3URL(node)
-	if baseURL == "" {
-		// Fallback for standalone/test scenarios without Endpoint.
-		baseURL = node.APIURL
-		if baseURL == "" {
-			baseURL = node.Endpoint
-		}
-	}
-	targetURL := fmt.Sprintf("%s%s", strings.TrimRight(baseURL, "/"), originalReq.URL.RequestURI())
+	targetURL := buildInternalS3URL(node) + originalReq.URL.RequestURI()
 
 	p.log.WithFields(logrus.Fields{
 		"target_node": node.Name,
