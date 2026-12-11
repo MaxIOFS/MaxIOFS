@@ -91,6 +91,29 @@ func TestS3ARetentionInForceOnlyGrowsStricter(t *testing.T) {
 		env.router.ServeHTTP(w, req)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	}
+	for body, code := range map[string]string{
+		string(retention("FOREVER", until)):              "MalformedXML",
+		"<Retention><Mode>GOVERNANCE</Mode></Retention>": "MalformedXML",
+		"<Retention>": "MalformedXML",
+		string(retention("GOVERNANCE", time.Now().Add(-time.Hour))): "InvalidArgument",
+	} {
+		w := env.sendSigned("PUT", "/locked/governance?retention", []byte(body), nil)
+		assert.Contains(t, w.Body.String(), "<Code>"+code+"</Code>", body)
+	}
+	assert.Equal(t, http.StatusNotFound, set("missing", retention("GOVERNANCE", until), false))
+	refused, err := env.objectManager.GetObjectMetadata(ctx, env.tenantID+"/locked", "governance")
+	require.NoError(t, err)
+	assert.Nil(t, refused.Retention, "a refused retention is not set")
+
+	// A bucket without Object Lock keeps none.
+	require.NoError(t, env.bucketManager.CreateBucket(ctx, env.tenantID, "unlocked", env.userID))
+	require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/unlocked/doc", []byte("data"), nil).Code)
+	assert.Equal(t, http.StatusBadRequest, env.sendSigned("PUT", "/unlocked/doc?retention", retention("COMPLIANCE", until), nil).Code)
+	assert.Equal(t, http.StatusBadRequest, env.sendSigned("PUT", "/unlocked/doc?legal-hold", []byte("<LegalHold><Status>ON</Status></LegalHold>"), nil).Code)
+	unlocked, err := env.objectManager.GetObjectMetadata(ctx, env.tenantID+"/unlocked", "doc")
+	require.NoError(t, err)
+	assert.Nil(t, unlocked.Retention)
+	assert.False(t, unlocked.LegalHold != nil && unlocked.LegalHold.Status == "ON", "a hold")
 
 	require.Equal(t, http.StatusOK, set("compliance", retention("COMPLIANCE", until), false))
 	assert.Equal(t, http.StatusForbidden, set("compliance", retention("GOVERNANCE", until), true), "made GOVERNANCE bypassing it")

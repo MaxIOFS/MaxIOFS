@@ -1346,6 +1346,7 @@ func (s *Server) handleUploadObject(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err.Error(), writeErrorStatus(err))
 		return
 	}
+	s.objectChanged(r.Context(), tenantID, bucketName, objectWritten("s3:ObjectCreated:Put", obj))
 	s.logAuditEvent(r.Context(), &audit.AuditEvent{
 		TenantID:     tenantID,
 		UserID:       user.ID,
@@ -1418,13 +1419,8 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 
 	// Call DeleteObject with optional versionID
 	// Console API doesn't support bypass governance (use S3 API for that)
-	var err error
-	if versionID != "" {
-		_, err = s.objectManager.DeleteObject(r.Context(), bucketPath, objectKey, false, versionID)
-	} else {
-		_, err = s.objectManager.DeleteObject(r.Context(), bucketPath, objectKey, false)
-	}
-
+	current := versionID != "" && s.isCurrentVersion(r.Context(), bucketPath, objectKey, versionID)
+	marker, err := s.objectManager.DeleteObject(r.Context(), bucketPath, objectKey, false, versionID)
 	if err != nil {
 		if err == object.ErrObjectNotFound {
 			s.writeError(w, "Object not found", http.StatusNotFound)
@@ -1450,6 +1446,10 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	change := objectDeleted(objectKey, marker)
+	change.VersionID, change.WasCurrent = versionID, current
+	s.objectChanged(r.Context(), tenantID, bucketName, change)
 
 	details := map[string]interface{}{"bucket": bucketName}
 	if versionID != "" {

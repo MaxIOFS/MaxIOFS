@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -214,33 +215,8 @@ func (h *Handler) validatePresignedURLV4(r *http.Request) error {
 		return fmt.Errorf("missing required presigned URL parameters")
 	}
 
-	// Parse and validate expiration
-	expiresIn, err := strconv.ParseInt(expires, 10, 64)
-	if err != nil {
-		return fmt.Errorf("invalid expires parameter: %v", err)
-	}
-	// As AWS: out of range is a malformed URL; 0 is one that has expired.
-	if expiresIn < 0 {
-		return &presignedValidationError{"AuthorizationQueryParametersError", "X-Amz-Expires must be non-negative"}
-	}
-	if expiresIn > int64((7 * 24 * time.Hour).Seconds()) {
-		return &presignedValidationError{"AuthorizationQueryParametersError", "X-Amz-Expires must be less than a week (in seconds) that is; 604800"}
-	}
-
-	// Parse date
-	requestTime, err := time.Parse("20060102T150405Z", date)
-	if err != nil {
-		return fmt.Errorf("invalid date format: %v", err)
-	}
-
-	// Check if URL has expired
-	expirationTime := requestTime.Add(time.Duration(expiresIn) * time.Second)
-	if time.Now().UTC().After(expirationTime) {
-		return &presignedValidationError{"RequestExpired", "Request has expired."}
-	}
-	// A date ahead of the clock would make the URL last longer than X-Amz-Expires.
-	if requestTime.After(time.Now().UTC().Add(15 * time.Minute)) {
-		return &presignedValidationError{"AccessDenied", "Request is not yet valid."}
+	if err := presignedInTime(date, expires); err != nil {
+		return err
 	}
 
 	// Extract access key and credential components
@@ -269,12 +245,8 @@ func (h *Handler) validatePresignedURLV4(r *http.Request) error {
 	}
 
 	// Build canonical query string (without signature)
-	canonicalQuery := url.Values{}
-	for k, v := range query {
-		if k != "X-Amz-Signature" {
-			canonicalQuery[k] = v
-		}
-	}
+	canonicalQuery := maps.Clone(query)
+	canonicalQuery.Del("X-Amz-Signature")
 	canonicalQueryString := canonicalQueryStringV4(canonicalQuery, false)
 
 	if name := unsignedHeader(r, signedHeaders); name != "" {
@@ -325,6 +297,34 @@ func (h *Handler) validatePresignedURLV4(r *http.Request) error {
 
 	logrus.Debugf("Presigned URL V4 validation passed for access key: %s", accessKey)
 
+	return nil
+}
+
+// presignedInTime refuses a V4 presigned URL that has expired, that is not
+// valid yet, or that would last longer than one may.
+func presignedInTime(date, expires string) error {
+	expiresIn, err := strconv.ParseInt(expires, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid expires parameter: %v", err)
+	}
+	// As AWS: out of range is a malformed URL; 0 is one that has expired.
+	if expiresIn < 0 {
+		return &presignedValidationError{"AuthorizationQueryParametersError", "X-Amz-Expires must be non-negative"}
+	}
+	if expiresIn > int64((7 * 24 * time.Hour).Seconds()) {
+		return &presignedValidationError{"AuthorizationQueryParametersError", "X-Amz-Expires must be less than a week (in seconds) that is; 604800"}
+	}
+	requestTime, err := time.Parse("20060102T150405Z", date)
+	if err != nil {
+		return fmt.Errorf("invalid date format: %v", err)
+	}
+	if time.Now().UTC().After(requestTime.Add(time.Duration(expiresIn) * time.Second)) {
+		return &presignedValidationError{"RequestExpired", "Request has expired."}
+	}
+	// A date ahead of the clock would make the URL last longer than X-Amz-Expires.
+	if requestTime.After(time.Now().UTC().Add(15 * time.Minute)) {
+		return &presignedValidationError{"AccessDenied", "Request is not yet valid."}
+	}
 	return nil
 }
 
@@ -820,6 +820,8 @@ func (h *Handler) putPostFormObject(w http.ResponseWriter, r *http.Request, buck
 	if cannedACL != "" {
 		h.applyObjectCannedACLHeader(r.Context(), bucketPath, objectKey, cannedACL)
 	}
+	h.ObjectsChanged(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName,
+		ObjectChange{Key: objectKey, Event: "s3:ObjectCreated:Post", ETag: result.ETag, Size: result.Size})
 	return QuoteETag(result.ETag), true
 }
 
@@ -1109,60 +1111,85 @@ var postFieldsOutsidePolicy = map[string]bool{
 // so the holder of the form adds nothing the signer did not allow. fields are
 // the form's, by lower-case name. It returns the size the file may have.
 func checkPostPolicy(conditions []json.RawMessage, bucketName string, fields map[string]string) (minLen, maxLen int64, err error) {
-	minLen, maxLen = 0, 1<<63-1
-	covered := map[string]bool{}
-	value := func(name string) string {
-		if name == "bucket" {
-			return bucketName
-		}
-		return fields[name]
-	}
-
+	policy := postConditions{bucketName: bucketName, fields: fields, covered: map[string]bool{}, maxLen: 1<<63 - 1}
 	for _, raw := range conditions {
-		var exact map[string]interface{}
-		if json.Unmarshal(raw, &exact) == nil {
-			for k, v := range exact {
-				name := strings.ToLower(k)
-				want, ok := v.(string)
-				if !ok || value(name) != want {
-					return 0, 0, fmt.Errorf("the %s condition is not met", name)
-				}
-				covered[name] = true
-			}
-			continue
-		}
-
-		var list []interface{}
-		if json.Unmarshal(raw, &list) != nil || len(list) != 3 {
-			return 0, 0, fmt.Errorf("a condition is not one S3 defines")
-		}
-		op, _ := list[0].(string)
-		switch strings.ToLower(op) {
-		case "eq", "starts-with":
-			field, isField := list[1].(string)
-			want, isValue := list[2].(string)
-			if !isField || !isValue || !strings.HasPrefix(field, "$") {
-				return 0, 0, fmt.Errorf("a %s condition is malformed", op)
-			}
-			name := strings.ToLower(strings.TrimPrefix(field, "$"))
-			got := value(name)
-			if strings.EqualFold(op, "eq") && got != want || !strings.HasPrefix(got, want) {
-				return 0, 0, fmt.Errorf("the %s condition is not met", name)
-			}
-			covered[name] = true
-		case "content-length-range":
-			minLen, maxLen = int64(toFloat64(list[1])), int64(toFloat64(list[2]))
-		default:
-			return 0, 0, fmt.Errorf("a condition is not one S3 defines")
+		if err := policy.hold(raw); err != nil {
+			return 0, 0, err
 		}
 	}
-
 	for name := range fields {
-		if !covered[name] && !postFieldsOutsidePolicy[name] && !strings.HasPrefix(name, "x-ignore-") {
+		if !policy.covered[name] && !postFieldsOutsidePolicy[name] && !strings.HasPrefix(name, "x-ignore-") {
 			return 0, 0, fmt.Errorf("the policy does not allow the field %s", name)
 		}
 	}
-	return minLen, maxLen, nil
+	return policy.minLen, policy.maxLen, nil
+}
+
+// postConditions holds a form to the conditions of its policy, one at a time:
+// the fields they name, and the sizes the file may have.
+type postConditions struct {
+	bucketName     string
+	fields         map[string]string
+	covered        map[string]bool
+	minLen, maxLen int64
+}
+
+// hold refuses the form when it does not meet a condition: an object of
+// fields and their values, or a list of an operator and its two operands.
+func (p *postConditions) hold(raw json.RawMessage) error {
+	var exact map[string]interface{}
+	if json.Unmarshal(raw, &exact) == nil {
+		for field, v := range exact {
+			want, ok := v.(string)
+			if err := p.require(field, func(got string) bool { return ok && got == want }); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var list []interface{}
+	if json.Unmarshal(raw, &list) != nil || len(list) != 3 {
+		return fmt.Errorf("a condition is not one S3 defines")
+	}
+	op, _ := list[0].(string)
+	switch strings.ToLower(op) {
+	case "eq", "starts-with":
+		return p.holdField(op, list[1], list[2])
+	case "content-length-range":
+		p.minLen, p.maxLen = int64(toFloat64(list[1])), int64(toFloat64(list[2]))
+		return nil
+	}
+	return fmt.Errorf("a condition is not one S3 defines")
+}
+
+// holdField refuses the form when its field is not value, or does not start
+// with it.
+func (p *postConditions) holdField(op string, field, value interface{}) error {
+	name, isField := field.(string)
+	want, isValue := value.(string)
+	name, named := strings.CutPrefix(name, "$")
+	if !isField || !isValue || !named {
+		return fmt.Errorf("a %s condition is malformed", op)
+	}
+	return p.require(name, func(got string) bool {
+		return got == want || (!strings.EqualFold(op, "eq") && strings.HasPrefix(got, want))
+	})
+}
+
+// require refuses the form when what it has in a field does not meet a
+// condition. The field may be sent, as a condition names it.
+func (p *postConditions) require(field string, met func(string) bool) error {
+	name := strings.ToLower(field)
+	got := p.fields[name]
+	if name == "bucket" {
+		got = p.bucketName
+	}
+	if !met(got) {
+		return fmt.Errorf("the %s condition is not met", name)
+	}
+	p.covered[name] = true
+	return nil
 }
 
 // toFloat64 converts json.Number / float64 / int values to float64.

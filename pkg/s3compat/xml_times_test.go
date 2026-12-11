@@ -38,7 +38,7 @@ func TestS3TimesAreWrittenInUTCToTheMillisecond(t *testing.T) {
 		"ListObjectsV2":        {"GET", "/times/?list-type=2", nil, true},
 		"ListObjectVersions":   {"GET", "/times?versions", nil, true},
 		"ListParts":            {"GET", "/times/parts?uploadId=" + upload.UploadID, nil, false},
-		"CopyObject":           {"PUT", "/times/copied", copySource, false},
+		"CopyObject":           {"PUT", "/times/zcopied", copySource, false},
 		"UploadPartCopy":       {"PUT", "/times/parts?partNumber=2&uploadId=" + upload.UploadID, copySource, false},
 		"ListBuckets":          {"GET", "/", nil, false},
 		"ListMultipartUploads": {"GET", "/times?uploads", nil, false},

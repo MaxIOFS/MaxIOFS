@@ -360,3 +360,56 @@ func TestBucketPolicy_BlockPublicPolicy(t *testing.T) {
 	policyBucket(t, env, open, "")
 	assert.Equal(t, http.StatusNoContent, putPolicy(env, open, fmt.Sprintf(public, open)).Code)
 }
+
+// A request refused is told nothing and changes nothing: without credentials,
+// or of a user who may not do it.
+func TestARefusedRequestGivesAndChangesNothing(t *testing.T) {
+	env := setupCompleteS3Environment(t)
+	defer env.cleanup()
+	const b = "refused"
+	policyBucket(t, env, b, "")
+	path := env.tenantID + "/" + b
+	stored, err := env.objectManager.GetObjectMetadata(t.Context(), path, "o")
+	require.NoError(t, err)
+
+	for name, c := range map[string]struct {
+		call        http.HandlerFunc
+		method, key string
+		body        string
+	}{
+		"get":           {env.handler.GetObject, "GET", "o", ""},
+		"head":          {env.handler.HeadObject, "HEAD", "o", ""},
+		"list":          {env.handler.ListObjects, "GET", "", ""},
+		"list v2":       {env.handler.ListObjectsV2, "GET", "", ""},
+		"list versions": {env.handler.ListBucketVersions, "GET", "", ""},
+		"put":           {env.handler.PutObject, "PUT", "new", "data"},
+		"overwrite":     {env.handler.PutObject, "PUT", "o", "other data"},
+		"delete":        {env.handler.DeleteObject, "DELETE", "o", ""},
+		"start parts":   {env.handler.CreateMultipartUpload, "POST", "new", ""},
+		"batch delete":  {env.handler.DeleteObjects, "POST", "", "<Delete><Object><Key>o</Key></Object></Delete>"},
+	} {
+		for who, as := range map[string]func(*http.Request) *http.Request{
+			"anonymous": func(r *http.Request) *http.Request {
+				return mux.SetURLVars(r, map[string]string{"bucket": b, "object": c.key})
+			},
+			"user": func(r *http.Request) *http.Request { return env.asOwnerWith(r, b, c.key, "s3:GetBucketLocation") },
+		} {
+			w := httptest.NewRecorder()
+			c.call(w, as(httptest.NewRequest(c.method, "/"+b+"/"+c.key, strings.NewReader(c.body))))
+			out := w.Body.String()
+			if name == "batch delete" {
+				assert.Contains(t, out, "<Code>AccessDenied</Code>", name+" "+who)
+			} else {
+				assert.Equal(t, http.StatusForbidden, w.Code, name+" "+who)
+			}
+			for _, told := range []string{"<Contents>", "<Version>", "<UploadId>", "<Deleted>"} {
+				assert.NotContains(t, out, told, name+" "+who)
+			}
+		}
+	}
+
+	page, err := env.objectManager.ListObjects(t.Context(), path, "", "", "", 10)
+	require.NoError(t, err)
+	require.Len(t, page.Objects, 1)
+	assert.Equal(t, stored.ETag, page.Objects[0].ETag)
+}

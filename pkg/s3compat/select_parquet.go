@@ -286,19 +286,8 @@ func loadParquet(db *sql.DB, r io.ReaderAt, size int64) (cols []string, processe
 	if err != nil {
 		return nil, 0, fmt.Errorf("parsing Parquet: %w", err)
 	}
-	for _, group := range file.Metadata().RowGroups {
-		if group.TotalByteSize < 0 || group.TotalByteSize > maxSelectRowGroup {
-			return nil, 0, errSelectRowGroupTooLarge
-		}
-		for _, column := range group.Columns {
-			if !parquetCodecRead(column.MetaData.Codec) {
-				return nil, 0, errSelectParquetCodec
-			}
-		}
-		processed += group.TotalByteSize
-		if processed > maxSelectDecompressed {
-			return nil, processed, errSelectTooLarge
-		}
+	if processed, err = parquetSize(file); err != nil {
+		return nil, processed, err
 	}
 
 	schema := file.Schema()
@@ -328,21 +317,8 @@ func loadParquet(db *sql.DB, r io.ReaderAt, size int64) (cols []string, processe
 		if n == 0 {
 			break
 		}
-		row := map[string]any{}
-		if err := schema.Reconstruct(&row, read[0]); err != nil {
-			return nil, processed, fmt.Errorf("parsing Parquet: %w", err)
-		}
-		var length int64
-		for i, c := range columns {
-			if c.leaf >= 0 {
-				values[i] = c.store(leafValue(read[0], c.leaf))
-			} else {
-				values[i] = c.store(row[c.name])
-			}
-			length += storedLength(values[i])
-		}
-		if length > maxSelectRecord {
-			return nil, processed, errSelectRecordTooLarge
+		if err := readParquetRow(schema, columns, read[0], values); err != nil {
+			return nil, processed, err
 		}
 		if err := writer.insert(values); err != nil {
 			return nil, processed, err
@@ -353,6 +329,47 @@ func loadParquet(db *sql.DB, r io.ReaderAt, size int64) (cols []string, processe
 		return nil, processed, err
 	}
 	return names, processed, nil
+}
+
+// parquetSize is how many bytes a file holds uncompressed. A file S3 Select
+// does not read, by its size or a column's codec, is an error.
+func parquetSize(file *parquet.File) (size int64, err error) {
+	for _, group := range file.Metadata().RowGroups {
+		if group.TotalByteSize < 0 || group.TotalByteSize > maxSelectRowGroup {
+			return 0, errSelectRowGroupTooLarge
+		}
+		for _, column := range group.Columns {
+			if !parquetCodecRead(column.MetaData.Codec) {
+				return 0, errSelectParquetCodec
+			}
+		}
+		size += group.TotalByteSize
+		if size > maxSelectDecompressed {
+			return size, errSelectTooLarge
+		}
+	}
+	return size, nil
+}
+
+// readParquetRow reads into values what columns hold in a row.
+func readParquetRow(schema *parquet.Schema, columns []parquetColumn, read parquet.Row, values []any) error {
+	row := map[string]any{}
+	if err := schema.Reconstruct(&row, read); err != nil {
+		return fmt.Errorf("parsing Parquet: %w", err)
+	}
+	var length int64
+	for i, c := range columns {
+		if c.leaf >= 0 {
+			values[i] = c.store(leafValue(read, c.leaf))
+		} else {
+			values[i] = c.store(row[c.name])
+		}
+		length += storedLength(values[i])
+	}
+	if length > maxSelectRecord {
+		return errSelectRecordTooLarge
+	}
+	return nil
 }
 
 // leafValue is the value of column leaf in row, which holds one for a field

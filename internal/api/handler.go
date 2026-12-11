@@ -659,6 +659,12 @@ func (h *Handler) SetReplicationManager(rm interface {
 	h.s3Handler.SetReplicationManager(rm)
 }
 
+// ObjectsChanged tells of objects of a bucket written or deleted by other than
+// the S3 API: its notifications, and its replication in real time.
+func (h *Handler) ObjectsChanged(ctx context.Context, tenantID, bucketName string, changes ...s3compat.ObjectChange) {
+	h.s3Handler.ObjectsChanged(ctx, tenantID, bucketName, changes...)
+}
+
 // SetUploadRouter sends a request about a multipart upload to the node it was
 // started on.
 func (h *Handler) SetUploadRouter(m *cluster.Manager) {

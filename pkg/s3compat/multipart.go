@@ -183,11 +183,7 @@ func (h *Handler) ListMultipartUploads(w http.ResponseWriter, r *http.Request) {
 
 	uploads, err := h.objectManager.ListMultipartUploads(r.Context(), bucketPath)
 	if err != nil {
-		if err == object.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 	// An upload is held by the node it was started on: the others are asked.
@@ -942,7 +938,7 @@ func completionErrorCode(err error) string {
 
 func (h *Handler) notifyCompletion(ctx context.Context, r *http.Request, bucketName, objectKey string, obj *object.Object) {
 	tenantID := h.resolveBucketTenantID(r, bucketName)
-	h.fireNotifications(ctx, bucketName, tenantID, objectKey, "s3:ObjectCreated:CompleteMultipartUpload", obj.ETag, obj.Size)
+	h.ObjectsChanged(ctx, tenantID, bucketName, ObjectChange{Key: objectKey, Event: "s3:ObjectCreated:CompleteMultipartUpload", ETag: obj.ETag, Size: obj.Size})
 }
 
 func (h *Handler) AbortMultipartUpload(w http.ResponseWriter, r *http.Request) {

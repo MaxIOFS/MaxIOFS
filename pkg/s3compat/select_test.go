@@ -230,6 +230,47 @@ func TestLoadCSV_CustomDelimiter(t *testing.T) {
 	assert.Equal(t, []string{"name", "age"}, cols)
 }
 
+// A field stays in the column its place in the record gives it: an empty one
+// between tabs, one after a delimiter of several bytes, or one after a column
+// whose name repeats another's.
+func TestLoadCSV_KeepsEachFieldInItsColumn(t *testing.T) {
+	for name, tc := range map[string]struct{ data, delimiter, want string }{
+		"empty between tabs": {"a\tb\tc\n1\t\t3\n", "\t", "3"},
+		"several bytes":      {"a\u00a6c\n1\u00a63\n", "\u00a6", "3"},
+		"repeated name":      {"a,a,c\n1,2,3\n", "", "3"},
+		"repeated, its case": {"a,A,c\n1,2,3\n", "", "3"},
+		"spaces":             {"a, c\n1, 3\n", "", "3"},
+		"a field too many":   {"a,c\n1,3,9\n", "", "3"},
+		"a quote inside":     {"a,c\n5\" disk,3\n", "", "3"},
+	} {
+		db := openTestDB(t)
+		_, _, err := loadCSV(db, strings.NewReader(tc.data), &selectCSVIn{FileHeaderInfo: "USE", FieldDelimiter: tc.delimiter})
+		require.NoError(t, err, name)
+		var got string
+		require.NoError(t, db.QueryRow("SELECT c FROM s3object").Scan(&got), name)
+		assert.Equal(t, tc.want, got, name)
+	}
+}
+
+// The records of an answer are divided by the delimiter asked for; one CSV
+// cannot use is an error, never an empty answer.
+func TestStreamSelectResults_FieldDelimiter(t *testing.T) {
+	db := setupSelectDB(t, "name,age\nAlice,30\n")
+	answer := func(delimiter string) (string, error) {
+		var buf bytes.Buffer
+		_, err := streamSelectResults(context.Background(), &buf, db, "SELECT * FROM S3Object",
+			selectOutputSerial{CSV: &selectCSVOut{FieldDelimiter: delimiter}}, nil)
+		return buf.String(), err
+	}
+	for _, delimiter := range []string{"|", "\u00a6"} {
+		got, err := answer(delimiter)
+		require.NoError(t, err, delimiter)
+		assert.Contains(t, got, "Alice"+delimiter+"30")
+	}
+	_, err := answer("\"")
+	assert.Error(t, err)
+}
+
 func TestLoadCSV_Empty(t *testing.T) {
 	db := openTestDB(t)
 	cols, scanned, err := loadCSV(db, strings.NewReader(""), &selectCSVIn{})

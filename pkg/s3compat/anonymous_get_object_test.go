@@ -185,3 +185,42 @@ func TestAnonymousGetObject_ShareGrantsPrivateObject(t *testing.T) {
 	body, _ := io.ReadAll(rec.Body)
 	assert.Equal(t, "avatar", string(body))
 }
+
+// WRITE on an object grants nothing, as in AWS: a delete without credentials
+// takes WRITE on the bucket, which Block Public Access voids.
+func TestAnonymousDelete_TheBucketsACLDecides(t *testing.T) {
+	ctx := context.Background()
+	everyone := acl.Grantee{Type: acl.GranteeTypeGroup, URI: acl.GroupAllUsers}
+	for name, tc := range map[string]struct {
+		bucketWritable, ignored bool
+		want                    int
+	}{
+		"a private bucket":                      {false, false, http.StatusForbidden},
+		"a writable bucket":                     {true, false, http.StatusNoContent},
+		"a private bucket, public ACLs ignored": {false, true, http.StatusForbidden},
+		"a writable one, public ACLs ignored":   {true, true, http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := setupACLTestEnvironment(t)
+			defer env.cleanup()
+			putAnonymousTestObject(t, env, "avatars", false, false)
+			require.NoError(t, env.objectManager.SetObjectACL(ctx, "avatars", "09.png", &object.ACL{
+				Owner:  object.Owner{ID: env.userID},
+				Grants: []object.Grant{{Grantee: object.Grantee{Type: string(everyone.Type), URI: everyone.URI}, Permission: string(acl.PermissionWrite)}},
+			}))
+			if tc.bucketWritable {
+				require.NoError(t, env.bucketManager.SetBucketACL(ctx, "", "avatars", &acl.ACL{
+					Owner: acl.Owner{ID: env.userID}, Grants: []acl.Grant{{Grantee: everyone, Permission: acl.PermissionWrite}},
+				}))
+			}
+			if tc.ignored {
+				require.NoError(t, env.bucketManager.SetPublicAccessBlock(ctx, "", "avatars", &bucket.PublicAccessBlock{IgnorePublicAcls: true}))
+			}
+
+			rec := httptest.NewRecorder()
+			env.handler.DeleteObject(rec, anonymousRequest(http.MethodDelete, "avatars", "09.png"))
+
+			assert.Equal(t, tc.want, rec.Code, rec.Body.String())
+		})
+	}
+}

@@ -58,6 +58,7 @@ type Server struct {
 	config        *config.Config
 	httpServer    *http.Server
 	consoleServer *http.Server
+	apiHandler    *api.Handler
 	// consoleScriptHash is the CSP source of the one inline script the
 	// console's page has.
 	consoleScriptHash string
@@ -1410,6 +1411,7 @@ func (s *Server) setupRoutes() error {
 	// Create subrouter for authenticated S3 API routes
 	s3Router := apiRouter.PathPrefix("/").Subrouter()
 	apiHandler := s.newAPIHandler()
+	s.apiHandler = apiHandler
 
 	// Start S3 access logger (delivers requests to configured target buckets)
 	s.accessLogger = supervise(s.componentRegistry(), "accessLogger", NewBucketAccessLogger(s.bucketManager, s.objectManager, s.bucketTenant))

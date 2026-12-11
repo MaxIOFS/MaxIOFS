@@ -451,6 +451,18 @@ func TestPresignedPost_TheFormIsHeldToItsPolicy(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, post(nil, map[string]string{"success_action_redirect": "https://example.com/"}).Code, "a redirect the policy does not name")
 	assert.Equal(t, http.StatusNoContent, post(nil, map[string]string{"x-ignore-note": "anything"}).Code, "an x-ignore- field")
 	assert.Equal(t, http.StatusForbidden, post([]interface{}{[]interface{}{"matches", "$key", "doc"}}, nil).Code, "a condition S3 does not define")
+	for name, condition := range map[string]interface{}{
+		"another bucket":                map[string]string{"bucket": "another"},
+		"a field that was not sent":     map[string]string{"x-amz-meta-owner": "ana"},
+		"eq with how the key begins":    []interface{}{"eq", "$key", "doc"},
+		"a value that is not text":      []interface{}{"starts-with", "$key", 3},
+		"a field without its dollar":    []interface{}{"eq", "key", "doc.txt"},
+		"an operator without its value": []interface{}{"eq", "$key"},
+		"an operand too many":           []interface{}{"eq", "$key", "doc.txt", "doc.txt"},
+		"a condition that is text":      "doc.txt",
+	} {
+		assert.Equal(t, http.StatusForbidden, post([]interface{}{condition}, nil).Code, name)
+	}
 }
 
 // withFieldsAfterTheFile writes again the form of req with fields after its

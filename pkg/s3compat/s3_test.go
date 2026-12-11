@@ -1368,7 +1368,23 @@ func TestS3DeleteObjects(t *testing.T) {
 		env.router.ServeHTTP(w, req)
 
 		assert.NotEqual(t, http.StatusOK, w.Code, "Should reject empty delete request")
-		assert.Contains(t, w.Body.String(), "InvalidRequest", "Should return InvalidRequest error")
+		assert.Contains(t, w.Body.String(), "MalformedXML", "Should return MalformedXML error")
+	})
+
+	t.Run("A refused batch deletes nothing", func(t *testing.T) {
+		require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/"+bucketName+"/kept", []byte("x"), nil).Code)
+		kept := "<Delete><Object><Key>kept</Key></Object>"
+		others := strings.Repeat("<Object><Key>not-there</Key></Object>", 999)
+		for name, body := range map[string]string{
+			"cut short":   kept,
+			"one too big": kept + others + "<Object><Key>not-there</Key></Object></Delete>",
+		} {
+			assert.Equal(t, http.StatusBadRequest, env.sendSigned("POST", "/"+bucketName+"?delete", []byte(body), nil).Code, name)
+			assert.Equal(t, http.StatusOK, env.sendSigned("HEAD", "/"+bucketName+"/kept", nil, nil).Code, name)
+		}
+		// 1,000 are taken.
+		assert.Equal(t, http.StatusOK, env.sendSigned("POST", "/"+bucketName+"?delete", []byte(kept+others+"</Delete>"), nil).Code)
+		assert.Equal(t, http.StatusNotFound, env.sendSigned("HEAD", "/"+bucketName+"/kept", nil, nil).Code)
 	})
 
 	t.Run("Reject more than 1000 objects", func(t *testing.T) {
@@ -1385,7 +1401,7 @@ func TestS3DeleteObjects(t *testing.T) {
 		env.router.ServeHTTP(w, req)
 
 		assert.NotEqual(t, http.StatusOK, w.Code, "Should reject more than 1000 objects")
-		assert.Contains(t, w.Body.String(), "InvalidRequest", "Should return InvalidRequest error")
+		assert.Contains(t, w.Body.String(), "MalformedXML", "Should return MalformedXML error")
 		assert.Contains(t, w.Body.String(), "1000", "Error message should mention 1000 limit")
 	})
 }
@@ -2944,6 +2960,28 @@ func TestHeadObjectErrorCases(t *testing.T) {
 		req.Header.Set("If-None-Match", `"different-etag"`)
 		env.router.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusOK, w.Code, "Should return 200 when ETag doesn't match")
+	})
+
+	// A range asked of HEAD sets the length, as in AWS.
+	t.Run("Range", func(t *testing.T) {
+		for rangeHeader, want := range map[string]struct {
+			code           int
+			length, ranged string
+		}{
+			"bytes=0-4":   {http.StatusPartialContent, "5", "bytes 0-4/21"},
+			"bytes=-3":    {http.StatusPartialContent, "3", "bytes 18-20/21"},
+			"bytes=90-99": {http.StatusRequestedRangeNotSatisfiable, "", "bytes */21"},
+			"bytes=x-y":   {http.StatusOK, "21", ""},
+		} {
+			req, w := env.makeS3Request("HEAD", "/"+bucketName+"/"+objectKey, nil)
+			req.Header.Set("Range", rangeHeader)
+			env.router.ServeHTTP(w, req)
+			assert.Equal(t, want.code, w.Code, rangeHeader)
+			assert.Equal(t, want.ranged, w.Header().Get("Content-Range"), rangeHeader)
+			if want.length != "" {
+				assert.Equal(t, want.length, w.Header().Get("Content-Length"), rangeHeader)
+			}
+		}
 	})
 
 	t.Run("HEAD on bucket (not object)", func(t *testing.T) {

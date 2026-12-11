@@ -205,7 +205,7 @@ func (h *Handler) GetBucketInventoryConfiguration(w http.ResponseWriter, r *http
 
 	cfg, err := h.inventoryManager.GetConfigByID(r.Context(), bucketName, tenantID, id)
 	if err != nil {
-		h.writeError(w, "NoSuchConfiguration", "The specified inventory configuration does not exist", id, r)
+		h.writeInventoryError(w, r, id, err)
 		return
 	}
 
@@ -287,6 +287,16 @@ func inventoryConfigRefusal(cfg *inventory.InventoryConfig, bucketName string) s
 	return ""
 }
 
+// writeInventoryError answers a request for the inventory configuration id that
+// failed with err.
+func (h *Handler) writeInventoryError(w http.ResponseWriter, r *http.Request, id string, err error) {
+	if errors.Is(err, inventory.ErrConfigNotFound) {
+		h.writeError(w, "NoSuchConfiguration", "The specified inventory configuration does not exist", id, r)
+		return
+	}
+	h.writeError(w, "InternalError", err.Error(), id, r)
+}
+
 // DeleteBucketInventoryConfiguration handles DELETE /{bucket}?inventory&id={id}
 func (h *Handler) DeleteBucketInventoryConfiguration(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -306,7 +316,7 @@ func (h *Handler) DeleteBucketInventoryConfiguration(w http.ResponseWriter, r *h
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 
 	if err := h.inventoryManager.DeleteConfigByID(r.Context(), bucketName, tenantID, id); err != nil {
-		h.writeError(w, "NoSuchConfiguration", "The specified inventory configuration does not exist", id, r)
+		h.writeInventoryError(w, r, id, err)
 		return
 	}
 

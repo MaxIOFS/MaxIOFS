@@ -46,7 +46,6 @@ var (
 	// Object Lock errors (simple)
 	ErrObjectUnderLegalHold     = errors.New("object is under legal hold")
 	ErrNoRetentionConfiguration = errors.New("no retention configuration found")
-	ErrRetentionLocked          = errors.New("object retention is locked")
 	ErrCannotShortenCompliance  = errors.New("cannot shorten compliance mode retention")
 	ErrCannotShortenGovernance  = errors.New("cannot shorten governance mode retention without bypass permission")
 	ErrInsufficientPermissions  = errors.New("insufficient permissions for object lock operation")

@@ -42,7 +42,7 @@ func TestACLCascade_DoesNotOverruleAPolicyDenialOnDelete(t *testing.T) {
 	stranger := &auth.User{ID: "acl-stranger", TenantID: env.tenantID, Roles: []string{"readonly"}}
 
 	allowed := env.handler.checkDeleteObjectPermission(ctx, stranger, true,
-		env.tenantID, "aclwide", env.tenantID+"/aclwide", "victim.txt", "")
+		env.tenantID, "aclwide", "victim.txt", "")
 
 	assert.False(t, allowed,
 		"an AuthenticatedUsers grant must not hand delete to a caller the policies refuse")

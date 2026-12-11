@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/cluster"
 	"github.com/maxiofs/maxiofs/internal/object"
+	"github.com/maxiofs/maxiofs/pkg/s3compat"
 	"github.com/sirupsen/logrus"
 )
 
@@ -40,7 +42,7 @@ func (s *Server) handleRenameObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenantID := consoleBucketTenant(r, user)
-	if err := s.renameObject(r.Context(), buildBucketPath(tenantID, bucketName), objectKey, newKey); err != nil {
+	if err := s.renameObject(r.Context(), tenantID, bucketName, objectKey, newKey); err != nil {
 		s.writeRefusal(w, err)
 		return
 	}
@@ -87,7 +89,8 @@ func (s *Server) mayRename(w http.ResponseWriter, r *http.Request, bucketName, o
 // renameObject writes an object at a new key of its bucket, with its tags,
 // and deletes it at the old one. One under a legal hold or an unexpired
 // COMPLIANCE retention stays where it is.
-func (s *Server) renameObject(ctx context.Context, bucketPath, objectKey, newKey string) error {
+func (s *Server) renameObject(ctx context.Context, tenantID, bucketName, objectKey, newKey string) error {
+	bucketPath := buildBucketPath(tenantID, bucketName)
 	source, reader, err := s.openConsoleObject(ctx, bucketPath, objectKey, "Object not found")
 	if err != nil {
 		return err
@@ -96,13 +99,16 @@ func (s *Server) renameObject(ctx context.Context, bucketPath, objectKey, newKey
 	if err := renameRefusal(source); err != nil {
 		return err
 	}
-	if err := s.writeCopy(ctx, bucketPath, newKey, source, reader); err != nil {
+	if err := s.writeCopy(ctx, tenantID, bucketName, newKey, source, reader); err != nil {
 		return refused(writeErrorStatus(err), "Failed to write object at new key: "+err.Error())
 	}
 	// The data is already at the new key: a failed delete is logged, not answered.
-	if _, err := s.objectManager.DeleteObject(ctx, bucketPath, objectKey, false); err != nil {
+	marker, err := s.objectManager.DeleteObject(ctx, bucketPath, objectKey, false)
+	if err != nil {
 		logrus.WithError(err).WithField("key", objectKey).Warn("rename: failed to delete source object after successful copy")
+		return nil
 	}
+	s.objectChanged(ctx, tenantID, bucketName, objectDeleted(objectKey, marker))
 	return nil
 }
 
@@ -359,15 +365,14 @@ func (s *Server) handleRestoreObjectVersion(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	tenantID := consoleBucketTenant(r, user)
-	bucketPath := buildBucketPath(tenantID, bucketName)
 
 	eventType, action, status, detail := audit.EventTypeObjectUploaded, audit.ActionUpdate, "restored", "restored_version"
 	var err error
 	if req.IsDeleteMarker {
 		eventType, action, status, detail = audit.EventTypeObjectDeleted, audit.ActionDelete, "delete marker removed", "removed_marker"
-		err = s.removeDeleteMarker(r.Context(), bucketPath, objectKey, req.VersionID)
+		err = s.removeDeleteMarker(r.Context(), tenantID, bucketName, objectKey, req.VersionID)
 	} else {
-		err = s.restoreVersion(r.Context(), bucketPath, objectKey, req.VersionID)
+		err = s.restoreVersion(r.Context(), tenantID, bucketName, objectKey, req.VersionID)
 	}
 	if err != nil {
 		s.writeRefusal(w, err)
@@ -407,16 +412,17 @@ func (s *Server) mayRestoreVersion(w http.ResponseWriter, r *http.Request, bucke
 // behind it. What the store holds decides whether the version is a marker: a
 // version with data is never removed as one, and a marker with nothing behind
 // it stays, or the object would simply stop existing.
-func (s *Server) removeDeleteMarker(ctx context.Context, bucketPath, objectKey, versionID string) error {
+func (s *Server) removeDeleteMarker(ctx context.Context, tenantID, bucketName, objectKey, versionID string) error {
+	bucketPath := buildBucketPath(tenantID, bucketName)
 	versions, err := s.objectManager.GetObjectVersions(ctx, bucketPath, objectKey)
 	if err != nil {
 		return fmt.Errorf("Failed to read object versions: %w", err)
 	}
-	var found, marker, behind bool
+	var found, marker, behind, current bool
 	for _, v := range versions {
 		switch {
 		case v.VersionID == versionID:
-			found, marker = true, v.IsDeleteMarker
+			found, marker, current = true, v.IsDeleteMarker, v.IsLatest
 		case !v.IsDeleteMarker:
 			behind = true
 		}
@@ -433,17 +439,20 @@ func (s *Server) removeDeleteMarker(ctx context.Context, bucketPath, objectKey, 
 	if err := s.objectManager.DeleteObjectVersion(ctx, bucketPath, objectKey, versionID); err != nil {
 		return fmt.Errorf("Failed to remove delete marker: %w", err)
 	}
+	removed := objectDeleted(objectKey, "")
+	removed.VersionID, removed.WasCurrent = versionID, current
+	s.objectChanged(ctx, tenantID, bucketName, removed)
 	return nil
 }
 
 // restoreVersion writes a version of an object again, as its latest.
-func (s *Server) restoreVersion(ctx context.Context, bucketPath, objectKey, versionID string) error {
-	source, reader, err := s.openConsoleObject(ctx, bucketPath, objectKey, "Version not found", versionID)
+func (s *Server) restoreVersion(ctx context.Context, tenantID, bucketName, objectKey, versionID string) error {
+	source, reader, err := s.openConsoleObject(ctx, buildBucketPath(tenantID, bucketName), objectKey, "Version not found", versionID)
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
-	if err := s.writeCopy(ctx, bucketPath, objectKey, source, reader); err != nil {
+	if err := s.writeCopy(ctx, tenantID, bucketName, objectKey, source, reader); err != nil {
 		return refused(writeErrorStatus(err), "Failed to restore version: "+err.Error())
 	}
 	return nil
@@ -452,14 +461,46 @@ func (s *Server) restoreVersion(ctx context.Context, bucketPath, objectKey, vers
 // writeCopy writes an object's data at a key as a new object, with its
 // headers, metadata and tags, as an S3 copy keeps them. The tags are set when
 // they can be: the copy stands without them.
-func (s *Server) writeCopy(ctx context.Context, bucketPath, key string, source *object.Object, data io.Reader) error {
-	if _, err := s.objectManager.PutObject(ctx, bucketPath, key, data, rewriteHeaders(source)); err != nil {
+func (s *Server) writeCopy(ctx context.Context, tenantID, bucketName, key string, source *object.Object, data io.Reader) error {
+	bucketPath := buildBucketPath(tenantID, bucketName)
+	copied, err := s.objectManager.PutObject(ctx, bucketPath, key, data, rewriteHeaders(source))
+	if err != nil {
 		return err
 	}
 	if source.Tags != nil && len(source.Tags.Tags) > 0 {
 		_ = s.objectManager.SetObjectTagging(ctx, bucketPath, key, source.Tags)
 	}
+	s.objectChanged(ctx, tenantID, bucketName, objectWritten("s3:ObjectCreated:Copy", copied))
 	return nil
+}
+
+// objectChanged tells of an object the console wrote or deleted, as the S3 API
+// tells of those it does.
+func (s *Server) objectChanged(ctx context.Context, tenantID, bucketName string, change s3compat.ObjectChange) {
+	if s.apiHandler != nil {
+		s.apiHandler.ObjectsChanged(ctx, tenantID, bucketName, change)
+	}
+}
+
+func objectWritten(event string, obj *object.Object) s3compat.ObjectChange {
+	return s3compat.ObjectChange{Key: obj.Key, Event: event, ETag: obj.ETag, Size: obj.Size}
+}
+
+// objectDeleted is an object deleted, with the delete marker it left, if any.
+func objectDeleted(key, marker string) s3compat.ObjectChange {
+	event := "s3:ObjectRemoved:Delete"
+	if marker != "" {
+		event = "s3:ObjectRemoved:DeleteMarkerCreated"
+	}
+	return s3compat.ObjectChange{Key: key, Event: event}
+}
+
+// isCurrentVersion reports whether a version of an object is its current one.
+func (s *Server) isCurrentVersion(ctx context.Context, bucketPath, objectKey, versionID string) bool {
+	versions, err := s.objectManager.GetObjectVersions(ctx, bucketPath, objectKey)
+	return err == nil && slices.ContainsFunc(versions, func(v object.ObjectVersion) bool {
+		return v.VersionID == versionID && v.IsLatest
+	})
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

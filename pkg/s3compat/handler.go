@@ -1149,7 +1149,7 @@ func (h *Handler) HeadBucket(w http.ResponseWriter, r *http.Request) {
 
 	bkt, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -1162,141 +1162,140 @@ func (h *Handler) HeadBucket(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// mayListBucket reports whether the caller may list bucketName, and refuses it
+// otherwise, with the log line of its kind.
+func (h *Handler) mayListBucket(w http.ResponseWriter, r *http.Request, tenantID, bucketName, userRefused, publicRefused string) bool {
+	user, userExists := auth.GetUserFromContext(r.Context())
+	if userExists {
+		if h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, auth.ActionListBucket, bucketARN(bucketName)) {
+			return true
+		}
+		logrus.WithFields(logrus.Fields{
+			"bucket": bucketName,
+			"userID": user.ID,
+		}).Warn(userRefused)
+	} else {
+		if h.anonymousAllowed(r.Context(), tenantID, auth.ActionListBucket, bucketARN(bucketName), func() bool {
+			return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionRead)
+		}) {
+			return true
+		}
+		logrus.WithField("bucket", bucketName).Warn(publicRefused)
+	}
+	h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
+	return false
+}
+
+// objectListing is what a listing of objects asks for, in both versions of
+// the API.
+type objectListing struct {
+	prefix, delimiter, encodingType string
+	maxKeys                         int
+}
+
+// listingAsked is the listing the request asks for. False when it answered one
+// that is not valid.
+func (h *Handler) listingAsked(w http.ResponseWriter, r *http.Request, bucketName string) (objectListing, bool) {
+	q := r.URL.Query()
+	asked := objectListing{prefix: q.Get("prefix"), delimiter: q.Get("delimiter"), encodingType: q.Get("encoding-type"), maxKeys: 1000}
+	if s := q.Get("max-keys"); s != "" {
+		parsed, err := strconv.Atoi(s)
+		if err != nil || parsed < 0 {
+			h.writeError(w, "InvalidArgument", "The specified value for max-keys is not valid. It must be between 0 and 1000.", bucketName, r)
+			return asked, false
+		}
+		asked.maxKeys = min(parsed, 1000)
+	}
+	// Only "url" is valid per the S3 spec.
+	if asked.encodingType != "" && asked.encodingType != "url" {
+		h.writeError(w, "InvalidArgument", "Invalid Encoding Method specified in Request", bucketName, r)
+		return asked, false
+	}
+	return asked, true
+}
+
+// encode is s as the listing asked for shows it.
+func (l objectListing) encode(s string) string {
+	if l.encodingType == "url" {
+		return s3URLEncode(s)
+	}
+	return s
+}
+
+// commonPrefixes are the folders of a page, as the listing shows them.
+func (l objectListing) commonPrefixes(page *object.ListObjectsResult) []CommonPrefix {
+	var prefixes []CommonPrefix
+	for _, cp := range page.CommonPrefixes {
+		prefixes = append(prefixes, CommonPrefix{Prefix: l.encode(cp.Prefix)})
+	}
+	return prefixes
+}
+
+// contents are the objects of a page, as the listing shows them, with their
+// owner unless it is nil.
+func (l objectListing) contents(page *object.ListObjectsResult, owner *Owner) []ObjectInfo {
+	infos := make([]ObjectInfo, len(page.Objects))
+	for i, obj := range page.Objects {
+		infos[i] = ObjectInfo{
+			Key:          l.encode(obj.Key),
+			LastModified: s3Time(obj.LastModified),
+			ETag:         QuoteETag(obj.ETag),
+			Size:         obj.Size,
+			StorageClass: storageClassOrStandard(obj.StorageClass),
+			Owner:        owner,
+		}
+	}
+	return infos
+}
+
+// listPage is the page of bucketName's objects after marker. Of none asked,
+// it only finds out that the bucket is there. False when it answered an error.
+func (h *Handler) listPage(w http.ResponseWriter, r *http.Request, bucketName, marker string, asked objectListing) (*object.ListObjectsResult, bool) {
+	page, err := h.objectManager.ListObjects(r.Context(), h.getBucketPath(r, bucketName), asked.prefix, asked.delimiter, marker, max(asked.maxKeys, 1))
+	if err != nil {
+		h.writeBucketError(w, r, bucketName, err)
+		return nil, false
+	}
+	if asked.maxKeys == 0 {
+		return &object.ListObjectsResult{}, true
+	}
+	return page, true
+}
+
 func (h *Handler) ListObjects(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucketName := vars["bucket"]
 
 	logrus.WithField("bucket", bucketName).Debug("S3 API: ListObjects")
 
-	user, userExists := auth.GetUserFromContext(r.Context())
 	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	if userExists {
-		if !h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, auth.ActionListBucket, bucketARN(bucketName)) {
-			logrus.WithFields(logrus.Fields{
-				"bucket": bucketName,
-				"userID": user.ID,
-			}).Warn("Permission denied for ListObjects")
-			h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
-			return
-		}
-	} else {
-		hasPublicAccess := h.anonymousAllowed(r.Context(), tenantID, auth.ActionListBucket, bucketARN(bucketName), func() bool {
-			return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionRead)
-		})
-
-		if !hasPublicAccess {
-			logrus.WithFields(logrus.Fields{
-				"bucket": bucketName,
-			}).Warn("Public access denied for ListObjects - bucket not publicly readable")
-			h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
-			return
-		}
+	if !h.mayListBucket(w, r, tenantID, bucketName, "Permission denied for ListObjects",
+		"Public access denied for ListObjects - bucket not publicly readable") {
+		return
 	}
-
-	prefix := r.URL.Query().Get("prefix")
-	delimiter := r.URL.Query().Get("delimiter")
+	asked, ok := h.listingAsked(w, r, bucketName)
+	if !ok {
+		return
+	}
 	marker := r.URL.Query().Get("marker")
-	maxKeys := 1000
-
-	if maxKeysStr := r.URL.Query().Get("max-keys"); maxKeysStr != "" {
-		parsed, err := strconv.Atoi(maxKeysStr)
-		if err != nil || parsed < 0 {
-			h.writeError(w, "InvalidArgument", "The specified value for max-keys is not valid. It must be between 0 and 1000.", bucketName, r)
-			return
-		}
-		maxKeys = parsed
-	}
-
-	if maxKeys > 1000 {
-		maxKeys = 1000
-	}
-
-	encodingType := r.URL.Query().Get("encoding-type")
-	if encodingType != "" && encodingType != "url" {
-		h.writeError(w, "InvalidArgument", "Invalid Encoding Method specified in Request", bucketName, r)
+	page, ok := h.listPage(w, r, bucketName, marker, asked)
+	if !ok {
 		return
-	}
-
-	if maxKeys == 0 {
-		bucketPath := h.getBucketPath(r, bucketName)
-		if _, err := h.objectManager.ListObjects(r.Context(), bucketPath, prefix, delimiter, marker, 1); err != nil {
-			if err == object.ErrBucketNotFound {
-				h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-				return
-			}
-			h.writeError(w, "InternalError", err.Error(), bucketName, r)
-			return
-		}
-
-		encodeStr := func(s string) string {
-			if encodingType == "url" {
-				return s3URLEncode(s)
-			}
-			return s
-		}
-		result := ListBucketResult{
-			Name:         bucketName,
-			Prefix:       encodeStr(prefix),
-			Marker:       encodeStr(marker),
-			MaxKeys:      0,
-			Delimiter:    encodeStr(delimiter),
-			IsTruncated:  false,
-			EncodingType: encodingType,
-		}
-		h.writeXMLResponse(w, http.StatusOK, result)
-		return
-	}
-
-	bucketPath := h.getBucketPath(r, bucketName)
-	listResult, err := h.objectManager.ListObjects(r.Context(), bucketPath, prefix, delimiter, marker, maxKeys)
-	if err != nil {
-		if err == object.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	encodeStr := func(s string) string {
-		if encodingType == "url" {
-			return s3URLEncode(s)
-		}
-		return s
-	}
-
-	var commonPrefixes []CommonPrefix
-	for _, cp := range listResult.CommonPrefixes {
-		commonPrefixes = append(commonPrefixes, CommonPrefix{Prefix: encodeStr(cp.Prefix)})
-	}
-
-	result := ListBucketResult{
-		Name:           bucketName,
-		Prefix:         encodeStr(prefix),
-		Marker:         encodeStr(marker),
-		MaxKeys:        maxKeys,
-		Delimiter:      encodeStr(delimiter),
-		IsTruncated:    listResult.IsTruncated,
-		NextMarker:     encodeStr(listResult.NextMarker),
-		EncodingType:   encodingType,
-		CommonPrefixes: commonPrefixes,
-		Contents:       make([]ObjectInfo, len(listResult.Objects)),
 	}
 
 	owner := h.bucketOwner(r.Context(), tenantID, bucketName)
-	for i, obj := range listResult.Objects {
-		result.Contents[i] = ObjectInfo{
-			Key:          encodeStr(obj.Key),
-			LastModified: s3Time(obj.LastModified),
-			ETag:         QuoteETag(obj.ETag),
-			Size:         obj.Size,
-			StorageClass: storageClassOrStandard(obj.StorageClass),
-			Owner:        &owner,
-		}
-	}
-
-	h.writeXMLResponse(w, http.StatusOK, result)
+	h.writeXMLResponse(w, http.StatusOK, ListBucketResult{
+		Name:           bucketName,
+		Prefix:         asked.encode(asked.prefix),
+		Marker:         asked.encode(marker),
+		MaxKeys:        asked.maxKeys,
+		Delimiter:      asked.encode(asked.delimiter),
+		IsTruncated:    page.IsTruncated,
+		NextMarker:     asked.encode(page.NextMarker),
+		EncodingType:   asked.encodingType,
+		CommonPrefixes: asked.commonPrefixes(page),
+		Contents:       asked.contents(page, &owner),
+	})
 }
 
 // ListObjectsV2 handles GET /{bucket}?list-type=2 per the AWS S3 ListObjectsV2 API.
@@ -1306,60 +1305,19 @@ func (h *Handler) ListObjectsV2(w http.ResponseWriter, r *http.Request) {
 
 	logrus.WithField("bucket", bucketName).Debug("S3 API: ListObjectsV2")
 
-	user, userExists := auth.GetUserFromContext(r.Context())
 	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	if userExists {
-		if !h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, auth.ActionListBucket, bucketARN(bucketName)) {
-			logrus.WithFields(logrus.Fields{
-				"bucket": bucketName,
-				"userID": user.ID,
-			}).Warn("Permission denied for ListObjectsV2")
-			h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
-			return
-		}
-	} else {
-		if !h.anonymousAllowed(r.Context(), tenantID, auth.ActionListBucket, bucketARN(bucketName), func() bool {
-			return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionRead)
-		}) {
-			logrus.WithField("bucket", bucketName).Warn("Public access denied for ListObjectsV2")
-			h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
-			return
-		}
+	if !h.mayListBucket(w, r, tenantID, bucketName, "Permission denied for ListObjectsV2", "Public access denied for ListObjectsV2") {
+		return
 	}
-
-	q := r.URL.Query()
-
-	continuationToken := q.Get("continuation-token")
-	startAfter := q.Get("start-after")
-	fetchOwner := strings.EqualFold(q.Get("fetch-owner"), "true")
-
-	// Shared parameters
-	prefix := q.Get("prefix")
-	delimiter := q.Get("delimiter")
-	maxKeys := 1000
-
-	if s := q.Get("max-keys"); s != "" {
-		parsed, err := strconv.Atoi(s)
-		if err != nil || parsed < 0 {
-			h.writeError(w, "InvalidArgument", "The specified value for max-keys is not valid. It must be between 0 and 1000.", bucketName, r)
-			return
-		}
-		maxKeys = parsed
-	}
-	if maxKeys > 1000 {
-		maxKeys = 1000
-	}
-
-	// Parse encoding-type — only "url" is valid per the S3 spec.
-	encodingTypeV2 := q.Get("encoding-type")
-	if encodingTypeV2 != "" && encodingTypeV2 != "url" {
-		h.writeError(w, "InvalidArgument", "Invalid Encoding Method specified in Request", bucketName, r)
+	asked, ok := h.listingAsked(w, r, bucketName)
+	if !ok {
 		return
 	}
 
-	// Resolve the internal pagination marker.
-	// continuation-token takes precedence over start-after.
+	// The continuation token, a page's last key in base64, takes precedence
+	// over start-after.
+	q := r.URL.Query()
+	continuationToken, startAfter := q.Get("continuation-token"), q.Get("start-after")
 	marker := startAfter
 	if continuationToken != "" {
 		decoded, err := base64.StdEncoding.DecodeString(continuationToken)
@@ -1369,100 +1327,33 @@ func (h *Handler) ListObjectsV2(w http.ResponseWriter, r *http.Request) {
 		}
 		marker = string(decoded)
 	}
-
-	if maxKeys == 0 {
-		bucketPath := h.getBucketPath(r, bucketName)
-		if _, err := h.objectManager.ListObjects(r.Context(), bucketPath, prefix, delimiter, marker, 1); err != nil {
-			if err == object.ErrBucketNotFound {
-				h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-				return
-			}
-			h.writeError(w, "InternalError", err.Error(), bucketName, r)
-			return
-		}
-
-		encodeStrV2 := func(s string) string {
-			if encodingTypeV2 == "url" {
-				return s3URLEncode(s)
-			}
-			return s
-		}
-		result := ListBucketResultV2{
-			Name:              bucketName,
-			Prefix:            encodeStrV2(prefix),
-			Delimiter:         encodeStrV2(delimiter),
-			MaxKeys:           0,
-			KeyCount:          0,
-			IsTruncated:       false,
-			ContinuationToken: continuationToken,
-			StartAfter:        encodeStrV2(startAfter),
-			EncodingType:      encodingTypeV2,
-		}
-		h.writeXMLResponse(w, http.StatusOK, result)
+	page, ok := h.listPage(w, r, bucketName, marker, asked)
+	if !ok {
 		return
 	}
 
-	bucketPath := h.getBucketPath(r, bucketName)
-	listResult, err := h.objectManager.ListObjects(r.Context(), bucketPath, prefix, delimiter, marker, maxKeys)
-	if err != nil {
-		if err == object.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	// Apply URL encoding to string fields when requested.
-	encodeStrV2 := func(s string) string {
-		if encodingTypeV2 == "url" {
-			return s3URLEncode(s)
-		}
-		return s
-	}
-
-	var commonPrefixes []CommonPrefix
-	for _, cp := range listResult.CommonPrefixes {
-		commonPrefixes = append(commonPrefixes, CommonPrefix{Prefix: encodeStrV2(cp.Prefix)})
-	}
-
-	result := ListBucketResultV2{
-		Name:              bucketName,
-		Prefix:            encodeStrV2(prefix),
-		Delimiter:         encodeStrV2(delimiter),
-		MaxKeys:           maxKeys,
-		KeyCount:          len(listResult.Objects) + len(commonPrefixes),
-		IsTruncated:       listResult.IsTruncated,
-		ContinuationToken: continuationToken,
-		StartAfter:        encodeStrV2(startAfter),
-		EncodingType:      encodingTypeV2,
-		CommonPrefixes:    commonPrefixes,
-		Contents:          make([]ObjectInfo, len(listResult.Objects)),
-	}
-
-	// NextContinuationToken is a base64-encoded opaque marker for the next page.
-	if listResult.IsTruncated && listResult.NextMarker != "" {
-		result.NextContinuationToken = base64.StdEncoding.EncodeToString([]byte(listResult.NextMarker))
-	}
-
-	// Owner is only included when explicitly requested via fetch-owner=true
+	// The owner is shown when it is asked for.
 	var owner *Owner
-	if fetchOwner {
+	if strings.EqualFold(q.Get("fetch-owner"), "true") {
 		bucketOwner := h.bucketOwner(r.Context(), tenantID, bucketName)
 		owner = &bucketOwner
 	}
-	for i, obj := range listResult.Objects {
-		info := ObjectInfo{
-			Key:          encodeStrV2(obj.Key),
-			LastModified: s3Time(obj.LastModified),
-			ETag:         QuoteETag(obj.ETag),
-			Size:         obj.Size,
-			StorageClass: storageClassOrStandard(obj.StorageClass),
-			Owner:        owner,
-		}
-		result.Contents[i] = info
+	result := ListBucketResultV2{
+		Name:              bucketName,
+		Prefix:            asked.encode(asked.prefix),
+		Delimiter:         asked.encode(asked.delimiter),
+		MaxKeys:           asked.maxKeys,
+		KeyCount:          len(page.Objects) + len(page.CommonPrefixes),
+		IsTruncated:       page.IsTruncated,
+		ContinuationToken: continuationToken,
+		StartAfter:        asked.encode(startAfter),
+		EncodingType:      asked.encodingType,
+		CommonPrefixes:    asked.commonPrefixes(page),
+		Contents:          asked.contents(page, owner),
 	}
-
+	if page.IsTruncated && page.NextMarker != "" {
+		result.NextContinuationToken = base64.StdEncoding.EncodeToString([]byte(page.NextMarker))
+	}
 	h.writeXMLResponse(w, http.StatusOK, result)
 }
 
@@ -1577,35 +1468,30 @@ func (h *Handler) serveObject(w http.ResponseWriter, r *http.Request, obj *objec
 		return
 	}
 
-	// A part asked for is read as the range it is.
-	partsCount := 0
-	var partStart, partEnd int64
-	if r.URL.Query().Has("partNumber") {
-		var refused bool
-		if partStart, partEnd, partsCount, refused = h.readPart(w, r, obj, target.key); refused {
-			return
-		}
-	}
-
-	rangeStart, rangeEnd, isRangeRequest, ok := h.readRange(w, r, obj, target.bucket, target.key, partStart, partEnd, partsCount)
+	sent, ok := h.requestedRange(w, r, obj, target.key)
 	if !ok {
 		return
 	}
-	h.setObjectHeaders(w, r, obj, isRangeRequest)
-	if partsCount > 0 {
-		w.Header().Set("x-amz-mp-parts-count", strconv.Itoa(partsCount))
-		if rangeEnd < rangeStart {
-			// An empty part: no range names it.
-			w.Header().Set("Content-Length", "0")
-			w.WriteHeader(http.StatusOK)
-			return
-		}
+	h.setRangeHeaders(w, r, obj, sent)
+	if sent.emptyPart() {
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if r.Header.Get("Range") != "" {
+		logrus.WithFields(logrus.Fields{
+			"bucket":     target.bucket,
+			"object":     target.key,
+			"rangeStart": sent.start,
+			"rangeEnd":   sent.end,
+			"totalSize":  obj.Size,
+		}).Debug("GetObject: Range request detected")
 	}
 
 	// A send that fails has nothing left to answer: the response has begun.
 	dlLimiter := h.tenantBandwidthLimiter(r.Context(), r, target.bucket)
-	if isRangeRequest {
-		_ = h.sendRangeResponse(r.Context(), w, reader, rangeStart, rangeEnd, obj.Size, dlLimiter)
+	if sent.partial {
+		_ = h.sendRangeResponse(r.Context(), w, reader, sent.start, sent.end, obj.Size, dlLimiter)
 		return
 	}
 	_ = h.sendFullResponse(r.Context(), w, reader, obj.Size, dlLimiter)
@@ -1652,31 +1538,50 @@ func (h *Handler) writeGetObjectError(w http.ResponseWriter, r *http.Request, bu
 	}
 }
 
-// readRange is the range of obj a GET sends: the Range header's, the part
-// asked for, or all of it. It answers a range it cannot send itself.
-func (h *Handler) readRange(w http.ResponseWriter, r *http.Request, obj *object.Object, bucketName, objectKey string,
-	partStart, partEnd int64, partsCount int) (start, end int64, isRange, ok bool) {
-	rangeHeader := r.Header.Get("Range")
-	switch {
-	case rangeHeader != "":
-		start, end, err := parseRangeHeader(rangeHeader, obj.Size)
-		if err != nil {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", obj.Size))
-			h.writeError(w, "InvalidRange", err.Error(), objectKey, r)
-			return 0, 0, false, false
-		}
-		logrus.WithFields(logrus.Fields{
-			"bucket":     bucketName,
-			"object":     objectKey,
-			"rangeStart": start,
-			"rangeEnd":   end,
-			"totalSize":  obj.Size,
-		}).Debug("GetObject: Range request detected")
-		return start, end, true, true
-	case partsCount > 0:
-		return partStart, partEnd, true, true
+// objectRange is what a GET or HEAD of an object sends of it, the bytes from
+// start to end: a range or a part of it when partial, or all of it. parts is
+// how many the object has, when one was asked for.
+type objectRange struct {
+	start, end int64
+	partial    bool
+	parts      int
+}
+
+// emptyPart reports whether the part asked for holds no byte: no range names
+// it.
+func (o objectRange) emptyPart() bool { return o.parts > 0 && !o.partial }
+
+// requestedRange is what the request asks of obj: its Range header's, the part
+// it names, or all of it. False when it answered one that cannot be sent.
+func (h *Handler) requestedRange(w http.ResponseWriter, r *http.Request, obj *object.Object, objectKey string) (objectRange, bool) {
+	if r.URL.Query().Has("partNumber") {
+		start, end, parts, refused := h.readPart(w, r, obj, objectKey)
+		return objectRange{start: start, end: end, partial: parts > 0 && end >= start, parts: parts}, !refused
 	}
-	return 0, obj.Size - 1, false, true
+	rangeHeader := r.Header.Get("Range")
+	if rangeHeader == "" {
+		return objectRange{end: obj.Size - 1}, true
+	}
+	start, end, err := parseRangeHeader(rangeHeader, obj.Size)
+	// A HEAD of what is not a range is of the whole object, as in AWS.
+	if err != nil && r.Method == http.MethodHead && !errors.Is(err, errRangeNotSatisfiable) {
+		return objectRange{end: obj.Size - 1}, true
+	}
+	if err != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", obj.Size))
+		h.writeError(w, "InvalidRange", err.Error(), objectKey, r)
+		return objectRange{}, false
+	}
+	return objectRange{start: start, end: end, partial: true}, true
+}
+
+// setRangeHeaders sets the headers of obj, and how many parts it has when one
+// of them is sent.
+func (h *Handler) setRangeHeaders(w http.ResponseWriter, r *http.Request, obj *object.Object, sent objectRange) {
+	h.setObjectHeaders(w, r, obj, sent.partial || sent.parts > 0)
+	if sent.parts > 0 {
+		w.Header().Set("x-amz-mp-parts-count", strconv.Itoa(sent.parts))
+	}
 }
 
 func (h *Handler) PutObject(w http.ResponseWriter, r *http.Request) {
@@ -1707,75 +1612,23 @@ func (h *Handler) PutObject(w http.ResponseWriter, r *http.Request) {
 		"content-type":           r.Header.Get("Content-Type"),
 	}).Debug("S3 API: PutObject - Request headers")
 
-	user, userExists := auth.GetUserFromContext(r.Context())
 	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	if err := h.validateTenantQuota(r, user, userExists, bucketName, objectKey, decodedContentLength); err != nil {
-		h.writeError(w, "QuotaExceeded", err.Error(), objectKey, r)
-		return
-	}
-
-	if !h.validateBucketWritePermission(r, user, userExists, tenantID, bucketName, objectKey) {
-		logrus.WithFields(logrus.Fields{
-			"bucket":        bucketName,
-			"object":        objectKey,
-			"userID":        getUserIDOrAnonymous(user),
-			"authenticated": userExists,
-			"userTenantID": func() string {
-				if user != nil {
-					return user.TenantID
-				}
-				return ""
-			}(),
-			"bucketTenant": tenantID,
-		}).Warn("ACL permission denied for PutObject - cross-tenant access")
-		h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
-		return
-	}
-	if h.writeHeadersRefused(w, r, objectKey, r.Header, true) {
-		return
-	}
-	if !h.requireObjectLockHeaderActions(w, r, bucketName, objectKey) {
-		return
-	}
-	if !h.requireACLHeaderAllowed(w, r, bucketName, objectKey) {
-		return
-	}
-
-	_, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
-	if err != nil {
-		logrus.WithFields(logrus.Fields{
-			"bucket":   bucketName,
-			"tenantID": tenantID,
-			"error":    err,
-		}).Warn("PutObject failed: bucket does not exist")
-		h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-		return
-	}
-
 	bucketPath := h.getBucketPath(r, bucketName)
-
-	if r.Header.Get("If-None-Match") == "*" {
-		if existing, err := h.objectManager.GetObjectMetadata(r.Context(), bucketPath, objectKey); err == nil && existing != nil {
-			h.writeError(w, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold", objectKey, r)
-			return
-		}
+	if !h.mayPutObject(w, r, tenantID, bucketName, objectKey) || !h.putPreconditionsHold(w, r, bucketPath, objectKey) {
+		return
 	}
-
+	requestTags, tagErr := parseS3TaggingHeader(r.Header.Get("x-amz-tagging"))
+	if tagErr != nil {
+		h.writeError(w, "InvalidTag", tagErr.Error(), objectKey, r)
+		return
+	}
 	customerKey, ok := h.writeCustomerKey(w, r, bucketName, objectKey)
 	if !ok {
 		return
 	}
 
 	bodyReader := h.detectAndDecodeAwsChunked(r, bucketName, objectKey, contentEncoding, decodedContentLength)
-
 	bodyReader = bandwidth.ThrottleReader(r.Context(), bodyReader, h.tenantBandwidthLimiter(r.Context(), r, bucketName))
-
-	requestTags, tagErr := parseS3TaggingHeader(r.Header.Get("x-amz-tagging"))
-	if tagErr != nil {
-		h.writeError(w, "InvalidTag", tagErr.Error(), objectKey, r)
-		return
-	}
 
 	logrus.WithFields(logrus.Fields{
 		"bucket":     bucketName,
@@ -1797,7 +1650,6 @@ func (h *Handler) PutObject(w http.ResponseWriter, r *http.Request) {
 	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
 		h.applyObjectCannedACLHeader(r.Context(), bucketPath, objectKey, cannedACL)
 	}
-
 	if requestTags != nil {
 		if err := h.objectManager.SetObjectTagging(r.Context(), bucketPath, objectKey, requestTags); err != nil {
 			h.writeError(w, "InternalError", err.Error(), objectKey, r)
@@ -1809,24 +1661,64 @@ func (h *Handler) PutObject(w http.ResponseWriter, r *http.Request) {
 	setCustomerKeyHeaders(w.Header(), customerKey)
 	w.WriteHeader(http.StatusOK)
 
-	h.fireNotifications(r.Context(), bucketName, tenantID, objectKey, "s3:ObjectCreated:Put", obj.ETag, obj.Size)
+	h.ObjectsChanged(r.Context(), tenantID, bucketName, ObjectChange{Key: objectKey, Event: "s3:ObjectCreated:Put", ETag: obj.ETag, Size: obj.Size})
+}
 
-	if h.replicationManager != nil {
-		ctx := h.backgroundJobContext(r.Context())
-		if !h.runBackground("S3 realtime replication PUT", func() {
-			if err := h.replicationManager.QueueRealtimeObject(ctx, tenantID, bucketName, objectKey, "PUT"); err != nil {
-				logrus.WithError(err).WithFields(logrus.Fields{
-					"bucket": bucketName,
-					"object": objectKey,
-				}).Debug("Replication queue skipped (no matching rules or error)")
-			}
-		}) {
-			logrus.WithFields(logrus.Fields{
-				"bucket": bucketName,
-				"object": objectKey,
-			}).Debug("Replication queue skipped because server is shutting down")
-		}
+// mayPutObject reports whether a PUT may write objectKey: within its tenant's
+// quota, allowed with the headers it sends, and in a bucket that is there.
+// False when it answered the request.
+func (h *Handler) mayPutObject(w http.ResponseWriter, r *http.Request, tenantID, bucketName, objectKey string) bool {
+	user, userExists := auth.GetUserFromContext(r.Context())
+	if err := h.validateTenantQuota(r, user, userExists, bucketName, objectKey, r.Header.Get("X-Amz-Decoded-Content-Length")); err != nil {
+		h.writeError(w, "QuotaExceeded", err.Error(), objectKey, r)
+		return false
 	}
+
+	if !h.validateBucketWritePermission(r, user, userExists, tenantID, bucketName, objectKey) {
+		userTenantID := ""
+		if user != nil {
+			userTenantID = user.TenantID
+		}
+		logrus.WithFields(logrus.Fields{
+			"bucket":        bucketName,
+			"object":        objectKey,
+			"userID":        getUserIDOrAnonymous(user),
+			"authenticated": userExists,
+			"userTenantID":  userTenantID,
+			"bucketTenant":  tenantID,
+		}).Warn("ACL permission denied for PutObject - cross-tenant access")
+		h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
+		return false
+	}
+	if h.writeHeadersRefused(w, r, objectKey, r.Header, true) ||
+		!h.requireObjectLockHeaderActions(w, r, bucketName, objectKey) ||
+		!h.requireACLHeaderAllowed(w, r, bucketName, objectKey) {
+		return false
+	}
+
+	if _, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName); err != nil {
+		logrus.WithFields(logrus.Fields{
+			"bucket":   bucketName,
+			"tenantID": tenantID,
+			"error":    err,
+		}).Warn("PutObject failed: bucket does not exist")
+		h.writeBucketError(w, r, bucketName, err)
+		return false
+	}
+	return true
+}
+
+// putPreconditionsHold refuses, before its body is read, a PUT that may only
+// create an object that exists. The write decides it again under its lock.
+func (h *Handler) putPreconditionsHold(w http.ResponseWriter, r *http.Request, bucketPath, objectKey string) bool {
+	if r.Header.Get("If-None-Match") != "*" {
+		return true
+	}
+	if existing, err := h.objectManager.GetObjectMetadata(r.Context(), bucketPath, objectKey); err != nil || existing == nil {
+		return true
+	}
+	h.writeError(w, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold", objectKey, r)
+	return false
 }
 
 func (h *Handler) DeleteObject(w http.ResponseWriter, r *http.Request) {
@@ -1849,7 +1741,7 @@ func (h *Handler) DeleteObject(w http.ResponseWriter, r *http.Request) {
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 	bucketPath := h.getBucketPath(r, bucketName)
 
-	hasPermission := h.checkDeleteObjectPermission(r.Context(), user, userExists, tenantID, bucketName, bucketPath, objectKey, versionID)
+	hasPermission := h.checkDeleteObjectPermission(r.Context(), user, userExists, tenantID, bucketName, objectKey, versionID)
 	if !hasPermission {
 		logrus.WithFields(logrus.Fields{
 			"bucket":        bucketName,
@@ -1868,43 +1760,47 @@ func (h *Handler) DeleteObject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	deletedVersionWasDeleteMarker := false
-	if versionID != "" {
-		if version, found := h.findExactObjectVersion(r.Context(), bucketPath, objectKey, versionID); found {
-			deletedVersionWasDeleteMarker = isS3DeleteMarkerVersion(version)
-		}
-	}
-
-	deleteMarkerVersionID, err := h.objectManager.DeleteObject(r.Context(), bucketPath, objectKey, bypassGovernance, versionID)
+	deleted, err := h.deleteObject(r.Context(), bucketPath, objectKey, versionID, bypassGovernance)
 	if h.handleDeleteObjectErrors(w, r, err, bucketName, objectKey, versionID) {
 		return
 	}
 
-	h.setDeleteResponseHeaders(w, deleteMarkerVersionID, versionID, deletedVersionWasDeleteMarker)
+	h.setDeleteResponseHeaders(w, deleted.markerID, versionID, deleted.wasMarker)
 	w.WriteHeader(http.StatusNoContent)
 
-	eventName := "s3:ObjectRemoved:Delete"
-	if deleteMarkerVersionID != "" && versionID == "" {
-		eventName = "s3:ObjectRemoved:DeleteMarkerCreated"
-	}
-	h.fireNotifications(r.Context(), bucketName, tenantID, objectKey, eventName, "", 0)
+	h.ObjectsChanged(r.Context(), tenantID, bucketName, deleted.change())
+}
 
-	if h.replicationManager != nil {
-		ctx := h.backgroundJobContext(r.Context())
-		if !h.runBackground("S3 realtime replication DELETE", func() {
-			if err := h.replicationManager.QueueRealtimeObject(ctx, tenantID, bucketName, objectKey, "DELETE"); err != nil {
-				logrus.WithError(err).WithFields(logrus.Fields{
-					"bucket": bucketName,
-					"object": objectKey,
-				}).Debug("Replication delete queue skipped (no matching rules or error)")
-			}
-		}) {
-			logrus.WithFields(logrus.Fields{
-				"bucket": bucketName,
-				"object": objectKey,
-			}).Debug("Replication delete queue skipped because server is shutting down")
+// objectDeletion is an object deleted, or a version of it: the delete marker
+// it left, whether the version was one, and whether it was the current one.
+type objectDeletion struct {
+	key, versionID string
+	markerID       string
+	wasMarker      bool
+	wasCurrent     bool
+}
+
+// deleteObject deletes an object, or a version of it.
+func (h *Handler) deleteObject(ctx context.Context, bucketPath, objectKey, versionID string, bypassGovernance bool) (objectDeletion, error) {
+	d := objectDeletion{key: objectKey, versionID: versionID}
+	if versionID != "" {
+		if version, found := h.findExactObjectVersion(ctx, bucketPath, objectKey, versionID); found {
+			d.wasMarker, d.wasCurrent = isS3DeleteMarkerVersion(version), version.IsLatest
 		}
 	}
+	var err error
+	d.markerID, err = h.objectManager.DeleteObject(ctx, bucketPath, objectKey, bypassGovernance, versionID)
+	return d, err
+}
+
+// change is the deletion as the bucket's notifications and replication are
+// told of it.
+func (d objectDeletion) change() ObjectChange {
+	event := "s3:ObjectRemoved:Delete"
+	if d.markerID != "" && d.versionID == "" {
+		event = "s3:ObjectRemoved:DeleteMarkerCreated"
+	}
+	return ObjectChange{Key: d.key, Event: event, VersionID: d.versionID, WasCurrent: d.wasCurrent}
 }
 
 func (h *Handler) HeadObject(w http.ResponseWriter, r *http.Request) {
@@ -1917,100 +1813,56 @@ func (h *Handler) HeadObject(w http.ResponseWriter, r *http.Request) {
 		"object": objectKey,
 	}).Debug("S3 API: HeadObject")
 
-	user, userExists := auth.GetUserFromContext(r.Context())
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-	bucketPath := h.getBucketPath(r, bucketName)
-
 	if isVeeamSOSAPIObject(objectKey) {
-		if !userExists {
-			h.writeError(w, "AccessDenied", "Authentication required", objectKey, r)
-			return
-		}
-		if !h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, auth.ActionGetObject, objectARN(bucketName, objectKey)) {
-			h.writeError(w, "AccessDenied", "Access denied", objectKey, r)
-			return
-		}
-
 		logrus.WithFields(logrus.Fields{
 			"bucket": bucketName,
 			"object": objectKey,
 		}).Debug("HeadObject for VEEAM SOSAPI virtual object")
-
-		data, contentType, err := h.getSOSAPIVirtualObject(r.Context(), bucketName, tenantID, objectKey)
-		if err != nil {
-			h.writeError(w, "InternalError", err.Error(), objectKey, r)
-			return
-		}
-
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		w.Header().Set("ETag", `"sosapi-virtual-object"`)
-		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-		w.WriteHeader(http.StatusOK)
+		h.handleVeeamSOSAPIObject(w, r, objectKey)
 		return
 	}
 
 	// Verify BUCKET permissions only (object may not exist)
-	if !h.validateHeadBucketReadPermission(w, r, user, userExists, tenantID, bucketName, objectKey) {
+	user, userExists := auth.GetUserFromContext(r.Context())
+	if !h.validateBucketReadPermission(w, r, user, userExists, false, h.resolveBucketTenantID(r, bucketName), bucketName, objectKey) {
 		return
 	}
-
 	customerKey, ok := h.customerKey(w, r, objectKeyHeaders, objectKey)
 	if !ok {
 		return
 	}
-	// Try to get object metadata - may return NoSuchKey if doesn't exist
-	// If versionId is specified, use GetObject which supports version lookup
+	bucketPath := h.getBucketPath(r, bucketName)
 	versionID := r.URL.Query().Get("versionId")
-	var obj *object.Object
-	var err error
-	obj, err = h.objectManager.GetObjectMetadata(r.Context(), bucketPath, objectKey, versionID)
+	obj, err := h.objectManager.GetObjectMetadata(r.Context(), bucketPath, objectKey, versionID)
 	if err != nil {
-		if err == object.ErrObjectNotFound {
-			if h.handleVersionedObjectNotFound(w, r, bucketPath, objectKey, versionID) {
-				return
-			}
-			// Object doesn't exist - return 404 (VEEAM uses this to detect missing files)
-			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
-			return
-		}
-		if h.writeObjectNameError(w, r, objectKey, err) {
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), objectKey, r)
+		h.writeGetObjectError(w, r, bucketPath, bucketName, objectKey, versionID, err)
 		return
 	}
 	if h.writeCustomerKeyError(w, r, objectKey, object.CheckCustomerKey(obj, customerKey)) {
 		return
 	}
 	setCustomerKeyHeaders(w.Header(), customerKey)
+	h.serveObjectHead(w, r, obj, objectKey)
+}
 
-	// Handle conditional requests (If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since)
+// serveObjectHead answers a HEAD of obj: the headers a GET of the same part or
+// range, or of all of it, answers.
+func (h *Handler) serveObjectHead(w http.ResponseWriter, r *http.Request, obj *object.Object, objectKey string) {
 	if !h.validateConditionalHeaders(w, r, obj.ETag, obj.LastModified) {
 		return
 	}
-
-	partsCount := 0
-	var partStart, partEnd int64
-	if r.URL.Query().Has("partNumber") {
-		var refused bool
-		if partStart, partEnd, partsCount, refused = h.readPart(w, r, obj, objectKey); refused {
-			return
-		}
+	sent, ok := h.requestedRange(w, r, obj, objectKey)
+	if !ok {
+		return
 	}
-
-	h.setObjectHeaders(w, r, obj, partsCount > 0)
-	w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
-	if partsCount > 0 {
-		w.Header().Set("x-amz-mp-parts-count", strconv.Itoa(partsCount))
-		w.Header().Set("Content-Length", strconv.FormatInt(partEnd-partStart+1, 10))
-		if partEnd >= partStart {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", partStart, partEnd, obj.Size))
-			w.WriteHeader(http.StatusPartialContent)
-			return
-		}
+	h.setRangeHeaders(w, r, obj, sent)
+	w.Header().Set("Content-Length", strconv.FormatInt(sent.end-sent.start+1, 10))
+	status := http.StatusOK
+	if sent.partial {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", sent.start, sent.end, obj.Size))
+		status = http.StatusPartialContent
 	}
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 }
 
 // Placeholder implementations for other S3 operations
@@ -2050,11 +1902,7 @@ func (h *Handler) GetBucketVersioning(w http.ResponseWriter, r *http.Request) {
 	// Get bucket info
 	bkt, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -2117,7 +1965,11 @@ func (h *Handler) PutBucketVersioning(w http.ResponseWriter, r *http.Request) {
 	// AWS S3 does not allow suspending versioning on an Object Lock bucket.
 	if versioningConfig.Status == "Suspended" {
 		bkt, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
-		if err == nil && bkt.ObjectLock != nil && bkt.ObjectLock.ObjectLockEnabled {
+		if err != nil {
+			h.writeBucketError(w, r, bucketName, err)
+			return
+		}
+		if bkt.ObjectLock != nil && bkt.ObjectLock.ObjectLockEnabled {
 			h.writeError(w, "InvalidBucketState",
 				"Object Lock is enabled on this bucket. Versioning cannot be suspended on a bucket with Object Lock enabled.", bucketName, r)
 			return
@@ -2130,11 +1982,7 @@ func (h *Handler) PutBucketVersioning(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.bucketManager.SetVersioning(r.Context(), tenantID, bucketName, config); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -2636,71 +2484,47 @@ func expiredRequestDetails(resp *Error, r *http.Request) {
 	}
 }
 
+// errRangeNotSatisfiable is a range with no byte of its object.
+var errRangeNotSatisfiable = errors.New("range start out of bounds")
+
 // parseRangeHeader parses HTTP Range header (e.g., "bytes=0-1023" or "bytes=1024-")
 // Returns start offset, end offset (inclusive), and error
 func parseRangeHeader(rangeHeader string, objectSize int64) (int64, int64, error) {
-	// Remove "bytes=" prefix
-	if !strings.HasPrefix(rangeHeader, "bytes=") {
+	spec, ok := strings.CutPrefix(rangeHeader, "bytes=")
+	if !ok {
 		return 0, 0, fmt.Errorf("invalid range header format")
 	}
-	rangeSpec := strings.TrimPrefix(rangeHeader, "bytes=")
-
-	// Split on comma — multi-range: serve the first valid range only (widely accepted behaviour)
-	ranges := strings.Split(rangeSpec, ",")
-
-	// Parse start-end
-	parts := strings.Split(strings.TrimSpace(ranges[0]), "-")
-	if len(parts) != 2 {
+	// Of several ranges, the first is served.
+	spec, _, _ = strings.Cut(spec, ",")
+	first, last, ok := strings.Cut(strings.TrimSpace(spec), "-")
+	if !ok || (first == "" && last == "") {
 		return 0, 0, fmt.Errorf("invalid range format")
 	}
 
-	var start, end int64
-	var err error
-
-	// Handle "start-end" format
-	if parts[0] != "" && parts[1] != "" {
-		start, err = strconv.ParseInt(parts[0], 10, 64)
-		if err != nil {
-			return 0, 0, fmt.Errorf("invalid range start: %w", err)
-		}
-		end, err = strconv.ParseInt(parts[1], 10, 64)
-		if err != nil {
-			return 0, 0, fmt.Errorf("invalid range end: %w", err)
-		}
-	} else if parts[0] != "" && parts[1] == "" {
-		// Handle "start-" format (from start to end of file)
-		start, err = strconv.ParseInt(parts[0], 10, 64)
-		if err != nil {
-			return 0, 0, fmt.Errorf("invalid range start: %w", err)
-		}
-		end = objectSize - 1
-	} else if parts[0] == "" && parts[1] != "" {
-		// Handle "-suffix" format (last N bytes)
-		suffix, err := strconv.ParseInt(parts[1], 10, 64)
-		if err != nil {
-			return 0, 0, fmt.Errorf("invalid range suffix: %w", err)
-		}
-		start = objectSize - suffix
-		if start < 0 {
-			start = 0
-		}
-		end = objectSize - 1
-	} else {
-		return 0, 0, fmt.Errorf("invalid range format")
-	}
-
-	// Validate range
-	if start < 0 || start >= objectSize {
-		return 0, 0, fmt.Errorf("range start out of bounds")
-	}
-	if end >= objectSize {
-		end = objectSize - 1
-	}
-	if start > end {
+	start, end, err := rangeBounds(first, last, objectSize)
+	switch {
+	case err != nil:
+		return 0, 0, fmt.Errorf("invalid range: %w", err)
+	case start < 0 || start >= objectSize:
+		return 0, 0, errRangeNotSatisfiable
+	case start > end:
 		return 0, 0, fmt.Errorf("range start greater than end")
 	}
-
 	return start, end, nil
+}
+
+// rangeBounds are the bytes of a range from first to last: without last, to
+// the end of the object; without first, the last ones of it.
+func rangeBounds(first, last string, objectSize int64) (start, end int64, err error) {
+	if first == "" {
+		suffix, err := strconv.ParseInt(last, 10, 64)
+		return max(objectSize-suffix, 0), objectSize - 1, err
+	}
+	if start, err = strconv.ParseInt(first, 10, 64); err != nil || last == "" {
+		return start, objectSize - 1, err
+	}
+	end, err = strconv.ParseInt(last, 10, 64)
+	return start, min(end, objectSize-1), err
 }
 
 // ACL Permission Checking Helpers
@@ -2711,123 +2535,6 @@ func getUserIDOrAnonymous(user *auth.User) string {
 		return "anonymous"
 	}
 	return user.ID
-}
-
-// checkBucketACLPermission checks if a user has permission on a bucket via ACL
-// Returns true if access is allowed, false otherwise
-func (h *Handler) checkBucketACLPermission(ctx context.Context, tenantID, bucketName, userID string, permission acl.Permission) bool {
-	if h.bucketManager == nil {
-		return false
-	}
-
-	// Get bucket ACL
-	bucketACL, err := h.bucketManager.GetBucketACL(ctx, tenantID, bucketName)
-	if err != nil {
-		// If there's no ACL configured, allow access by default (no restrictions)
-		logrus.WithError(err).Debug("No bucket ACL configured, allowing access by default")
-		return true
-	}
-
-	// Type assert to *acl.ACL
-	aclData, ok := bucketACL.(*acl.ACL)
-	if !ok || aclData == nil {
-		// If ACL is invalid or nil, allow access by default
-		logrus.Debug("Invalid or nil bucket ACL, allowing access by default")
-		return true
-	}
-
-	// Get ACL manager from bucket manager
-	aclManager := h.getACLManager()
-	if aclManager == nil {
-		logrus.Warn("ACL manager not available")
-		return false
-	}
-
-	// Check if user has permission
-	hasPermission := aclManager.CheckPermission(ctx, aclData, userID, permission)
-
-	// If user doesn't have explicit permission, check if AllUsers has permission
-	// (authenticated users should inherit public permissions)
-	if !hasPermission {
-		hasPermission = aclManager.CheckPublicAccess(aclData, permission)
-	}
-
-	return hasPermission
-}
-
-// checkObjectACLPermission checks if a user has permission on an object via ACL
-// Returns true if access is allowed, false otherwise
-func (h *Handler) checkObjectACLPermission(ctx context.Context, bucketPath, objectKey, userID string, permission acl.Permission) bool {
-	if h.objectManager == nil {
-		return false
-	}
-
-	// Get object ACL (bucketPath already contains tenant prefix if needed)
-	objectACL, err := h.objectManager.GetObjectACL(ctx, bucketPath, objectKey)
-	if err != nil {
-		logrus.WithError(err).Warn("Failed to get object ACL for permission check")
-		// If object has no ACL, fall back to bucket ACL
-		// Extract bucket name from path
-		parts := strings.SplitN(bucketPath, "/", 2)
-		var tenantID, bucketName string
-		if len(parts) == 2 {
-			tenantID = parts[0]
-			bucketName = parts[1]
-		} else {
-			tenantID = ""
-			bucketName = bucketPath
-		}
-		return h.checkBucketACLPermission(ctx, tenantID, bucketName, userID, permission)
-	}
-
-	// Convert from object.ACL to acl.ACL
-	aclData := h.convertObjectACLToInternal(objectACL)
-	if aclData == nil {
-		logrus.Warn("Failed to convert object ACL")
-		// Extract bucket name from path
-		parts := strings.SplitN(bucketPath, "/", 2)
-		var tenantID, bucketName string
-		if len(parts) == 2 {
-			tenantID = parts[0]
-			bucketName = parts[1]
-		} else {
-			tenantID = ""
-			bucketName = bucketPath
-		}
-		return h.checkBucketACLPermission(ctx, tenantID, bucketName, userID, permission)
-	}
-
-	// Get ACL manager
-	aclManager := h.getACLManager()
-	if aclManager == nil {
-		logrus.Warn("ACL manager not available")
-		return false
-	}
-
-	// Check if user has permission on object ACL
-	hasPermission := aclManager.CheckPermission(ctx, aclData, userID, permission)
-
-	// If user doesn't have explicit permission, check if AllUsers has permission on object
-	if !hasPermission {
-		hasPermission = aclManager.CheckPublicAccess(aclData, permission)
-	}
-
-	// If object ACL doesn't grant permission, fall back to bucket ACL
-	// This allows objects to inherit bucket-level permissions
-	if !hasPermission {
-		parts := strings.SplitN(bucketPath, "/", 2)
-		var tenantID, bucketName string
-		if len(parts) == 2 {
-			tenantID = parts[0]
-			bucketName = parts[1]
-		} else {
-			tenantID = ""
-			bucketName = bucketPath
-		}
-		return h.checkBucketACLPermission(ctx, tenantID, bucketName, userID, permission)
-	}
-
-	return hasPermission
 }
 
 // checkPublicBucketAccess checks if a bucket allows public access via ACL
@@ -2902,60 +2609,6 @@ func (h *Handler) publicObjectRead(ctx context.Context, tenantID, bucketName, ob
 		return false
 	}
 	return aclManager.CheckPublicAccess(aclData, acl.PermissionRead)
-}
-
-// checkPublicObjectAccess checks if an object allows public access via ACL
-func (h *Handler) checkPublicObjectAccess(ctx context.Context, bucketPath, objectKey string, permission acl.Permission) bool {
-	if h.objectManager == nil {
-		return false
-	}
-	// ACLs off decide nothing, as in AWS.
-	tenantID, name, inTenant := strings.Cut(bucketPath, "/")
-	if !inTenant {
-		tenantID, name = "", bucketPath
-	}
-	if h.bucketManager != nil && bucket.ACLsDisabled(ctx, h.bucketManager, tenantID, name) {
-		return false
-	}
-
-	// Get object ACL (bucketPath already contains tenant prefix if needed)
-	objectACL, err := h.objectManager.GetObjectACL(ctx, bucketPath, objectKey)
-	if err != nil {
-		// If object has no ACL, check bucket ACL
-		// Extract bucket name from path
-		parts := strings.SplitN(bucketPath, "/", 2)
-		var tenantID, bucketName string
-		if len(parts) == 2 {
-			tenantID = parts[0]
-			bucketName = parts[1]
-		} else {
-			tenantID = ""
-			bucketName = bucketPath
-		}
-		return h.checkPublicBucketAccess(ctx, tenantID, bucketName, permission)
-	}
-
-	aclData := h.convertObjectACLToInternal(objectACL)
-	if aclData == nil {
-		// Extract bucket name from path
-		parts := strings.SplitN(bucketPath, "/", 2)
-		var tenantID, bucketName string
-		if len(parts) == 2 {
-			tenantID = parts[0]
-			bucketName = parts[1]
-		} else {
-			tenantID = ""
-			bucketName = bucketPath
-		}
-		return h.checkPublicBucketAccess(ctx, tenantID, bucketName, permission)
-	}
-
-	aclManager := h.getACLManager()
-	if aclManager == nil {
-		return false
-	}
-
-	return aclManager.CheckPublicAccess(aclData, permission)
 }
 
 // getACLManager extracts the ACL manager from bucket manager
@@ -3044,7 +2697,9 @@ func (h *Handler) handleVeeamSOSAPIObject(w http.ResponseWriter, r *http.Request
 	w.Header().Set("ETag", `"sosapi-virtual-object"`)
 	w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
 	w.WriteHeader(http.StatusOK)
-	w.Write(data) //nolint:gosec // G705: XML the server generates
+	if r.Method != http.MethodHead {
+		w.Write(data) //nolint:gosec // G705: XML the server generates
+	}
 	return true
 }
 
@@ -3185,7 +2840,7 @@ func (h *Handler) sendFullResponse(ctx context.Context, w http.ResponseWriter, r
 // ========== DeleteObject Helper Functions (Refactoring for Complexity Reduction) ==========
 
 // checkDeleteObjectPermission checks if user/anonymous has permission to delete object
-func (h *Handler) checkDeleteObjectPermission(ctx context.Context, user *auth.User, userExists bool, tenantID, bucketName, bucketPath, objectKey, versionID string) bool {
+func (h *Handler) checkDeleteObjectPermission(ctx context.Context, user *auth.User, userExists bool, tenantID, bucketName, objectKey, versionID string) bool {
 	hasPermission := false
 
 	action := auth.ActionDeleteObject
@@ -3197,13 +2852,10 @@ func (h *Handler) checkDeleteObjectPermission(ctx context.Context, user *auth.Us
 			objectARN(bucketName, objectKey))
 	} else {
 		hasPermission = h.anonymousAllowed(ctx, tenantID, action, objectARN(bucketName, objectKey), func() bool {
-			// A public WRITE grant deletes an object, not one of its versions:
-			// that is the owner's, or a bucket policy's to give, as in AWS S3.
-			if versionID != "" {
-				return false
-			}
-			return h.checkPublicObjectAccess(ctx, bucketPath, objectKey, acl.PermissionWrite) ||
-				h.checkPublicBucketAccess(ctx, tenantID, bucketName, acl.PermissionWrite)
+			// The bucket's public WRITE grant deletes an object, not one of its
+			// versions: that is the owner's, or a bucket policy's to give, as in
+			// AWS S3. The object's own ACL decides no delete.
+			return versionID == "" && h.checkPublicBucketAccess(ctx, tenantID, bucketName, acl.PermissionWrite)
 		})
 	}
 
@@ -3258,19 +2910,8 @@ func (h *Handler) handleDeleteObjectErrors(w http.ResponseWriter, r *http.Reques
 		return true
 	}
 
-	// Check if it's a retention error with detailed information
-	if retErr, ok := err.(*object.RetentionError); ok {
-		h.writeError(w, "AccessDenied", retErr.Error(), objectKey, r)
-		return true
-	}
-
-	// Check for other Object Lock errors
-	if err == object.ErrObjectUnderLegalHold {
-		h.writeError(w, "AccessDenied", "Object is under legal hold and cannot be deleted", objectKey, r)
-		return true
-	}
-
-	h.writeError(w, "InternalError", err.Error(), objectKey, r)
+	code, message := deleteRefusal(err)
+	h.writeError(w, code, message, objectKey, r)
 	return true
 }
 
@@ -3395,6 +3036,7 @@ func (h *Handler) resolveBucketPath(r *http.Request, bucketName, shareTenantID s
 }
 
 // validateBucketReadPermission validates bucket-level read permissions for GetObject
+// and HeadObject. ACLs and public access decide only anonymous requests.
 func (h *Handler) validateBucketReadPermission(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -3429,10 +3071,14 @@ func (h *Handler) validateBucketReadPermission(
 		return true
 	}
 
+	denied := "Public access denied - object not publicly readable"
+	if r.Method == http.MethodHead {
+		denied = "Public access denied for HeadObject - object not publicly readable"
+	}
 	logrus.WithFields(logrus.Fields{
 		"bucket": bucketName,
 		"object": objectKey,
-	}).Warn("Public access denied - object not publicly readable")
+	}).Warn(denied)
 	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
 	return false
 }
@@ -3794,34 +3440,9 @@ func (h *Handler) applyObjectCannedACLHeader(ctx context.Context, bucketPath, ob
 		return
 	}
 
-	ownerID, ownerDisplayName := "maxiofs", "MaxIOFS"
-	if user, ok := auth.GetUserFromContext(ctx); ok && user != nil {
-		ownerID = user.ID
-		ownerDisplayName = user.Username
-	}
-
-	grants := acl.GetCannedACLGrants(cannedACL, ownerID, ownerDisplayName)
-	if grants == nil {
+	aclData := cannedObjectACL(ctx, cannedACL)
+	if aclData == nil {
 		return
-	}
-
-	objectGrants := make([]object.Grant, len(grants))
-	for i, g := range grants {
-		objectGrants[i] = object.Grant{
-			Grantee: object.Grantee{
-				Type:         string(g.Grantee.Type),
-				ID:           g.Grantee.ID,
-				DisplayName:  g.Grantee.DisplayName,
-				EmailAddress: g.Grantee.EmailAddress,
-				URI:          g.Grantee.URI,
-			},
-			Permission: string(g.Permission),
-		}
-	}
-
-	aclData := &object.ACL{
-		Owner:  object.Owner{ID: ownerID, DisplayName: ownerDisplayName},
-		Grants: objectGrants,
 	}
 
 	if err := h.objectManager.SetObjectACL(ctx, bucketPath, objectKey, aclData); err != nil {
@@ -3850,47 +3471,6 @@ func (h *Handler) setPutObjectResponseHeaders(w http.ResponseWriter, obj *object
 	if obj.SSEAlgorithm != "" {
 		w.Header().Set("x-amz-server-side-encryption", obj.SSEAlgorithm)
 	}
-}
-
-// validateHeadBucketReadPermission checks if user has READ permission on bucket (not object)
-// Similar to validateBucketReadPermission but without presigned URL or share support
-func (h *Handler) validateHeadBucketReadPermission(
-	w http.ResponseWriter,
-	r *http.Request,
-	user *auth.User,
-	userExists bool,
-	tenantID string,
-	bucketName string,
-	objectKey string,
-) bool {
-	if !userExists {
-		if h.anonymousAllowed(r.Context(), tenantID, readObjectAction(r), objectARN(bucketName, objectKey), func() bool {
-			return h.publicObjectRead(r.Context(), tenantID, bucketName, objectKey, r.URL.Query().Get("versionId"))
-		}) {
-			return true
-		}
-
-		logrus.WithFields(logrus.Fields{
-			"bucket": bucketName,
-			"object": objectKey,
-		}).Warn("Public access denied for HeadObject - object not publicly readable")
-		h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
-		return false
-	}
-
-	action := auth.ActionGetObject
-	if r.URL.Query().Get("versionId") != "" {
-		action = auth.ActionGetObjectVersion
-	}
-
-	if h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, action, objectARN(bucketName, objectKey)) {
-		return true
-	}
-
-	// No ACL cascade for an authenticated caller — see validateBucketReadPermission.
-	// ACLs and public access decide anonymous requests, in the branch above.
-	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
-	return false
 }
 
 // parseObjectLockConfigXML reads and parses Object Lock configuration XML from request body
@@ -4075,15 +3655,10 @@ func (h *Handler) requireBucketS3Action(w http.ResponseWriter, r *http.Request, 
 // as AWS answers a request about any of its subresources.
 func (h *Handler) requireBucketExists(w http.ResponseWriter, r *http.Request, bucketName string) bool {
 	_, err := h.bucketManager.GetBucketInfo(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName)
-	switch {
-	case err == nil:
-		return true
-	case errors.Is(err, bucket.ErrBucketNotFound):
-		h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-	default:
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+	if err != nil {
+		h.writeBucketError(w, r, bucketName, err)
 	}
-	return false
+	return err == nil
 }
 
 // objectLockHeaders are the Object Lock headers a write can carry.

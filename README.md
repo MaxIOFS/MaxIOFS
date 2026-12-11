@@ -385,7 +385,7 @@ Reads are bound by CPU, not the disk: a physical server or faster cores raise th
 ## Testing
 
 ```bash
-go test ./...                          # 3,200+ backend tests (590+ files)
+go test ./...                          # 5,400+ backend tests (600 files)
 cd web/frontend && npm run test        # 188 frontend tests
 ```
 

@@ -3,9 +3,8 @@ package s3compat
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/maxiofs/maxiofs/internal/bucket"
+	"github.com/maxiofs/maxiofs/internal/object"
 	"github.com/maxiofs/maxiofs/internal/ssrf"
 	"github.com/sirupsen/logrus"
 )
@@ -73,20 +73,139 @@ type s3EventPayload struct {
 	Records []s3EventRecord `json:"Records"`
 }
 
-// fireNotifications looks up the bucket's notification config and dispatches matching
-// events to configured webhook endpoints. The dispatch is non-blocking (goroutine).
-func (h *Handler) fireNotifications(ctx context.Context, bucketName, tenantID, objectKey, eventName, etag string, size int64) {
+// ObjectChange is an object of a bucket written or deleted.
+type ObjectChange struct {
+	Key   string
+	Event string // As S3 names it: s3:ObjectCreated:Put, s3:ObjectRemoved:Delete...
+	ETag  string
+	Size  int64
+
+	// Of a version deleted, and whether it was the object's current one.
+	VersionID  string
+	WasCurrent bool
+}
+
+// ObjectsChanged tells of objects of a bucket written or deleted: its
+// notifications, and its replication in real time.
+func (h *Handler) ObjectsChanged(ctx context.Context, tenantID, bucketName string, changes ...ObjectChange) {
+	if len(changes) == 0 {
+		return
+	}
+	h.fireNotifications(ctx, tenantID, bucketName, changes)
+	h.replicateChanges(ctx, tenantID, bucketName, changes)
+}
+
+// replicateChanges queues changes for the rules that replicate in real time.
+func (h *Handler) replicateChanges(ctx context.Context, tenantID, bucketName string, changes []ObjectChange) {
+	if h.replicationManager == nil {
+		return
+	}
+	jobCtx := h.backgroundJobContext(ctx)
+	if h.runBackground("S3 realtime replication", func() {
+		for _, c := range changes {
+			h.replicateChange(jobCtx, tenantID, bucketName, c)
+		}
+	}) {
+		return
+	}
+	for _, c := range changes {
+		logrus.WithFields(logrus.Fields{
+			"bucket": bucketName,
+			"object": c.Key,
+		}).Debug(c.queueName() + " queue skipped because server is shutting down")
+	}
+}
+
+// queueName is how the log names the queue of a change.
+func (c ObjectChange) queueName() string {
+	if c.created() {
+		return "Replication"
+	}
+	return "Replication delete"
+}
+
+func (c ObjectChange) created() bool {
+	return strings.HasPrefix(c.Event, "s3:ObjectCreated:")
+}
+
+func (h *Handler) replicateChange(ctx context.Context, tenantID, bucketName string, c ObjectChange) {
+	action := h.replicatedAction(ctx, tenantID, bucketName, c)
+	if action == "" {
+		return
+	}
+	if err := h.replicationManager.QueueRealtimeObject(ctx, tenantID, bucketName, c.Key, action); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"bucket": bucketName,
+			"object": c.Key,
+		}).Debug(c.queueName() + " queue skipped (no matching rules or error)")
+	}
+}
+
+// replicatedAction is what a replica does with a change, "" for nothing. A
+// version deleted deletes the replica's object only when none is left to read;
+// when it was the current one, the replica takes the one that is now.
+func (h *Handler) replicatedAction(ctx context.Context, tenantID, bucketName string, c ObjectChange) string {
+	if c.created() {
+		return "PUT"
+	}
+	if c.VersionID == "" {
+		return "DELETE"
+	}
+	bucketPath := bucketName
+	if tenantID != "" {
+		bucketPath = tenantID + "/" + bucketName
+	}
+	_, err := h.objectManager.GetObjectMetadata(ctx, bucketPath, c.Key)
+	switch {
+	case errors.Is(err, object.ErrObjectNotFound):
+		return "DELETE"
+	case err == nil && c.WasCurrent:
+		return "PUT"
+	}
+	return ""
+}
+
+// fireNotifications sends each change to the webhooks the bucket's
+// notifications name for it, without waiting for them.
+func (h *Handler) fireNotifications(ctx context.Context, tenantID, bucketName string, changes []ObjectChange) {
 	cfg, err := h.bucketManager.GetNotification(ctx, tenantID, bucketName)
 	if err != nil || cfg == nil {
 		return
 	}
+	targets := cfg.Targets()
+	if len(targets) == 0 {
+		return
+	}
+	client := h.notifHTTPClient
+	if client == nil {
+		client = notifSSRFBlockingClient()
+	}
+	for _, c := range changes {
+		record := eventRecord(bucketName, c)
+		for _, target := range targets {
+			if target.Disabled || target.Endpoint == "" || !eventMatches(c.Event, target.Events) || !keyMatches(c.Key, target.Filter) {
+				continue
+			}
+			// The event names the configuration it is sent for, as in AWS.
+			record.S3.ConfigurationID = target.ID
+			payloadJSON, err := json.Marshal(s3EventPayload{Records: []s3EventRecord{record}})
+			if err != nil {
+				logrus.WithError(err).Error("notifications: failed to marshal event payload")
+				return
+			}
+			go deliverNotification(client, target.Endpoint, payloadJSON, target.Headers)
+		}
+	}
+}
 
-	record := s3EventRecord{
+// eventRecord is the event of a change, as AWS writes it.
+func eventRecord(bucketName string, c ObjectChange) s3EventRecord {
+	return s3EventRecord{
 		EventVersion: "2.1",
 		EventSource:  "aws:s3",
 		AWSRegion:    "us-east-1",
 		EventTime:    time.Now().UTC().Format(time.RFC3339Nano),
-		EventName:    eventName,
+		EventName:    c.Event,
 		S3: s3EventS3Detail{
 			S3SchemaVersion: "1.0",
 			Bucket: s3EventBucket{
@@ -94,30 +213,12 @@ func (h *Handler) fireNotifications(ctx context.Context, bucketName, tenantID, o
 				ARN:  "arn:aws:s3:::" + bucketName,
 			},
 			Object: s3EventObject{
-				Key:       objectKey,
-				Size:      size,
-				ETag:      etag,
-				Sequencer: randomSequencer(),
+				Key:       c.Key,
+				Size:      c.Size,
+				ETag:      c.ETag,
+				Sequencer: generateRequestID(),
 			},
 		},
-	}
-
-	client := h.notifHTTPClient
-	if client == nil {
-		client = notifSSRFBlockingClient()
-	}
-	for _, target := range cfg.Targets() {
-		if target.Disabled || target.Endpoint == "" || !eventMatches(eventName, target.Events) || !keyMatches(objectKey, target.Filter) {
-			continue
-		}
-		// The event names the configuration it is sent for, as in AWS.
-		record.S3.ConfigurationID = target.ID
-		payloadJSON, err := json.Marshal(s3EventPayload{Records: []s3EventRecord{record}})
-		if err != nil {
-			logrus.WithError(err).Error("notifications: failed to marshal event payload")
-			return
-		}
-		go deliverNotification(client, target.Endpoint, payloadJSON, target.Headers)
 	}
 }
 
@@ -193,11 +294,4 @@ func postNotification(client *http.Client, endpoint string, payload []byte, head
 		return fmt.Errorf("webhook answered %d", resp.StatusCode)
 	}
 	return nil
-}
-
-// randomSequencer generates a random hex sequencer value (matches S3 format).
-func randomSequencer() string {
-	b := make([]byte, 8)
-	rand.Read(b) //nolint:errcheck
-	return strings.ToUpper(hex.EncodeToString(b))
 }

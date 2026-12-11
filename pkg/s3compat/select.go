@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/auth"
@@ -382,82 +383,95 @@ func (g *recordGuard) recordRead(offset int64) error {
 	return nil
 }
 
+// selectComma is the character a CSV's fields are divided by.
+func selectComma(delimiter string) rune {
+	for _, r := range delimiter {
+		return r
+	}
+	return ','
+}
+
+// csvRecords reads the records of a CSV, none longer than one may be.
+type csvRecords struct {
+	*csv.Reader
+	guard *recordGuard
+}
+
+func newCSVRecords(r io.Reader, delimiter string) csvRecords {
+	guard := &recordGuard{r: r}
+	cr := csv.NewReader(guard)
+	cr.Comma = selectComma(delimiter)
+	cr.LazyQuotes = true
+	// Trimmed, the space of an empty field divided by spaces is taken for it.
+	cr.TrimLeadingSpace = !unicode.IsSpace(cr.Comma)
+	cr.FieldsPerRecord = -1
+	cr.ReuseRecord = true // the record is copied into the insert before the next read
+	return csvRecords{cr, guard}
+}
+
+// next is the next record, io.EOF after the last.
+func (c csvRecords) next() ([]string, error) {
+	record, err := c.Read()
+	if err == nil {
+		err = c.guard.recordRead(c.InputOffset())
+	}
+	if err != nil && err != io.EOF {
+		err = fmt.Errorf("parsing CSV: %w", err)
+	}
+	return record, err
+}
+
+// csvColumns are the columns of a CSV: named by its first record, when it is
+// a header to use, or by their place. A name it repeats is of the first, as
+// SQLite compares names.
+func csvColumns(first []string, header string) []string {
+	cols := make([]string, len(first))
+	seen := map[string]bool{}
+	for i := range cols {
+		cols[i] = fmt.Sprintf("_%d", i+1)
+		if name := strings.ToLower(first[i]); header == "USE" && !seen[name] {
+			seen[name], cols[i] = true, strings.Clone(first[i])
+		}
+	}
+	return cols
+}
+
 // loadCSV reads CSV data from r into the s3object SQLite table.
 // Returns column names and total bytes read.
 func loadCSV(db *sql.DB, r io.Reader, cfg *selectCSVIn) (cols []string, scanned int64, err error) {
-	counter := &recordGuard{r: r}
-	cr := csv.NewReader(counter)
-	cr.LazyQuotes = true
-	cr.TrimLeadingSpace = true
-	cr.FieldsPerRecord = -1
-	cr.ReuseRecord = true // the record is copied into the insert before the next read
-
-	if cfg != nil && cfg.FieldDelimiter != "" {
-		cr.Comma = rune(cfg.FieldDelimiter[0])
+	if cfg == nil {
+		cfg = &selectCSVIn{}
 	}
-
-	headerInfo := "NONE"
-	if cfg != nil && cfg.FileHeaderInfo != "" {
-		headerInfo = strings.ToUpper(cfg.FileHeaderInfo)
-	}
-
+	header := strings.ToUpper(cfg.FileHeaderInfo)
+	records := newCSVRecords(r, cfg.FieldDelimiter)
+	defer func() { scanned = records.guard.n }()
 	writer := newRowWriter(db)
 	defer writer.rollback()
 
-	first, err := cr.Read()
+	record, err := records.next()
 	if err == io.EOF {
-		return nil, counter.n, nil
-	}
-	if err == nil {
-		err = counter.recordRead(cr.InputOffset())
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, counter.n, fmt.Errorf("parsing CSV: %w", err)
+		return nil, 0, err
 	}
-
-	switch headerInfo {
-	case "USE":
-		cols = append([]string(nil), first...)
-	default: // IGNORE and NONE both use positional names
-		cols = make([]string, len(first))
-		for i := range cols {
-			cols[i] = fmt.Sprintf("_%d", i+1)
-		}
-	}
-	if len(cols) == 0 {
-		return nil, counter.n, nil
-	}
+	cols = csvColumns(record, header)
 	if err := writer.ensureColumns(cols); err != nil {
-		return nil, counter.n, err
+		return nil, 0, err
 	}
-
-	// NONE keeps the first record as data; USE and IGNORE consume it as a header.
-	if headerInfo != "USE" && headerInfo != "IGNORE" {
-		if err := writer.writeValues(first); err != nil {
-			return nil, counter.n, err
-		}
+	// The first record is data unless it is a header, used or not.
+	if header == "USE" || header == "IGNORE" {
+		record, err = records.next()
 	}
-
-	for {
-		record, readErr := cr.Read()
-		if readErr == io.EOF {
-			break
-		}
-		if readErr == nil {
-			readErr = counter.recordRead(cr.InputOffset())
-		}
-		if readErr != nil {
-			return nil, counter.n, fmt.Errorf("parsing CSV: %w", readErr)
-		}
+	for ; err == nil; record, err = records.next() {
 		if err := writer.writeValues(record); err != nil {
-			return nil, counter.n, err
+			return nil, 0, err
 		}
 	}
-
-	if err := writer.commit(); err != nil {
-		return nil, counter.n, err
+	if err != io.EOF {
+		return nil, 0, err
 	}
-	return cols, counter.n, nil
+	return cols, 0, writer.commit()
 }
 
 // loadJSONLines reads newline-delimited JSON objects from r into s3object.
@@ -548,126 +562,149 @@ func selectOnly(action sqlite.AuthorizerActionCode, _, _, _, _ string) sqlite.Au
 // streamSelectResults executes the SQL expression, writes Records events to w,
 // and returns the total bytes returned. The query stops with ctx.
 func streamSelectResults(ctx context.Context, w io.Writer, db *sql.DB, expr string, out selectOutputSerial, flusher http.Flusher) (int64, error) {
-	query := reS3Object.ReplaceAllString(expr, "s3object")
-
-	conn, err := db.Conn(ctx)
+	conn, err := selectOnlyConn(ctx, db)
 	if err != nil {
 		return 0, err
 	}
 	defer conn.Close() //nolint:errcheck
-	if err := conn.Raw(func(driverConn any) error {
+	sqlRows, err := conn.QueryContext(ctx, reS3Object.ReplaceAllString(expr, "s3object"))
+	if err != nil {
+		return 0, fmt.Errorf("query error: %w", err)
+	}
+	defer sqlRows.Close()
+	cols, err := sqlRows.Columns()
+	if err != nil {
+		return 0, err
+	}
+
+	records := newSelectRecords(w, flusher, cols, out)
+	vals := make([]interface{}, len(cols))
+	ptrs := make([]interface{}, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for sqlRows.Next() {
+		if err := sqlRows.Scan(ptrs...); err != nil {
+			return records.sent, err
+		}
+		if err := records.write(vals); err != nil {
+			return records.sent, err
+		}
+	}
+	if err := sqlRows.Err(); err != nil {
+		return records.sent, err
+	}
+	err = records.flush()
+	return records.sent, err
+}
+
+// selectOnlyConn is a connection to db that runs nothing but a SELECT.
+func selectOnlyConn(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = conn.Raw(func(driverConn any) error {
 		registerer, ok := driverConn.(sqlite.AuthorizerRegisterer)
 		if !ok {
 			return fmt.Errorf("the query engine cannot be limited to SELECT")
 		}
 		return registerer.RegisterAuthorizer(selectOnly)
-	}); err != nil {
-		return 0, err
-	}
-
-	sqlRows, err := conn.QueryContext(ctx, query)
+	})
 	if err != nil {
-		return 0, fmt.Errorf("query error: %w", err)
+		conn.Close() //nolint:errcheck
+		return nil, err
 	}
-	defer sqlRows.Close()
+	return conn, nil
+}
 
-	resCols, err := sqlRows.Columns()
-	if err != nil {
-		return 0, err
-	}
+// selectBatchRows is how many records of an answer go in one event.
+const selectBatchRows = 1000
 
-	useJSON := out.JSON != nil
+// selectRecords writes the records of an answer, as CSV or JSON, in Records
+// events.
+type selectRecords struct {
+	w       io.Writer
+	flusher http.Flusher
+	cols    []string
+	csv     *csv.Writer // nil when the answer is JSON
+	buf     bytes.Buffer
+	rows    int
+	sent    int64
+}
 
-	// Set up CSV writer once, writing into a shared record buffer.
-	var recBuf bytes.Buffer
-	var csvWriter *csv.Writer
-	if !useJSON {
-		csvWriter = csv.NewWriter(&recBuf)
-		if out.CSV != nil && out.CSV.FieldDelimiter != "" {
-			csvWriter.Comma = rune(out.CSV.FieldDelimiter[0])
+func newSelectRecords(w io.Writer, flusher http.Flusher, cols []string, out selectOutputSerial) *selectRecords {
+	s := &selectRecords{w: w, flusher: flusher, cols: cols}
+	if out.JSON == nil {
+		s.csv = csv.NewWriter(&s.buf)
+		if out.CSV != nil {
+			s.csv.Comma = selectComma(out.CSV.FieldDelimiter)
 		}
 	}
+	return s
+}
 
-	var totalReturned int64
-	rowCount := 0
-	const batchRows = 1000
-
-	vals := make([]interface{}, len(resCols))
-	ptrs := make([]interface{}, len(resCols))
-	for i := range vals {
-		ptrs[i] = &vals[i]
+// write adds a record of values, one per column.
+func (s *selectRecords) write(values []any) error {
+	texts := make([]string, len(values))
+	for i, v := range values {
+		texts[i] = selectText(v)
 	}
-
-	flush := func() error {
-		if recBuf.Len() == 0 {
-			return nil
-		}
-		data := recBuf.Bytes()
-		totalReturned += int64(len(data))
-		if err := writeRecordsEvent(w, data); err != nil {
+	if s.csv == nil {
+		s.writeJSON(values, texts)
+	} else {
+		if err := s.csv.Write(texts); err != nil {
 			return err
 		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		recBuf.Reset()
+		s.csv.Flush()
+	}
+	if s.rows++; s.rows < selectBatchRows {
 		return nil
 	}
+	return s.flush()
+}
 
-	for sqlRows.Next() {
-		if err := sqlRows.Scan(ptrs...); err != nil {
-			return totalReturned, err
+// writeJSON adds a JSON record, its fields in the order of the columns.
+func (s *selectRecords) writeJSON(values []any, texts []string) {
+	s.buf.WriteByte('{')
+	for i, col := range s.cols {
+		if i > 0 {
+			s.buf.WriteByte(',')
 		}
-
-		// Convert scanned values to strings.
-		strs := make([]string, len(resCols))
-		for i, v := range vals {
-			switch vv := v.(type) {
-			case nil:
-				strs[i] = ""
-			case []byte:
-				strs[i] = string(vv)
-			default:
-				strs[i] = fmt.Sprintf("%v", vv)
-			}
-		}
-
-		if useJSON {
-			// Write JSON object preserving SELECT column order.
-			var sb strings.Builder
-			sb.WriteByte('{')
-			for i, col := range resCols {
-				if i > 0 {
-					sb.WriteByte(',')
-				}
-				keyJSON, _ := json.Marshal(col)
-				valJSON := jsonOutputValue(vals[i], strs[i])
-				sb.Write(keyJSON)
-				sb.WriteByte(':')
-				sb.Write(valJSON)
-			}
-			sb.WriteByte('}')
-			recBuf.WriteString(sb.String())
-			recBuf.WriteByte('\n')
-		} else {
-			_ = csvWriter.Write(strs)
-			csvWriter.Flush()
-		}
-
-		rowCount++
-		if rowCount >= batchRows {
-			if err := flush(); err != nil {
-				return totalReturned, err
-			}
-			rowCount = 0
-		}
+		key, _ := json.Marshal(col)
+		s.buf.Write(key)
+		s.buf.WriteByte(':')
+		s.buf.Write(jsonOutputValue(values[i], texts[i]))
 	}
+	s.buf.WriteString("}\n")
+}
 
-	if err := sqlRows.Err(); err != nil {
-		return totalReturned, err
+// flush sends the records written since the last event.
+func (s *selectRecords) flush() error {
+	if s.buf.Len() == 0 {
+		return nil
 	}
+	s.sent += int64(s.buf.Len())
+	if err := writeRecordsEvent(s.w, s.buf.Bytes()); err != nil {
+		return err
+	}
+	if s.flusher != nil {
+		s.flusher.Flush()
+	}
+	s.buf.Reset()
+	s.rows = 0
+	return nil
+}
 
-	return totalReturned, flush()
+// selectText is a value of an answer as text.
+func selectText(v any) string {
+	switch vv := v.(type) {
+	case nil:
+		return ""
+	case []byte:
+		return string(vv)
+	}
+	return fmt.Sprintf("%v", v)
 }
 
 // SelectObjectContent handles POST /{bucket}/{object}?select&select-type=2.

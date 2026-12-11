@@ -26,7 +26,7 @@ func TestIAMReadPolicyDoesNotAuthorizeWriteOrDelete(t *testing.T) {
 		t.Fatal("read-only IAM policy authorized PutObject")
 	}
 
-	if handler.checkDeleteObjectPermission(ctx, user, true, "tenant-1", "photos", "tenant-1/photos", "private/object.txt", "") {
+	if handler.checkDeleteObjectPermission(ctx, user, true, "tenant-1", "photos", "private/object.txt", "") {
 		t.Fatal("read-only IAM policy authorized DeleteObject")
 	}
 
@@ -35,12 +35,12 @@ func TestIAMReadPolicyDoesNotAuthorizeWriteOrDelete(t *testing.T) {
 	}
 
 	headReq := httptest.NewRequest("HEAD", "/photos/private/object.txt", nil).WithContext(ctx)
-	if !handler.validateHeadBucketReadPermission(httptest.NewRecorder(), headReq, user, true, "tenant-1", "photos", "private/object.txt") {
+	if !handler.validateBucketReadPermission(httptest.NewRecorder(), headReq, user, true, false, "tenant-1", "photos", "private/object.txt") {
 		t.Fatal("read-only IAM policy should authorize HeadObject")
 	}
 
 	headVersionReq := httptest.NewRequest("HEAD", "/photos/private/object.txt?versionId=v1", nil).WithContext(ctx)
-	if handler.validateHeadBucketReadPermission(httptest.NewRecorder(), headVersionReq, user, true, "tenant-1", "photos", "private/object.txt") {
+	if handler.validateBucketReadPermission(httptest.NewRecorder(), headVersionReq, user, true, false, "tenant-1", "photos", "private/object.txt") {
 		t.Fatal("GetObject permission authorized HeadObject with versionId")
 	}
 }

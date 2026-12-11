@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- A request without credentials no longer deletes an object because the object's own ACL grants WRITE to everyone, not even with Block Public Access on: only the bucket's policy and ACL decide it, as in AWS.
+- The versioning of a bucket with Object Lock can no longer be suspended while the bucket's configuration cannot be read.
+
+### Fixed
+- Realtime replication sends every write and delete: multipart uploads, copies, form uploads, batch deletes and what the console does were left out.
+- Deleting an old version of an object no longer deletes the object at the destination of a realtime replication rule.
+- Form uploads, batch deletes and what the console writes and deletes send the bucket's notifications.
+- `HEAD` of an object honours `Range`, as `GET` does.
+- A bucket's static website or inventory configuration that could not be deleted is answered `500`, not as deleted or missing.
+- A bucket that cannot be read is answered `500`, not `NoSuchBucket`, and one whose access logs cannot be read is not shown without them.
+- `PutBucketLogging` without a target bucket is refused instead of turning the access logs off.
+- A retention without a valid mode or date, and a batch delete with no keys or more than 1,000, are refused with `MalformedXML`, as in AWS; a batch delete says which of the versions it deleted were delete markers.
+- S3 Select reads a CSV divided by tabs or spaces with empty fields, one that repeats a column name, and delimiters of more than one byte.
+
 ## [1.12.0] - 2026-12-11
 
 ### Before upgrading

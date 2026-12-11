@@ -1,6 +1,7 @@
 package s3compat
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/maxiofs/maxiofs/internal/acl"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bucket"
+	"github.com/maxiofs/maxiofs/internal/object"
 	"github.com/sirupsen/logrus"
 )
 
@@ -129,39 +131,39 @@ func (h *Handler) PutBucketPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.bucketManager.SetBucketPolicy(r.Context(), tenantID, bucketName, policyDoc); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// deleteBucketSetting removes a setting of a bucket with remove, for a caller
+// allowed to do action on it.
+func (h *Handler) deleteBucketSetting(w http.ResponseWriter, r *http.Request, action string, remove func(ctx context.Context, tenantID, bucketName string) error) {
+	bucketName := mux.Vars(r)["bucket"]
+	if !h.requireBucketS3Action(w, r, bucketName, action) {
+		return
+	}
+	if err := remove(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName); err != nil {
+		h.writeBucketError(w, r, bucketName, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// allowedBucket is the bucket of r, when it exists and the caller may do
+// action on it. Otherwise it answers the request.
+func (h *Handler) allowedBucket(w http.ResponseWriter, r *http.Request, action string) (string, bool) {
+	io.Copy(io.Discard, r.Body) //nolint:errcheck
+	bucketName := mux.Vars(r)["bucket"]
+	return bucketName, h.requireBucketS3Action(w, r, bucketName, action) && h.requireBucketExists(w, r, bucketName)
+}
+
 // DeleteBucketPolicy removes the bucket policy
 func (h *Handler) DeleteBucketPolicy(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	logrus.WithField("bucket", bucketName).Debug("S3 API: DeleteBucketPolicy")
-
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketPolicy) {
-		return
-	}
-
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-	if err := h.bucketManager.DeleteBucketPolicy(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	logrus.WithField("bucket", mux.Vars(r)["bucket"]).Debug("S3 API: DeleteBucketPolicy")
+	h.deleteBucketSetting(w, r, auth.ActionDeleteBucketPolicy, h.bucketManager.DeleteBucketPolicy)
 }
 
 // GetBucketLifecycle retrieves the bucket lifecycle configuration
@@ -231,11 +233,7 @@ func (h *Handler) PutBucketLifecycle(w http.ResponseWriter, r *http.Request) {
 	// Set the lifecycle configuration
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 	if err := h.bucketManager.SetLifecycle(r.Context(), tenantID, bucketName, lifecycleConfig); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -244,26 +242,8 @@ func (h *Handler) PutBucketLifecycle(w http.ResponseWriter, r *http.Request) {
 
 // DeleteBucketLifecycle removes the bucket lifecycle configuration
 func (h *Handler) DeleteBucketLifecycle(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	logrus.WithField("bucket", bucketName).Debug("S3 API: DeleteBucketLifecycle")
-
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketLifecycle) {
-		return
-	}
-
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-	if err := h.bucketManager.DeleteLifecycle(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	logrus.WithField("bucket", mux.Vars(r)["bucket"]).Debug("S3 API: DeleteBucketLifecycle")
+	h.deleteBucketSetting(w, r, auth.ActionDeleteBucketLifecycle, h.bucketManager.DeleteLifecycle)
 }
 
 // GetBucketCORS retrieves the bucket CORS configuration
@@ -326,11 +306,7 @@ func (h *Handler) PutBucketCORS(w http.ResponseWriter, r *http.Request) {
 	// Set the CORS configuration
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 	if err := h.bucketManager.SetCORS(r.Context(), tenantID, bucketName, corsConfig); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -339,26 +315,8 @@ func (h *Handler) PutBucketCORS(w http.ResponseWriter, r *http.Request) {
 
 // DeleteBucketCORS removes the bucket CORS configuration
 func (h *Handler) DeleteBucketCORS(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	logrus.WithField("bucket", bucketName).Debug("S3 API: DeleteBucketCORS")
-
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketCORS) {
-		return
-	}
-
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-	if err := h.bucketManager.DeleteCORS(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	logrus.WithField("bucket", mux.Vars(r)["bucket"]).Debug("S3 API: DeleteBucketCORS")
+	h.deleteBucketSetting(w, r, auth.ActionDeleteBucketCORS, h.bucketManager.DeleteCORS)
 }
 
 // GetBucketTagging retrieves the bucket tags
@@ -374,11 +332,7 @@ func (h *Handler) GetBucketTagging(w http.ResponseWriter, r *http.Request) {
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 	bucketData, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -467,11 +421,7 @@ func (h *Handler) PutBucketTagging(w http.ResponseWriter, r *http.Request) {
 	// Update bucket tags
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 	if err := h.bucketManager.SetBucketTags(r.Context(), tenantID, bucketName, tags); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -480,25 +430,10 @@ func (h *Handler) PutBucketTagging(w http.ResponseWriter, r *http.Request) {
 
 // DeleteBucketTagging deletes all bucket tags
 func (h *Handler) DeleteBucketTagging(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	logrus.WithField("bucket", bucketName).Debug("S3 API: DeleteBucketTagging")
-
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketTagging) {
-		return
-	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-	if err := h.bucketManager.SetBucketTags(r.Context(), tenantID, bucketName, nil); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	logrus.WithField("bucket", mux.Vars(r)["bucket"]).Debug("S3 API: DeleteBucketTagging")
+	h.deleteBucketSetting(w, r, auth.ActionDeleteBucketTagging, func(ctx context.Context, tenantID, bucketName string) error {
+		return h.bucketManager.SetBucketTags(ctx, tenantID, bucketName, nil)
+	})
 }
 
 // GetBucketACL retrieves the bucket ACL
@@ -516,11 +451,7 @@ func (h *Handler) GetBucketACL(w http.ResponseWriter, r *http.Request) {
 	// Get ACL from bucket manager
 	aclInterface, err := h.bucketManager.GetBucketACL(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -615,11 +546,7 @@ func (h *Handler) PutBucketACL(w http.ResponseWriter, r *http.Request) {
 
 	// Set ACL using bucket manager
 	if err := h.bucketManager.SetBucketACL(r.Context(), tenantID, bucketName, aclData); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -732,7 +659,7 @@ func notificationConfigToXML(cfg *bucket.NotificationConfig) notificationConfigu
 // writeBucketError answers a failure of a bucket's manager: a bucket that is
 // not there, or an internal error.
 func (h *Handler) writeBucketError(w http.ResponseWriter, r *http.Request, bucketName string, err error) {
-	if errors.Is(err, bucket.ErrBucketNotFound) {
+	if errors.Is(err, bucket.ErrBucketNotFound) || errors.Is(err, object.ErrBucketNotFound) {
 		h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
 		return
 	}
@@ -812,23 +739,7 @@ func notificationTargetOf(kind, id, endpoint string, events []string, filter *no
 
 // DeleteBucketNotification clears all notification configurations from a bucket.
 func (h *Handler) DeleteBucketNotification(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketNotification) {
-		return
-	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	if err := h.bucketManager.DeleteNotification(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	h.deleteBucketSetting(w, r, auth.ActionPutBucketNotification, h.bucketManager.DeleteNotification)
 }
 
 // websiteXML holds the S3-compatible XML structures for website configuration.
@@ -940,37 +851,19 @@ func websiteConfigFromXML(doc *websiteConfiguration) *bucket.WebsiteConfig {
 
 // DeleteBucketWebsite removes the static website configuration from the bucket.
 func (h *Handler) DeleteBucketWebsite(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketWebsite) {
-		return
-	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	logrus.WithFields(logrus.Fields{
-		"bucket": bucketName,
-		"tenant": tenantID,
-	}).Debug("S3 API: DeleteBucketWebsite")
-
-	if err := h.bucketManager.DeleteWebsite(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		// ErrWebsiteNotFound on DELETE is a no-op (idempotent per AWS spec)
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	h.deleteBucketSetting(w, r, auth.ActionDeleteBucketWebsite, func(ctx context.Context, tenantID, bucketName string) error {
+		logrus.WithFields(logrus.Fields{
+			"bucket": bucketName,
+			"tenant": tenantID,
+		}).Debug("S3 API: DeleteBucketWebsite")
+		return h.bucketManager.DeleteWebsite(ctx, tenantID, bucketName)
+	})
 }
 
 // GetBucketAccelerateConfiguration returns an empty AccelerateConfiguration
 // (Transfer Acceleration is not supported; Status is omitted which means Suspended).
 func (h *Handler) GetBucketAccelerateConfiguration(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionGetAccelerate) || !h.requireBucketExists(w, r, bucketName) {
+	if _, ok := h.allowedBucket(w, r, auth.ActionGetAccelerate); !ok {
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml")
@@ -981,10 +874,7 @@ func (h *Handler) GetBucketAccelerateConfiguration(w http.ResponseWriter, r *htt
 
 // PutBucketAccelerateConfiguration accepts an acceleration configuration (no-op).
 func (h *Handler) PutBucketAccelerateConfiguration(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutAccelerate) || !h.requireBucketExists(w, r, bucketName) {
+	if _, ok := h.allowedBucket(w, r, auth.ActionPutAccelerate); !ok {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -992,10 +882,7 @@ func (h *Handler) PutBucketAccelerateConfiguration(w http.ResponseWriter, r *htt
 
 // GetBucketRequestPayment returns BucketOwner as the payer (Requester Pays not supported).
 func (h *Handler) GetBucketRequestPayment(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionGetRequestPayment) || !h.requireBucketExists(w, r, bucketName) {
+	if _, ok := h.allowedBucket(w, r, auth.ActionGetRequestPayment); !ok {
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml")
@@ -1008,10 +895,7 @@ func (h *Handler) GetBucketRequestPayment(w http.ResponseWriter, r *http.Request
 
 // PutBucketRequestPayment accepts a request payment configuration (no-op).
 func (h *Handler) PutBucketRequestPayment(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutRequestPayment) || !h.requireBucketExists(w, r, bucketName) {
+	if _, ok := h.allowedBucket(w, r, auth.ActionPutRequestPayment); !ok {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -1086,11 +970,7 @@ func (h *Handler) GetBucketEncryption(w http.ResponseWriter, r *http.Request) {
 		encCfg, err = &bucket.EncryptionConfig{Type: "AES256"}, nil
 	}
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -1148,11 +1028,7 @@ func (h *Handler) PutBucketEncryption(w http.ResponseWriter, r *http.Request) {
 	}
 	encCfg.CustomerKeysAllowed = allowed
 	if err := h.bucketManager.SetEncryption(r.Context(), tenantID, bucketName, encCfg); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -1161,33 +1037,14 @@ func (h *Handler) PutBucketEncryption(w http.ResponseWriter, r *http.Request) {
 
 // DeleteBucketEncryption removes the server-side encryption configuration from the bucket.
 func (h *Handler) DeleteBucketEncryption(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketEncryption) {
-		return
-	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	if err := h.bucketManager.DeleteEncryption(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	h.deleteBucketSetting(w, r, auth.ActionPutBucketEncryption, h.bucketManager.DeleteEncryption)
 }
 
 // GetBucketReplication returns ReplicationConfigurationNotFoundError: replication
 // rules are set in the console, not through the S3 API.
 func (h *Handler) GetBucketReplication(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionGetBucketReplication) || !h.requireBucketExists(w, r, bucketName) {
+	bucketName, ok := h.allowedBucket(w, r, auth.ActionGetBucketReplication)
+	if !ok {
 		return
 	}
 	h.writeError(w, "ReplicationConfigurationNotFoundError",
@@ -1197,10 +1054,8 @@ func (h *Handler) GetBucketReplication(w http.ResponseWriter, r *http.Request) {
 // PutBucketReplication returns NotImplemented: replication rules are set in the
 // console, not through the S3 API.
 func (h *Handler) PutBucketReplication(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketReplication) || !h.requireBucketExists(w, r, bucketName) {
+	bucketName, ok := h.allowedBucket(w, r, auth.ActionPutBucketReplication)
+	if !ok {
 		return
 	}
 	h.writeError(w, "NotImplemented",
@@ -1209,10 +1064,7 @@ func (h *Handler) PutBucketReplication(w http.ResponseWriter, r *http.Request) {
 
 // DeleteBucketReplication removes a replication configuration (no-op).
 func (h *Handler) DeleteBucketReplication(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketReplication) || !h.requireBucketExists(w, r, bucketName) {
+	if _, ok := h.allowedBucket(w, r, auth.ActionPutBucketReplication); !ok {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1240,27 +1092,15 @@ func (h *Handler) GetBucketLogging(w http.ResponseWriter, r *http.Request) {
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 
 	cfg, err := h.bucketManager.GetLogging(r.Context(), tenantID, bucketName)
-	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		// No logging configured → return empty status (AWS behaviour)
-		w.Header().Set("Content-Type", "application/xml")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><BucketLoggingStatus/>`)) //nolint:errcheck
+	if err != nil && !errors.Is(err, bucket.ErrLoggingNotFound) {
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
-
-	resp := bucketLoggingStatus{
-		LoggingEnabled: &loggingEnabledXML{
-			TargetBucket: cfg.TargetBucket,
-			TargetPrefix: cfg.TargetPrefix,
-		},
+	var resp bucketLoggingStatus
+	if cfg != nil {
+		resp.LoggingEnabled = &loggingEnabledXML{TargetBucket: cfg.TargetBucket, TargetPrefix: cfg.TargetPrefix}
 	}
-	w.Header().Set("Content-Type", "application/xml")
-	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(resp) //nolint:errcheck
+	h.writeXMLResponse(w, http.StatusOK, resp)
 }
 
 // PutBucketLogging stores a server access logging configuration for the bucket.
@@ -1279,36 +1119,28 @@ func (h *Handler) PutBucketLogging(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if xmlCfg.LoggingEnabled == nil || xmlCfg.LoggingEnabled.TargetBucket == "" {
-		// Disable logging
-		if err := h.bucketManager.DeleteLogging(r.Context(), tenantID, bucketName); err != nil && err != bucket.ErrLoggingNotFound {
-			if err == bucket.ErrBucketNotFound {
-				h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-				return
-			}
-			h.writeError(w, "InternalError", err.Error(), bucketName, r)
-			return
+	var err error
+	if target := xmlCfg.LoggingEnabled; target == nil {
+		if err = h.bucketManager.DeleteLogging(r.Context(), tenantID, bucketName); errors.Is(err, bucket.ErrLoggingNotFound) {
+			err = nil
 		}
 	} else {
-		cfg := &bucket.LoggingConfig{
-			TargetBucket: xmlCfg.LoggingEnabled.TargetBucket,
-			TargetPrefix: xmlCfg.LoggingEnabled.TargetPrefix,
+		if target.TargetBucket == "" {
+			h.writeError(w, "MalformedXML", "The XML you provided was not well-formed", bucketName, r)
+			return
 		}
-		if !h.deliveryTargetAllowed(r, tenantID, cfg.TargetBucket, cfg.TargetPrefix) {
+		if !h.deliveryTargetAllowed(r, tenantID, target.TargetBucket, target.TargetPrefix) {
 			h.writeError(w, "InvalidTargetBucketForLogging",
 				"The target bucket for logging must be a bucket of the same tenant that the caller may write to", bucketName, r)
 			return
 		}
-		if err := h.bucketManager.SetLogging(r.Context(), tenantID, bucketName, cfg); err != nil {
-			if err == bucket.ErrBucketNotFound {
-				h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-				return
-			}
-			h.writeError(w, "InternalError", err.Error(), bucketName, r)
-			return
-		}
+		err = h.bucketManager.SetLogging(r.Context(), tenantID, bucketName, &bucket.LoggingConfig{
+			TargetBucket: target.TargetBucket, TargetPrefix: target.TargetPrefix})
 	}
-
+	if err != nil {
+		h.writeBucketError(w, r, bucketName, err)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -1393,11 +1225,7 @@ func (h *Handler) PutPublicAccessBlock(w http.ResponseWriter, r *http.Request) {
 		RestrictPublicBuckets: xmlCfg.RestrictPublicBuckets,
 	}
 	if err := h.bucketManager.SetPublicAccessBlock(r.Context(), tenantID, bucketName, cfg); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -1406,24 +1234,7 @@ func (h *Handler) PutPublicAccessBlock(w http.ResponseWriter, r *http.Request) {
 
 // DeletePublicAccessBlock removes the public access block configuration from the bucket.
 func (h *Handler) DeletePublicAccessBlock(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketPublicAccess) {
-		return
-	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	if err := h.bucketManager.DeletePublicAccessBlock(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	h.deleteBucketSetting(w, r, auth.ActionPutBucketPublicAccess, h.bucketManager.DeletePublicAccessBlock)
 }
 
 // ownershipControlsXML is the AWS XML envelope for GetOwnershipControls / PutOwnershipControls.
@@ -1506,11 +1317,7 @@ func (h *Handler) PutOwnershipControls(w http.ResponseWriter, r *http.Request) {
 
 	cfg := &bucket.OwnershipControlsConfig{ObjectOwnership: ownership}
 	if err := h.bucketManager.SetOwnershipControls(r.Context(), tenantID, bucketName, cfg); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
 
@@ -1530,22 +1337,5 @@ func (h *Handler) bucketACLOwnerOnly(r *http.Request, tenantID, bucketName strin
 
 // DeleteOwnershipControls removes the ownership controls configuration from the bucket.
 func (h *Handler) DeleteOwnershipControls(w http.ResponseWriter, r *http.Request) {
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketOwnership) {
-		return
-	}
-	tenantID := h.resolveBucketTenantID(r, bucketName)
-
-	if err := h.bucketManager.DeleteOwnershipControls(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	h.deleteBucketSetting(w, r, auth.ActionPutBucketOwnership, h.bucketManager.DeleteOwnershipControls)
 }

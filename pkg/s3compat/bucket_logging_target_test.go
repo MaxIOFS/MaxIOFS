@@ -2,7 +2,6 @@ package s3compat
 
 import (
 	"context"
-	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,7 +22,7 @@ type storedInventories struct {
 }
 
 func (s *storedInventories) GetConfigByID(ctx context.Context, bucketName, tenantID, id string) (*inventory.InventoryConfig, error) {
-	return nil, sql.ErrNoRows
+	return nil, inventory.ErrConfigNotFound
 }
 func (s *storedInventories) ListConfigsByBucket(ctx context.Context, bucketName, tenantID string) ([]*inventory.InventoryConfig, error) {
 	return s.configs, nil
@@ -35,7 +34,7 @@ func (s *storedInventories) UpsertConfigByID(ctx context.Context, config *invent
 	return s.refusal
 }
 func (s *storedInventories) DeleteConfigByID(ctx context.Context, bucketName, tenantID, id string) error {
-	return nil
+	return s.refusal
 }
 
 // A bucket's access logs and inventory reports go to a bucket of its own

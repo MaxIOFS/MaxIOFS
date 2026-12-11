@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	"github.com/maxiofs/maxiofs/internal/acl"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/maxiofs/maxiofs/internal/config"
@@ -394,45 +394,6 @@ func TestDeleteBucket_NotEmpty(t *testing.T) {
 // Tests for checkPublicObjectAccess (0% coverage)
 // ============================================
 
-func TestCheckPublicObjectAccess_NoACL(t *testing.T) {
-	env := setupCoverageTestEnvironment(t)
-	defer env.cleanup()
-
-	ctx := context.Background()
-
-	// Create bucket and object
-	err := env.bucketManager.CreateBucket(ctx, env.tenantID, "public-access-bucket", env.userID)
-	require.NoError(t, err)
-
-	bucketPath := env.tenantID + "/public-access-bucket"
-	_, err = env.objectManager.PutObject(ctx, bucketPath, "test-object.txt",
-		strings.NewReader("test content"), http.Header{})
-	require.NoError(t, err)
-
-	// Check public access (should fall back to bucket ACL)
-	hasAccess := env.handler.checkPublicObjectAccess(ctx, bucketPath, "test-object.txt", acl.PermissionRead)
-
-	// Default bucket ACL should not allow public access
-	assert.False(t, hasAccess)
-}
-
-func TestCheckPublicObjectAccess_FallbackToBucket(t *testing.T) {
-	env := setupCoverageTestEnvironment(t)
-	defer env.cleanup()
-
-	ctx := context.Background()
-
-	// Create bucket
-	err := env.bucketManager.CreateBucket(ctx, env.tenantID, "fallback-bucket", env.userID)
-	require.NoError(t, err)
-
-	bucketPath := env.tenantID + "/fallback-bucket"
-
-	// Check access for non-existent object (falls back to bucket ACL)
-	hasAccess := env.handler.checkPublicObjectAccess(ctx, bucketPath, "nonexistent.txt", acl.PermissionRead)
-	assert.False(t, hasAccess)
-}
-
 // ============================================
 
 // ============================================
@@ -687,26 +648,6 @@ func (m *mockClusterManager) GetTLSConfig() *tls.Config {
 // Tests for HeadBucket (48.5% coverage - improve)
 // ============================================
 
-func TestHeadBucket_Success(t *testing.T) {
-	env := setupCoverageTestEnvironment(t)
-	defer env.cleanup()
-
-	ctx := context.Background()
-
-	// Create bucket - uses checkBucketACLPermission internally
-	err := env.bucketManager.CreateBucket(ctx, env.tenantID, "head-bucket", env.userID)
-	require.NoError(t, err)
-
-	hasPermission := env.handler.checkBucketACLPermission(ctx, env.tenantID, "head-bucket", env.userID, acl.PermissionRead)
-	// Default ACL allows owner (bucket creator) to have access
-	assert.NotNil(t, hasPermission) // Just verify function executes
-
-	// Test bucket exists check (which HeadBucket uses internally)
-	exists, err := env.bucketManager.BucketExists(ctx, env.tenantID, "head-bucket")
-	require.NoError(t, err)
-	assert.True(t, exists, "Bucket should exist")
-}
-
 // A user with no permission on a bucket is refused before it is looked up, so a
 func TestHeadBucket_NotFound(t *testing.T) {
 	env := setupCoverageTestEnvironment(t)
@@ -763,42 +704,6 @@ func TestHeadBucket_UnauthenticatedDenied(t *testing.T) {
 // ============================================
 // Tests for ListObjects (48.8% coverage - improve)
 // ============================================
-
-func TestListObjects_BucketPermissionCheck(t *testing.T) {
-	env := setupCoverageTestEnvironment(t)
-	defer env.cleanup()
-
-	ctx := context.Background()
-
-	// Create bucket and objects
-	err := env.bucketManager.CreateBucket(ctx, env.tenantID, "list-bucket", env.userID)
-	require.NoError(t, err)
-
-	bucketPath := env.tenantID + "/list-bucket"
-	for i := 0; i < 3; i++ {
-		_, err = env.objectManager.PutObject(ctx, bucketPath, "file"+string(rune('0'+i))+".txt",
-			strings.NewReader("content"), http.Header{})
-		require.NoError(t, err)
-	}
-
-	// Test the permission checking functions that ListObjects uses
-	hasPermission := env.handler.checkBucketACLPermission(ctx, env.tenantID, "list-bucket", env.userID, acl.PermissionRead)
-	assert.NotNil(t, hasPermission) // Function executes
-
-	// Verify bucket path construction
-	user := &auth.User{ID: env.userID, TenantID: env.tenantID}
-	reqCtx := setUserInContext(context.Background(), user)
-	req := httptest.NewRequest(http.MethodGet, "/list-bucket", nil)
-	req = req.WithContext(reqCtx)
-
-	path := env.handler.getBucketPath(req, "list-bucket")
-	assert.Equal(t, env.tenantID+"/list-bucket", path, "Bucket path should include tenant")
-
-	// Verify objects were created
-	result, err := env.objectManager.ListObjects(ctx, bucketPath, "", "", "", 1000)
-	require.NoError(t, err)
-	assert.Equal(t, 3, len(result.Objects), "Should have 3 objects")
-}
 
 func TestListObjects_CrossTenantDenied(t *testing.T) {
 	env := setupCoverageTestEnvironment(t)
@@ -1575,4 +1480,27 @@ func (m *mockShareManagerFull) GetShareByObject(ctx context.Context, bucketName,
 		TenantID:   tenantID,
 		CreatedBy:  m.createdBy,
 	}, nil
+}
+
+// The bytes a Range header asks of an object, and which headers are of none of
+// its bytes or of no range at all.
+func TestParseRangeHeader(t *testing.T) {
+	for header, want := range map[string][2]int64{
+		"bytes=0-": {0, 9}, "bytes=9-": {9, 9}, "bytes=5-5": {5, 5}, "bytes=2-100": {2, 9}, "bytes=0-0": {0, 0},
+		"bytes=-3": {7, 9}, "bytes=-100": {0, 9}, "bytes=1-2,4-5": {1, 2},
+	} {
+		start, end, err := parseRangeHeader(header, 10)
+		require.NoError(t, err, header)
+		assert.Equal(t, want, [2]int64{start, end}, header)
+	}
+	for header, satisfiable := range map[string]bool{
+		"bytes=10-": false, "bytes=-0": false, "bytes=10-12": false,
+		"bytes=5-4": true, "bytes=": true, "bytes=-": true, "bytes=5": true, "5-6": true, "bytes=a-": true, "bytes=1-b": true, "bytes=-c": true,
+	} {
+		_, _, err := parseRangeHeader(header, 10)
+		require.Error(t, err, header)
+		assert.Equal(t, !satisfiable, errors.Is(err, errRangeNotSatisfiable), header)
+	}
+	_, _, err := parseRangeHeader("bytes=0-", 0)
+	assert.ErrorIs(t, err, errRangeNotSatisfiable, "an empty object")
 }

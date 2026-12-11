@@ -1,6 +1,7 @@
 package s3compat
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -107,31 +108,9 @@ func (h *Handler) PutObjectRetention(w http.ResponseWriter, r *http.Request) {
 		!h.requireObjectLockBucket(w, r, bucketName) {
 		return
 	}
-
-	// Parse the XML retention configuration
-	var xmlRetention ObjectRetention
-	if err := decodeS3ControlXML(w, r, &xmlRetention); err != nil {
-		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
+	retention, ok := h.retentionAsked(w, r, objectKey)
+	if !ok {
 		return
-	}
-	defer r.Body.Close()
-
-	// Validate retention mode
-	if xmlRetention.Mode != "GOVERNANCE" && xmlRetention.Mode != "COMPLIANCE" {
-		h.writeError(w, "InvalidArgument", "Invalid retention mode. Must be GOVERNANCE or COMPLIANCE", objectKey, r)
-		return
-	}
-
-	// Validate retain until date is in the future
-	if time.Time(xmlRetention.RetainUntilDate).Before(time.Now()) {
-		h.writeError(w, "InvalidArgument", "Retain until date must be in the future", objectKey, r)
-		return
-	}
-
-	// Convert to internal structure
-	retention := &object.RetentionConfig{
-		Mode:            xmlRetention.Mode,
-		RetainUntilDate: time.Time(xmlRetention.RetainUntilDate),
 	}
 
 	ctx := r.Context()
@@ -148,24 +127,46 @@ func (h *Handler) PutObjectRetention(w http.ResponseWriter, r *http.Request) {
 	versionID := r.URL.Query().Get("versionId")
 	// Set the retention, targeting a specific version if versionId is provided
 	if err := h.objectManager.SetObjectRetention(ctx, bucketPath, objectKey, retention, versionID); err != nil {
-		switch {
-		case errors.Is(err, object.ErrObjectNotFound):
-			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
-		case errors.Is(err, object.ErrDeleteMarkerNotLockable):
-			h.writeError(w, "MethodNotAllowed", "The specified method is not allowed against this resource", objectKey, r)
-		case errors.Is(err, object.ErrRetentionLocked):
-			h.writeError(w, "AccessDenied", "The retention period is locked and cannot be modified", objectKey, r)
-		case errors.Is(err, object.ErrCannotShortenCompliance):
-			h.writeError(w, "AccessDenied", "A COMPLIANCE retention in force can only be extended", objectKey, r)
-		case errors.Is(err, object.ErrCannotShortenGovernance):
-			h.writeError(w, "AccessDenied", "A GOVERNANCE retention in force is shortened or removed only bypassing it", objectKey, r)
-		default:
-			h.writeError(w, "InternalError", err.Error(), objectKey, r)
-		}
+		h.writeObjectLockError(w, r, err, objectKey)
 		return
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// retentionAsked is the retention a PutObjectRetention sets: a mode and a
+// date to come. False when it answered one that is not valid.
+func (h *Handler) retentionAsked(w http.ResponseWriter, r *http.Request, objectKey string) (*object.RetentionConfig, bool) {
+	defer r.Body.Close()
+	var asked ObjectRetention
+	err := decodeS3ControlXML(w, r, &asked)
+	until := time.Time(asked.RetainUntilDate)
+	if err != nil || (asked.Mode != "GOVERNANCE" && asked.Mode != "COMPLIANCE") || until.IsZero() {
+		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
+		return nil, false
+	}
+	if until.Before(time.Now()) {
+		h.writeError(w, "InvalidArgument", "Retain until date must be in the future", objectKey, r)
+		return nil, false
+	}
+	return &object.RetentionConfig{Mode: asked.Mode, RetainUntilDate: until}, true
+}
+
+// writeObjectLockError answers a retention or a legal hold that could not be
+// set.
+func (h *Handler) writeObjectLockError(w http.ResponseWriter, r *http.Request, err error, objectKey string) {
+	switch {
+	case errors.Is(err, object.ErrObjectNotFound):
+		h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
+	case errors.Is(err, object.ErrDeleteMarkerNotLockable):
+		h.writeError(w, "MethodNotAllowed", "The specified method is not allowed against this resource", objectKey, r)
+	case errors.Is(err, object.ErrCannotShortenCompliance):
+		h.writeError(w, "AccessDenied", "A COMPLIANCE retention in force can only be extended", objectKey, r)
+	case errors.Is(err, object.ErrCannotShortenGovernance):
+		h.writeError(w, "AccessDenied", "A GOVERNANCE retention in force is shortened or removed only bypassing it", objectKey, r)
+	default:
+		h.writeError(w, "InternalError", err.Error(), objectKey, r)
+	}
 }
 
 // GetObjectLegalHold retrieves the object legal hold status
@@ -247,15 +248,7 @@ func (h *Handler) PutObjectLegalHold(w http.ResponseWriter, r *http.Request) {
 	versionID := r.URL.Query().Get("versionId")
 	// Set the legal hold, targeting a specific version if versionId is provided
 	if err := h.objectManager.SetObjectLegalHold(r.Context(), bucketPath, objectKey, legalHold, versionID); err != nil {
-		if err == object.ErrObjectNotFound {
-			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
-			return
-		}
-		if errors.Is(err, object.ErrDeleteMarkerNotLockable) {
-			h.writeError(w, "MethodNotAllowed", "The specified method is not allowed against this resource", objectKey, r)
-			return
-		}
-		h.writeError(w, "InternalError", err.Error(), objectKey, r)
+		h.writeObjectLockError(w, r, err, objectKey)
 		return
 	}
 
@@ -267,11 +260,7 @@ func (h *Handler) PutObjectLegalHold(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) requireObjectLockBucket(w http.ResponseWriter, r *http.Request, bucketName string) bool {
 	bkt, err := h.bucketManager.GetBucketInfo(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
-			return false
-		}
-		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		h.writeBucketError(w, r, bucketName, err)
 		return false
 	}
 	if bkt.ObjectLock == nil || !bkt.ObjectLock.ObjectLockEnabled {
@@ -643,105 +632,16 @@ func (h *Handler) PutObjectACL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bucketPath := h.getBucketPath(r, bucketName)
-	versionID := r.URL.Query().Get("versionId")
-
-	// Check for canned ACL header
-	cannedACL := r.Header.Get("x-amz-acl")
-
-	var aclData *object.ACL
-
-	if cannedACL != "" {
-		// Use canned ACL
-		if !acl.IsValidCannedACL(cannedACL) {
-			h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, objectKey, r)
-			return
-		}
-
-		// Create ACL from canned ACL using helper function
-		ownerID, ownerDisplayName := "maxiofs", "MaxIOFS"
-		if user, ok := auth.GetUserFromContext(r.Context()); ok && user != nil {
-			ownerID = user.ID
-			ownerDisplayName = user.Username
-		}
-		grants := acl.GetCannedACLGrants(cannedACL, ownerID, ownerDisplayName)
-		if grants == nil {
-			h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, objectKey, r)
-			return
-		}
-
-		// Convert acl.Grant to object.Grant
-		objectGrants := make([]object.Grant, len(grants))
-		for i, g := range grants {
-			objectGrants[i] = object.Grant{
-				Grantee: object.Grantee{
-					Type:         string(g.Grantee.Type),
-					ID:           g.Grantee.ID,
-					DisplayName:  g.Grantee.DisplayName,
-					EmailAddress: g.Grantee.EmailAddress,
-					URI:          g.Grantee.URI,
-				},
-				Permission: string(g.Permission),
-			}
-		}
-
-		aclData = &object.ACL{
-			Owner: object.Owner{
-				ID:          ownerID,
-				DisplayName: ownerDisplayName,
-			},
-			Grants: objectGrants,
-		}
-	} else {
-		// Parse the XML ACL
-		body, err := readS3ControlBody(w, r)
-		if err != nil {
-			h.writeError(w, "InvalidRequest", "Failed to read request body", objectKey, r)
-			return
-		}
-		defer r.Body.Close()
-
-		var s3ACL AccessControlPolicy
-		if err := xml.Unmarshal(body, &s3ACL); err != nil {
-			logrus.WithError(err).Error("PutObjectACL: Failed to parse XML")
-			h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
-			return
-		}
-
-		// Convert S3 ACL to object.ACL
-		objectGrants := make([]object.Grant, len(s3ACL.AccessControlList.Grants))
-		for i, grant := range s3ACL.AccessControlList.Grants {
-			objectGrants[i] = object.Grant{
-				Grantee: object.Grantee{
-					Type:         grant.Grantee.Type,
-					ID:           grant.Grantee.ID,
-					DisplayName:  grant.Grantee.DisplayName,
-					EmailAddress: grant.Grantee.EmailAddress,
-					URI:          grant.Grantee.URI,
-				},
-				Permission: grant.Permission,
-			}
-		}
-
-		aclData = &object.ACL{
-			Owner: object.Owner{
-				ID:          s3ACL.Owner.ID,
-				DisplayName: s3ACL.Owner.DisplayName,
-			},
-			Grants: objectGrants,
-		}
-	}
-
-	ownerOnly := objectACLOwnerOnly(aclData)
-	if cannedACL != "" {
-		ownerOnly = acl.OwnerOnlyCannedACL(cannedACL)
+	aclData, ownerOnly, ok := h.objectACLAsked(w, r, objectKey)
+	if !ok {
+		return
 	}
 	if !h.requireACLAllowed(w, r, bucketName, objectKey, ownerOnly) ||
 		!h.requirePublicACLAllowed(w, r, bucketName, objectKey, aclData.IsPublic()) {
 		return
 	}
 
-	// Set ACL using object manager
+	bucketPath, versionID := h.getBucketPath(r, bucketName), r.URL.Query().Get("versionId")
 	if err := h.objectManager.SetObjectACL(r.Context(), bucketPath, objectKey, aclData, versionID); err != nil {
 		if err == object.ErrObjectNotFound {
 			h.writeError(w, "NoSuchKey", "The specified key does not exist", objectKey, r)
@@ -752,6 +652,71 @@ func (h *Handler) PutObjectACL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// objectACLAsked is the ACL a PutObjectAcl sets, a canned one or the one in
+// its body, and whether it grants to its owner alone. False when it answered
+// one that is not valid.
+func (h *Handler) objectACLAsked(w http.ResponseWriter, r *http.Request, objectKey string) (asked *object.ACL, ownerOnly, ok bool) {
+	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
+		asked = cannedObjectACL(r.Context(), cannedACL)
+		if asked == nil {
+			h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, objectKey, r)
+		}
+		return asked, acl.OwnerOnlyCannedACL(cannedACL), asked != nil
+	}
+
+	body, err := readS3ControlBody(w, r)
+	if err != nil {
+		h.writeError(w, "InvalidRequest", "Failed to read request body", objectKey, r)
+		return nil, false, false
+	}
+	defer r.Body.Close()
+	var s3ACL AccessControlPolicy
+	if err := xml.Unmarshal(body, &s3ACL); err != nil {
+		logrus.WithError(err).Error("PutObjectACL: Failed to parse XML")
+		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
+		return nil, false, false
+	}
+	asked = &object.ACL{Owner: object.Owner{ID: s3ACL.Owner.ID, DisplayName: s3ACL.Owner.DisplayName}}
+	for _, g := range s3ACL.AccessControlList.Grants {
+		asked.Grants = append(asked.Grants, object.Grant{
+			Grantee: object.Grantee{
+				Type:         g.Grantee.Type,
+				ID:           g.Grantee.ID,
+				DisplayName:  g.Grantee.DisplayName,
+				EmailAddress: g.Grantee.EmailAddress,
+				URI:          g.Grantee.URI,
+			},
+			Permission: g.Permission,
+		})
+	}
+	return asked, objectACLOwnerOnly(asked), true
+}
+
+// cannedObjectACL is the object ACL a canned ACL names, owned by the caller;
+// nil for a name that is none.
+func cannedObjectACL(ctx context.Context, cannedACL string) *object.ACL {
+	if !acl.IsValidCannedACL(cannedACL) {
+		return nil
+	}
+	canned := &object.ACL{Owner: object.Owner{ID: "maxiofs", DisplayName: "MaxIOFS"}}
+	if user, ok := auth.GetUserFromContext(ctx); ok && user != nil {
+		canned.Owner = object.Owner{ID: user.ID, DisplayName: user.Username}
+	}
+	for _, g := range acl.GetCannedACLGrants(cannedACL, canned.Owner.ID, canned.Owner.DisplayName) {
+		canned.Grants = append(canned.Grants, object.Grant{
+			Grantee: object.Grantee{
+				Type:         string(g.Grantee.Type),
+				ID:           g.Grantee.ID,
+				DisplayName:  g.Grantee.DisplayName,
+				EmailAddress: g.Grantee.EmailAddress,
+				URI:          g.Grantee.URI,
+			},
+			Permission: string(g.Permission),
+		})
+	}
+	return canned
 }
 
 // CopyObject copies an object from one location to another
@@ -793,7 +758,7 @@ func (h *Handler) CopyObject(w http.ResponseWriter, r *http.Request) {
 		ETag         string   `xml:"ETag"`
 	}
 	h.writeXMLResponse(w, http.StatusOK, CopyObjectResult{LastModified: s3Time(destObj.LastModified), ETag: QuoteETag(destObj.ETag)})
-	h.fireNotifications(r.Context(), c.destBucket, c.destTenantID, c.destKey, "s3:ObjectCreated:Copy", destObj.ETag, destObj.Size)
+	h.ObjectsChanged(r.Context(), c.destTenantID, c.destBucket, ObjectChange{Key: c.destKey, Event: "s3:ObjectCreated:Copy", ETag: destObj.ETag, Size: destObj.Size})
 }
 
 // copyAsked is the copy the request asks for, once the caller may read its
