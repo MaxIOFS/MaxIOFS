@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -325,24 +324,8 @@ func (r *placementRepair) balanceShards(ctx context.Context, bucket, key string,
 	for _, m := range moves {
 		want[slices.Index(v.Locations, m.from)] = m.to
 	}
-	gen := v.LocationsGen + 1
-	locations := slices.Clone(v.Locations)
-	var errs error
-	for i, err := range r.moveShards(ctx, &v.Object, want, gen) {
-		if err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{"node_id": want[i].ID, "bucket": bucket, "key": key, "shard": i}).
-				Warn("HASyncWorker: a shard was not moved to a node")
-			errs = errors.Join(errs, err)
-			continue
-		}
-		locations[i] = want[i].ID
-		r.balanced++
-		r.balancedBytes += heldBytes(v)
-	}
-	if slices.Equal(locations, v.Locations) {
-		return errs
-	}
-	change := locationsChange(v, locations, gen)
-	change.Layout = layout
-	return errors.Join(errs, r.ha.SetLocations(ctx, bucket, key, change))
+	_, moved, err := r.moveShardsTo(ctx, bucket, key, v, layout, want, "HASyncWorker: a shard was not moved to a node")
+	r.balanced += int64(moved)
+	r.balancedBytes += int64(moved) * heldBytes(v)
+	return err
 }

@@ -230,35 +230,13 @@ func (s *Server) handleSetClusterHA(w http.ResponseWriter, r *http.Request) {
 	if !s.requireClusterAdmin(w, r) {
 		return
 	}
-	var req struct {
-		Factor int  `json:"factor"`
-		Parity bool `json:"parity"`
-	}
+	var req cluster.Protection
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	if !req.Parity && (req.Factor < 1 || req.Factor > 3) {
-		s.writeError(w, "factor must be 1, 2, or 3", http.StatusBadRequest)
-		return
-	}
-	nodes, err := s.healthyStandardNodes(r.Context())
-	if err != nil {
-		s.writeError(w, "Failed to retrieve cluster nodes: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	data, err := s.dataHeld(r.Context())
-	if err != nil {
-		s.writeError(w, "Failed to read the size of the data: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	before, err := s.clusterManager.GetProtection(r.Context())
-	if err != nil {
-		s.writeError(w, "Failed to read the protection: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if err := haNodesSuffice(nodes, data, before, cluster.Protection{Factor: req.Factor, Parity: req.Parity}); err != nil {
-		s.writeError(w, err.Error(), http.StatusBadRequest)
+	if refusal, status := s.protectionRefusal(r.Context(), req); refusal != "" {
+		s.writeError(w, refusal, status)
 		return
 	}
 	previous, current, err := s.setProtection(r.Context(), req.Factor, req.Parity)
@@ -278,6 +256,30 @@ func (s *Server) handleSetClusterHA(w http.ResponseWriter, r *http.Request) {
 		"new_factor":      current.Factor,
 		"parity":          current.Parity,
 	})
+}
+
+// protectionRefusal is why a change of the protection to `to` is refused, and
+// the status to answer; "" when it is not.
+func (s *Server) protectionRefusal(ctx context.Context, to cluster.Protection) (string, int) {
+	if !to.Parity && (to.Factor < 1 || to.Factor > 3) {
+		return "factor must be 1, 2, or 3", http.StatusBadRequest
+	}
+	nodes, err := s.healthyStandardNodes(ctx)
+	if err != nil {
+		return "Failed to retrieve cluster nodes: " + err.Error(), http.StatusInternalServerError
+	}
+	data, err := s.dataHeld(ctx)
+	if err != nil {
+		return "Failed to read the size of the data: " + err.Error(), http.StatusInternalServerError
+	}
+	before, err := s.clusterManager.GetProtection(ctx)
+	if err != nil {
+		return "Failed to read the protection: " + err.Error(), http.StatusInternalServerError
+	}
+	if err := haNodesSuffice(nodes, data, before, to); err != nil {
+		return err.Error(), http.StatusBadRequest
+	}
+	return "", 0
 }
 
 // healthyStandardNodes are the healthy nodes of the STANDARD class: those a

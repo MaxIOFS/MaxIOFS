@@ -443,111 +443,124 @@ func (w *HASyncWorker) runSync(ctx context.Context, jobID int64, node *Node, sta
 	if err != nil {
 		return fmt.Errorf("get local node ID: %w", err)
 	}
-	client := NewProxyClient(w.mgr.GetTLSConfig())
-
-	if err := w.buckets.SyncNode(ctx, client, node, localID); err != nil {
+	run := &syncRun{w: w, client: NewProxyClient(w.mgr.GetTLSConfig()), node: node, localID: localID, jobID: jobID}
+	if err := w.buckets.SyncNode(ctx, run.client, node, localID); err != nil {
 		return fmt.Errorf("send buckets: %w", err)
 	}
-
-	// List every bucket across all tenants.
 	buckets, err := w.bucketMgr.ListBuckets(ctx, "")
 	if err != nil {
 		return fmt.Errorf("list buckets: %w", err)
 	}
-
-	// Find the bucket index to resume from.
-	startIdx := 0
 	if startBucket != "" {
-		for i, b := range buckets {
-			if bucketPath(b) == startBucket {
-				startIdx = i
-				break
-			}
-		}
+		// A resumed job counts what it sent before.
+		w.mgr.db.QueryRowContext(ctx, `SELECT objects_synced FROM ha_sync_jobs WHERE id=?`, jobID).Scan(&run.synced) //nolint:errcheck
 	}
-
-	// What could not be sent is left to the catch-up: the node is recorded as
-	// having missed the writes since the oldest of it.
-	var synced, skipped int64
-	var oldestSkipped time.Time
-	skip := func(modified time.Time) {
-		skipped++
-		if oldestSkipped.IsZero() || modified.Before(oldestSkipped) {
-			oldestSkipped = modified
-		}
-	}
-	for i := startIdx; i < len(buckets); i++ {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		bp := bucketPath(buckets[i])
-
+	// A checkpoint bucket deleted since resumes from the first bucket.
+	startIdx := max(0, slices.IndexFunc(buckets, func(b bucket.Bucket) bool { return bucketPath(b) == startBucket }))
+	for _, b := range buckets[startIdx:] {
+		bp := bucketPath(b)
 		marker := ""
-		if i == startIdx && startKey != "" {
+		if bp == startBucket {
 			marker = startKey
 		}
-
-		for {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			entries, nextMarker, listErr := w.keys.ListObjects(ctx, bp, "", marker, syncPageSize)
-			if listErr != nil {
-				logrus.WithError(listErr).WithField("bucket", bp).
-					Warn("HASyncWorker: list objects error, skipping bucket")
-				skip(time.Unix(1, 0))
-				break
-			}
-
-			keys := make([]string, len(entries))
-			for i, obj := range entries {
-				keys[i] = obj.Key
-			}
-			held := heldBy(ctx, client, node, localID, bp, keys)
-			for _, obj := range entries {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				var holds *ChecksumEntry
-				if e, ok := held[obj.Key]; ok {
-					holds = &e
-				}
-				if putErr := w.syncKey(ctx, client, node, localID, bp, obj.Key, holds); putErr != nil {
-					logrus.WithError(putErr).WithFields(logrus.Fields{
-						"bucket": bp, "key": obj.Key, "node_id": node.ID,
-					}).Warn("HASyncWorker: object sync failed, skipping")
-					skip(obj.LastModified)
-					continue
-				}
-				synced++
-				if synced%syncCheckpointEvery == 0 {
-					w.mgr.db.ExecContext(ctx, //nolint:errcheck
-						`UPDATE ha_sync_jobs
-						 SET objects_synced=?, last_checkpoint_bucket=?, last_checkpoint_key=?
-						 WHERE id=?`,
-						synced, bp, obj.Key, jobID)
-				}
-			}
-
-			if nextMarker == "" {
-				break
-			}
-			marker = nextMarker
+		if err := run.bucket(ctx, bp, marker); err != nil {
+			return err
 		}
 	}
+	run.finish(ctx)
+	return nil
+}
 
-	note := ""
-	if skipped > 0 {
-		w.mgr.noteMissedWrites(ctx, localID, oldestSkipped, node.ID)
-		note = fmt.Sprintf("%d object(s) not sent; the catch-up sends them", skipped)
+// syncRun is one sync of a node and how far it got. What could not be sent is
+// left to the catch-up: the node is recorded as having missed the writes since
+// the oldest of it.
+type syncRun struct {
+	w               *HASyncWorker
+	client          *ProxyClient
+	node            *Node
+	localID         string
+	jobID           int64
+	synced, skipped int64
+	oldestSkipped   time.Time
+}
+
+func (r *syncRun) skip(modified time.Time) {
+	r.skipped++
+	if r.oldestSkipped.IsZero() || modified.Before(r.oldestSkipped) {
+		r.oldestSkipped = modified
 	}
-	// Write final progress (checkpoint cleared — sync is done).
-	w.mgr.db.ExecContext(context.Background(), //nolint:errcheck
+}
+
+// finish records what the sync could not send, for the catch-up, and its final
+// progress, the checkpoint cleared.
+func (r *syncRun) finish(ctx context.Context) {
+	note := ""
+	if r.skipped > 0 {
+		r.w.mgr.noteMissedWrites(ctx, r.localID, r.oldestSkipped, r.node.ID)
+		note = fmt.Sprintf("%d object(s) not sent; the catch-up sends them", r.skipped)
+	}
+	r.w.mgr.db.ExecContext(context.Background(), //nolint:errcheck
 		`UPDATE ha_sync_jobs
 		 SET objects_synced=?, last_checkpoint_bucket='', last_checkpoint_key='', error_message=?
 		 WHERE id=?`,
-		synced, note, jobID)
+		r.synced, note, r.jobID)
+}
 
+// bucket sends the node every key of bucket after marker.
+func (r *syncRun) bucket(ctx context.Context, bucket, marker string) error {
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		entries, next, err := r.w.keys.ListObjects(ctx, bucket, "", marker, syncPageSize)
+		if err != nil {
+			logrus.WithError(err).WithField("bucket", bucket).
+				Warn("HASyncWorker: list objects error, skipping bucket")
+			r.skip(time.Unix(1, 0))
+			return nil
+		}
+		if err := r.page(ctx, bucket, entries); err != nil {
+			return err
+		}
+		if next == "" {
+			return nil
+		}
+		marker = next
+	}
+}
+
+// page sends the node the keys of entries, with a checkpoint every
+// syncCheckpointEvery objects sent.
+func (r *syncRun) page(ctx context.Context, bucket string, entries []*metadata.ObjectMetadata) error {
+	keys := make([]string, len(entries))
+	for i, obj := range entries {
+		keys[i] = obj.Key
+	}
+	held := heldBy(ctx, r.client, r.node, r.localID, bucket, keys)
+	for _, obj := range entries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var holds *ChecksumEntry
+		if e, ok := held[obj.Key]; ok {
+			holds = &e
+		}
+		if err := r.w.syncKey(ctx, r.client, r.node, r.localID, bucket, obj.Key, holds); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"bucket": bucket, "key": obj.Key, "node_id": r.node.ID,
+			}).Warn("HASyncWorker: object sync failed, skipping")
+			r.skip(obj.LastModified)
+			continue
+		}
+		r.synced++
+		if r.synced%syncCheckpointEvery == 0 {
+			r.w.mgr.db.ExecContext(ctx, //nolint:errcheck
+				`UPDATE ha_sync_jobs
+				 SET objects_synced=?, last_checkpoint_bucket=?, last_checkpoint_key=?
+				 WHERE id=?`,
+				r.synced, bucket, obj.Key, r.jobID)
+		}
+	}
 	return nil
 }
 

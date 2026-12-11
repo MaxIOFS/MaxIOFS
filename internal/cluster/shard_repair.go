@@ -172,20 +172,7 @@ func (r *placementRepair) joinShards(ctx context.Context, bucket, key string, v 
 // write again when its layout no longer fits the nodes.
 func (r *placementRepair) mendShards(ctx context.Context, bucket, key string, v object.ObjectVersion, layout, target erasure.Layout) (bool, error) {
 	class := r.view.of(v.StorageClass)
-	var replaced, elsewhere []int
-	staying := 0
-	for i, id := range v.Locations {
-		n, ok := r.nodes[id]
-		switch {
-		case !ok || n.HealthStatus == HealthStatusDead, n.Drained:
-			replaced = append(replaced, i)
-		case r.view.node(n) != class:
-			elsewhere = append(elsewhere, i)
-			staying++
-		default:
-			staying++
-		}
-	}
+	replaced, elsewhere, staying := r.shardHolders(v.Locations, class)
 	nodes := r.shardNodes(class)
 	var free []*Node
 	for _, n := range nodes {
@@ -197,6 +184,39 @@ func (r *placementRepair) mendShards(ctx context.Context, bucket, key string, v 
 	if layout.Parity < target.Parity || staying+len(free) < layout.Width() || layout.Data < wider.Data {
 		return r.recutShards(ctx, bucket, key, v, target)
 	}
+	want := r.shardTakers(replaced, elsewhere, free, class)
+	if len(want) == 0 {
+		return true, nil
+	}
+	locations, _, err := r.moveShardsTo(ctx, bucket, key, v, layout, want, "HASyncWorker: a shard was not made again on a node")
+	if locations == nil {
+		return true, err
+	}
+	return slices.Contains(locations, r.localID), err
+}
+
+// shardHolders sorts the holders of a write's shards by position: those whose
+// shard is made again elsewhere (removed, dead or drained), and those of
+// another class. It counts the holders that stay.
+func (r *placementRepair) shardHolders(locations []string, class string) (replaced, elsewhere []int, staying int) {
+	for i, id := range locations {
+		n, ok := r.nodes[id]
+		switch {
+		case !ok || n.HealthStatus == HealthStatusDead, n.Drained:
+			replaced = append(replaced, i)
+		case r.view.node(n) != class:
+			elsewhere = append(elsewhere, i)
+			staying++
+		default:
+			staying++
+		}
+	}
+	return replaced, elsewhere, staying
+}
+
+// shardTakers gives free nodes, in order, to the replaced shards, then to
+// those held in another class.
+func (r *placementRepair) shardTakers(replaced, elsewhere []int, free []*Node, class string) map[int]*Node {
 	want := make(map[int]*Node)
 	for _, i := range replaced {
 		if len(free) == 0 {
@@ -213,30 +233,37 @@ func (r *placementRepair) mendShards(ctx context.Context, bucket, key string, v 
 		}
 		want[i], free = free[0], free[1:]
 	}
-	if len(want) == 0 {
-		return true, nil
-	}
+	return want
+}
+
+// moveShardsTo makes the shards of want on their new nodes; a shard not made
+// stays where it is, and failed is what is logged of it. It records the nodes
+// that hold the shards and gives them, nil when none changed, and how many
+// shards moved.
+func (r *placementRepair) moveShardsTo(ctx context.Context, bucket, key string, v object.ObjectVersion, layout erasure.Layout, want map[int]*Node, failed string) ([]string, int, error) {
 	gen := v.LocationsGen + 1
 	locations := slices.Clone(v.Locations)
+	moved := 0
 	var errs error
 	for i, err := range r.moveShards(ctx, &v.Object, want, gen) {
 		if err != nil {
 			logrus.WithError(err).WithFields(logrus.Fields{"node_id": want[i].ID, "bucket": bucket, "key": key, "shard": i}).
-				Warn("HASyncWorker: a shard was not made again on a node")
+				Warn(failed)
 			errs = errors.Join(errs, err)
 			continue
 		}
 		locations[i] = want[i].ID
+		moved++
 	}
 	if slices.Equal(locations, v.Locations) {
-		return true, errs
+		return nil, moved, errs
 	}
 	change := locationsChange(v, locations, gen)
 	change.Layout = layout
 	if err := r.ha.SetLocations(ctx, bucket, key, change); err != nil {
-		return true, err
+		return nil, moved, errors.Join(errs, err)
 	}
-	return slices.Contains(locations, r.localID), errs
+	return locations, moved, errs
 }
 
 // recutShards cuts a write in shards again by target, over the nodes that

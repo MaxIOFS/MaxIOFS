@@ -54,50 +54,14 @@ func (m *Manager) CheckNodeHealth(ctx context.Context, nodeID string) (*HealthSt
 	if err != nil {
 		return nil, fmt.Errorf("failed to get node: %w", err)
 	}
-
-	// Perform health check
 	result := m.performHealthCheck(node.Endpoint)
+	threshold, release := m.loadStoragePressureThresholds(ctx)
+	status, usagePct := probeStatus(node.HealthStatus, result, threshold, release)
+	m.noteDrain(node, result)
 
-	status := HealthStatusHealthy
-	usagePct := 0.0
-	if result.CapacityTotal > 0 {
-		usagePct = float64(result.CapacityUsed) / float64(result.CapacityTotal) * 100
-	}
-	if !result.Healthy {
-		status = HealthStatusUnavailable
-	} else {
-		// A full disk outweighs a slow answer: a slow node takes new data, one
-		// under storage pressure does not.
-		threshold, release := m.loadStoragePressureThresholds(ctx)
-		switch {
-		case node.HealthStatus == HealthStatusStoragePressure && result.CapacityTotal > 0 && usagePct >= release:
-			// Sticky: stay in storage_pressure until usage drops below release.
-			status = HealthStatusStoragePressure
-		case result.CapacityTotal > 0 && usagePct >= threshold:
-			status = HealthStatusStoragePressure
-		case result.LatencyMs > 1000:
-			status = HealthStatusDegraded
-		default:
-			status = HealthStatusHealthy
-		}
-	}
-
-	if node.Drained {
-		m.noteDrainDone(nodeID, result.Healthy && result.DrainDone)
-		if result.Healthy {
-			m.noteDrainProgress(nodeID, result.Drain)
-		}
-	}
-
-	// A node dead by this node's own probes is back in service once it answers
-	// again, and is caught up from its first missed write. A drained node stays
-	// dead.
-	if node.HealthStatus == HealthStatusDead && (node.Drained || !result.Healthy) {
+	if staysDead(node, result) {
 		// Still record the probe in history for visibility.
-		_, _ = m.db.ExecContext(ctx, `
-			INSERT INTO cluster_health_history (node_id, health_status, latency_ms, error_message)
-			VALUES (?, ?, ?, ?)
-		`, nodeID, HealthStatusDead, result.LatencyMs, result.ErrorMessage)
+		_ = m.recordHealth(ctx, nodeID, HealthStatusDead, result)
 		return &HealthStatus{
 			NodeID: nodeID, Status: HealthStatusDead,
 			LatencyMs: result.LatencyMs, LastCheck: time.Now(),
@@ -106,34 +70,7 @@ func (m *Manager) CheckNodeHealth(ctx context.Context, nodeID string) (*HealthSt
 	}
 
 	now := time.Now()
-	if result.Healthy {
-		if result.CapacityTotal > 0 {
-			_, err = m.db.ExecContext(ctx, `
-				UPDATE cluster_nodes
-				SET health_status = ?, last_health_check = ?, last_seen = ?, latency_ms = ?,
-				    capacity_total = ?, capacity_used = ?, bucket_count = ?, updated_at = ?,
-				    unavailable_since = NULL
-				WHERE id = ?
-			`, status, now, now, result.LatencyMs, result.CapacityTotal, result.CapacityUsed, result.BucketCount, now, nodeID)
-		} else {
-			_, err = m.db.ExecContext(ctx, `
-				UPDATE cluster_nodes
-				SET health_status = ?, last_health_check = ?, last_seen = ?, latency_ms = ?,
-				    bucket_count = ?, updated_at = ?, unavailable_since = NULL
-				WHERE id = ?
-			`, status, now, now, result.LatencyMs, result.BucketCount, now, nodeID)
-		}
-	} else {
-		// Set unavailable_since only on transition (preserve the original
-		// outage start across repeated failed probes).
-		_, err = m.db.ExecContext(ctx, `
-			UPDATE cluster_nodes
-			SET health_status = ?, last_health_check = ?, latency_ms = ?, updated_at = ?,
-			    unavailable_since = COALESCE(unavailable_since, ?)
-			WHERE id = ?
-		`, status, now, result.LatencyMs, now, now, nodeID)
-	}
-	if err != nil {
+	if err := m.storeHealth(ctx, nodeID, status, result, now); err != nil {
 		return nil, fmt.Errorf("failed to update node health: %w", err)
 	}
 	if status != node.HealthStatus {
@@ -142,49 +79,115 @@ func (m *Manager) CheckNodeHealth(ctx context.Context, nodeID string) (*HealthSt
 	if (&Node{HealthStatus: status}).InService() {
 		m.catchUpReplica(ctx, nodeID)
 	}
-
-	if m.storagePressureFn != nil {
-		threshold, _ := m.loadStoragePressureThresholds(ctx)
-		var event *StoragePressureEvent
-		switch {
-		case node.HealthStatus != HealthStatusStoragePressure && status == HealthStatusStoragePressure:
-			event = &StoragePressureEvent{
-				NodeID: nodeID, NodeName: node.Name,
-				Kind:             "node_storage_pressure",
-				UsagePercent:     usagePct,
-				ThresholdPercent: threshold,
-			}
-		case node.HealthStatus == HealthStatusStoragePressure && status != HealthStatusStoragePressure:
-			event = &StoragePressureEvent{
-				NodeID: nodeID, NodeName: node.Name,
-				Kind:             "node_storage_pressure_resolved",
-				UsagePercent:     usagePct,
-				ThresholdPercent: threshold,
-			}
-		}
-		if event != nil {
-			m.emitStoragePressure(*event)
-		}
+	if event := pressureEvent(node, status, usagePct, threshold); event != nil && m.storagePressureFn != nil {
+		m.emitStoragePressure(*event)
 	}
-
-	// Record health check in history
-	_, err = m.db.ExecContext(ctx, `
-		INSERT INTO cluster_health_history (node_id, health_status, latency_ms, error_message)
-		VALUES (?, ?, ?, ?)
-	`, nodeID, status, result.LatencyMs, result.ErrorMessage)
-	if err != nil {
+	if err := m.recordHealth(ctx, nodeID, status, result); err != nil {
 		m.log.WithError(err).Warn("Failed to record health check history")
 	}
-
-	healthStatus := &HealthStatus{
+	return &HealthStatus{
 		NodeID:       nodeID,
 		Status:       status,
 		LatencyMs:    result.LatencyMs,
 		LastCheck:    now,
 		ErrorMessage: result.ErrorMessage,
-	}
+	}, nil
+}
 
-	return healthStatus, nil
+// probeStatus is the health a probe gives a node that had health was, and its
+// disk usage in percent. A full disk outweighs a slow answer: a slow node
+// takes new data, one under storage pressure does not. A node under pressure
+// stays so until its usage drops below release.
+func probeStatus(was string, result *HealthCheckResult, threshold, release float64) (string, float64) {
+	usagePct := 0.0
+	if result.CapacityTotal > 0 {
+		usagePct = float64(result.CapacityUsed) / float64(result.CapacityTotal) * 100
+	}
+	switch {
+	case !result.Healthy:
+		return HealthStatusUnavailable, usagePct
+	case result.CapacityTotal > 0 && usagePct >= threshold,
+		result.CapacityTotal > 0 && was == HealthStatusStoragePressure && usagePct >= release:
+		return HealthStatusStoragePressure, usagePct
+	case result.LatencyMs > 1000:
+		return HealthStatusDegraded, usagePct
+	}
+	return HealthStatusHealthy, usagePct
+}
+
+// noteDrain records what a probe says of a drained node's move of its data.
+func (m *Manager) noteDrain(node *Node, result *HealthCheckResult) {
+	if !node.Drained {
+		return
+	}
+	m.noteDrainDone(node.ID, result.DrainDone)
+	if result.Healthy {
+		m.noteDrainProgress(node.ID, result.Drain)
+	}
+}
+
+// staysDead reports whether a node dead by this node's own probes stays dead.
+// It is back in service once it answers again, and is caught up from its
+// first missed write; a drained node stays dead.
+func staysDead(node *Node, result *HealthCheckResult) bool {
+	return node.HealthStatus == HealthStatusDead && (node.Drained || !result.Healthy)
+}
+
+// storeHealth records what a probe found of a node. A probe that gives no
+// capacity keeps the last one; an outage starts at the first failed probe.
+func (m *Manager) storeHealth(ctx context.Context, nodeID, status string, result *HealthCheckResult, now time.Time) error {
+	var err error
+	switch {
+	case !result.Healthy:
+		_, err = m.db.ExecContext(ctx, `
+			UPDATE cluster_nodes
+			SET health_status = ?, last_health_check = ?, latency_ms = ?, updated_at = ?,
+			    unavailable_since = COALESCE(unavailable_since, ?)
+			WHERE id = ?
+		`, status, now, result.LatencyMs, now, now, nodeID)
+	case result.CapacityTotal > 0:
+		_, err = m.db.ExecContext(ctx, `
+			UPDATE cluster_nodes
+			SET health_status = ?, last_health_check = ?, last_seen = ?, latency_ms = ?,
+			    capacity_total = ?, capacity_used = ?, bucket_count = ?, updated_at = ?,
+			    unavailable_since = NULL
+			WHERE id = ?
+		`, status, now, now, result.LatencyMs, result.CapacityTotal, result.CapacityUsed, result.BucketCount, now, nodeID)
+	default:
+		_, err = m.db.ExecContext(ctx, `
+			UPDATE cluster_nodes
+			SET health_status = ?, last_health_check = ?, last_seen = ?, latency_ms = ?,
+			    bucket_count = ?, updated_at = ?, unavailable_since = NULL
+			WHERE id = ?
+		`, status, now, now, result.LatencyMs, result.BucketCount, now, nodeID)
+	}
+	return err
+}
+
+// pressureEvent is the event of a node going into or out of storage pressure;
+// nil when it did neither.
+func pressureEvent(node *Node, status string, usagePct, threshold float64) *StoragePressureEvent {
+	under := status == HealthStatusStoragePressure
+	if under == (node.HealthStatus == HealthStatusStoragePressure) {
+		return nil
+	}
+	kind := "node_storage_pressure"
+	if !under {
+		kind = "node_storage_pressure_resolved"
+	}
+	return &StoragePressureEvent{
+		NodeID: node.ID, NodeName: node.Name, Kind: kind,
+		UsagePercent: usagePct, ThresholdPercent: threshold,
+	}
+}
+
+// recordHealth adds a probe to the node's health history.
+func (m *Manager) recordHealth(ctx context.Context, nodeID, status string, result *HealthCheckResult) error {
+	_, err := m.db.ExecContext(ctx, `
+		INSERT INTO cluster_health_history (node_id, health_status, latency_ms, error_message)
+		VALUES (?, ?, ?, ?)
+	`, nodeID, status, result.LatencyMs, result.ErrorMessage)
+	return err
 }
 
 // emitStoragePressure calls the emitter inline; the emitter contract forbids

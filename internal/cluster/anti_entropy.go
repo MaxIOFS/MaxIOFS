@@ -512,7 +512,7 @@ func (s *AntiEntropyScrubber) executeCycle(ctx context.Context, cp *ScrubCheckpo
 				objects = modifiedSince(objects, cp.Since)
 			}
 			if len(objects) > 0 {
-				peers, err := s.healthyPeers(ctx, localID)
+				peers, err := s.mgr.healthyPeers(ctx, localID)
 				if err != nil || len(peers) == 0 {
 					logrus.WithError(err).Warn("AntiEntropyScrubber: no healthy peers, aborting cycle")
 					return fmt.Errorf("no healthy peers")
@@ -545,29 +545,53 @@ func (s *AntiEntropyScrubber) executeCycle(ctx context.Context, cp *ScrubCheckpo
 // before the second of the delete — the rule the scrubber applies to deletes —
 // so a key the node wrote after the delete, during a partition, is kept.
 func (s *AntiEntropyScrubber) replayDeletes(ctx context.Context, client *ProxyClient, node *Node, localID string, since time.Time) error {
-	type keyDelete struct {
-		key       string
-		deletedAt int64
+	versions, keys, err := s.deletionsSince(ctx, since)
+	if err != nil {
+		return err
 	}
+	var errs error
+	for _, v := range versions {
+		errs = errors.Join(errs, sendHADelete(ctx, client, node, localID, v.bucket, v.key, v.versionID, "", time.Unix(v.deletedAt, 0)))
+	}
+	batch := s.cycleBatchSize(ctx)
+	for bucketPath, deletes := range keys {
+		for start := 0; start < len(deletes); start += batch {
+			errs = errors.Join(errs, s.replayKeyDeletes(ctx, client, node, localID, bucketPath, deletes[start:min(start+batch, len(deletes))]))
+		}
+	}
+	return errs
+}
+
+// keyDelete is a delete of a whole key recorded here.
+type keyDelete struct {
+	key       string
+	deletedAt int64
+}
+
+// versionDelete is a delete of one version recorded here.
+type versionDelete struct {
+	bucket, key, versionID string
+	deletedAt              int64
+}
+
+// deletionsSince reads the deletes of objects recorded here since the given
+// time: those of one version, and those of a whole key by bucket.
+func (s *AntiEntropyScrubber) deletionsSince(ctx context.Context, since time.Time) ([]versionDelete, map[string][]keyDelete, error) {
 	rows, err := s.mgr.db.QueryContext(ctx, `
 		SELECT entity_type, entity_id, deleted_at FROM cluster_deletion_log
 		WHERE entity_type IN (?, ?) AND deleted_at >= ?`,
 		EntityTypeObject, EntityTypeObjectVersion, since.Unix())
 	if err != nil {
-		return fmt.Errorf("read deletion log: %w", err)
+		return nil, nil, fmt.Errorf("read deletion log: %w", err)
 	}
-	type versionDelete struct {
-		bucket, key, versionID string
-		deletedAt              int64
-	}
+	defer rows.Close()
 	var versions []versionDelete
 	keys := make(map[string][]keyDelete)
 	for rows.Next() {
 		var entityType, entityID string
 		var deletedAt int64
 		if err := rows.Scan(&entityType, &entityID, &deletedAt); err != nil {
-			rows.Close()
-			return fmt.Errorf("read deletion log: %w", err)
+			return nil, nil, fmt.Errorf("read deletion log: %w", err)
 		}
 		if entityType == EntityTypeObjectVersion {
 			if b, k, v, ok := DecodeObjectVersionTombstoneID(entityID); ok {
@@ -577,49 +601,52 @@ func (s *AntiEntropyScrubber) replayDeletes(ctx context.Context, client *ProxyCl
 			keys[b] = append(keys[b], keyDelete{k, deletedAt})
 		}
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read deletion log: %w", err)
+		return nil, nil, fmt.Errorf("read deletion log: %w", err)
 	}
+	return versions, keys, nil
+}
 
-	var errs error
-	for _, v := range versions {
-		errs = errors.Join(errs, sendHADelete(ctx, client, node, localID, v.bucket, v.key, v.versionID, "", time.Unix(v.deletedAt, 0)))
+// replayKeyDeletes sends node the deletes of keys of bucketPath that its copy
+// predates, while the key is still deleted here.
+func (s *AntiEntropyScrubber) replayKeyDeletes(ctx context.Context, client *ProxyClient, node *Node, localID, bucketPath string, deletes []keyDelete) error {
+	there, err := peerCopies(ctx, client, node, localID, bucketPath, deletes)
+	if err != nil {
+		return err
 	}
-	batch := s.cycleBatchSize(ctx)
-	for bucketPath, deletes := range keys {
-		for start := 0; start < len(deletes); start += batch {
-			chunk := deletes[start:min(start+batch, len(deletes))]
-			names := make([]string, len(chunk))
-			for i, d := range chunk {
-				names[i] = d.key
-			}
-			entries, _, err := fetchPeerChecksums(ctx, client, node, localID, bucketPath, names, false)
-			if err != nil {
-				errs = errors.Join(errs, err)
-				continue
-			}
-			there := make(map[string]ChecksumEntry, len(entries))
-			for _, e := range entries {
-				there[e.Key] = e
-			}
-			for _, d := range chunk {
-				e, ok := there[d.key]
-				if !ok || !e.Found || e.LastModified >= d.deletedAt {
-					continue
-				}
-				marker, markedAt, live, err := s.deletedHere(ctx, bucketPath, d.key)
-				if err != nil {
-					errs = errors.Join(errs, err)
-					continue
-				}
-				if !live {
-					errs = errors.Join(errs, sendHADelete(ctx, client, node, localID, bucketPath, d.key, "", marker, markedAt))
-				}
-			}
+	var errs error
+	for _, d := range deletes {
+		e, ok := there[d.key]
+		if !ok || !e.Found || e.LastModified >= d.deletedAt {
+			continue
+		}
+		marker, markedAt, live, err := s.deletedHere(ctx, bucketPath, d.key)
+		if err != nil {
+			errs = errors.Join(errs, err)
+			continue
+		}
+		if !live {
+			errs = errors.Join(errs, sendHADelete(ctx, client, node, localID, bucketPath, d.key, "", marker, markedAt))
 		}
 	}
 	return errs
+}
+
+// peerCopies is what node holds of the keys of deletes, by key.
+func peerCopies(ctx context.Context, client *ProxyClient, node *Node, localID, bucketPath string, deletes []keyDelete) (map[string]ChecksumEntry, error) {
+	names := make([]string, len(deletes))
+	for i, d := range deletes {
+		names[i] = d.key
+	}
+	entries, _, err := fetchPeerChecksums(ctx, client, node, localID, bucketPath, names, false)
+	if err != nil {
+		return nil, err
+	}
+	there := make(map[string]ChecksumEntry, len(entries))
+	for _, e := range entries {
+		there[e.Key] = e
+	}
+	return there, nil
 }
 
 // deletedHere reports whether key is live on this node and, when it is not and
@@ -1227,23 +1254,8 @@ func urlEscapeBucket(b string) string {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers: peers, config, checkpoint persistence
+// Helpers: config, checkpoint persistence
 // ---------------------------------------------------------------------------
-
-func (s *AntiEntropyScrubber) healthyPeers(ctx context.Context, localID string) ([]*Node, error) {
-	healthy, err := s.mgr.GetHealthyNodes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	// Every node holds every entry.
-	peers := make([]*Node, 0, len(healthy))
-	for _, n := range healthy {
-		if n.ID != localID {
-			peers = append(peers, n)
-		}
-	}
-	return peers, nil
-}
 
 func (s *AntiEntropyScrubber) scrubEnabled(ctx context.Context) bool {
 	v, err := GetGlobalConfig(ctx, s.mgr.db, "ha.scrub_enabled")

@@ -423,8 +423,28 @@ func (r *placementRepair) repairWrite(ctx context.Context, bucket, key string, v
 // the write.
 func (r *placementRepair) repairCopies(ctx context.Context, bucket, key string, v object.ObjectVersion, factor int) (bool, error) {
 	class := r.view.of(v.StorageClass)
-	var kept, staying []string
-	for _, id := range v.Locations {
+	kept, staying := r.copyHolders(v.Locations, class)
+	if !r.repairsCopies(v.Locations, kept, staying, factor) {
+		return true, nil
+	}
+	if held, err := r.writer.HoldsData(ctx, bucket, key, v.VersionID); err != nil || !held {
+		return err != nil, err
+	}
+	gen, locations := r.newCopies(ctx, bucket, key, v, class, kept, staying, factor)
+	here := slices.Contains(locations, r.localID)
+	if gen == v.LocationsGen && slices.Equal(locations, v.Locations) {
+		return here, nil
+	}
+	if err := r.ha.SetLocations(ctx, bucket, key, locationsChange(v, locations, gen+1)); err != nil {
+		return true, err
+	}
+	return here, nil
+}
+
+// copyHolders are the holders of a write's copies that are kept, neither
+// removed nor dead, and of those the ones that stay: of the class, not drained.
+func (r *placementRepair) copyHolders(locations []string, class string) (kept, staying []string) {
+	for _, id := range locations {
 		n, ok := r.nodes[id]
 		if !ok || n.HealthStatus == HealthStatusDead {
 			continue
@@ -434,16 +454,23 @@ func (r *placementRepair) repairCopies(ctx context.Context, bucket, key string, 
 			staying = append(staying, id)
 		}
 	}
-	if len(kept) == 0 || slices.Min(kept) != r.localID {
-		return true, nil
-	}
-	if len(kept) == len(v.Locations) && len(staying) == len(kept) && len(kept) == factor {
-		return true, nil
-	}
-	if held, err := r.writer.HoldsData(ctx, bucket, key, v.VersionID); err != nil || !held {
-		return err != nil, err
-	}
+	return kept, staying
+}
 
+// repairsCopies reports whether this node repairs the copies of a write: it is
+// the first of the holders kept, and a holder is gone, out of the class or
+// drained, or the copies are not the factor's.
+func (r *placementRepair) repairsCopies(locations, kept, staying []string, factor int) bool {
+	if len(kept) == 0 || slices.Min(kept) != r.localID {
+		return false
+	}
+	return len(kept) != len(locations) || len(staying) != len(kept) || len(kept) != factor
+}
+
+// newCopies gives a write the factor's copies: on nodes of its class first,
+// short of them on the holders kept, then on nodes of other classes. It gives
+// the generation of the copies made and the nodes that are to hold them.
+func (r *placementRepair) newCopies(ctx context.Context, bucket, key string, v object.ObjectVersion, class string, kept, staying []string, factor int) (int64, []string) {
 	gen, locations := r.copyTo(ctx, bucket, key, v, r.classCandidates(class, true), slices.Clone(staying), factor, v.LocationsGen)
 	if len(locations) < factor {
 		for _, id := range kept {
@@ -455,15 +482,7 @@ func (r *placementRepair) repairCopies(ctx context.Context, bucket, key string, 
 	if len(locations) < factor {
 		gen, locations = r.copyTo(ctx, bucket, key, v, r.classCandidates(class, false), locations, factor, gen)
 	}
-	locations = r.keep(locations, factor, class)
-	here := slices.Contains(locations, r.localID)
-	if gen == v.LocationsGen && slices.Equal(locations, v.Locations) {
-		return here, nil
-	}
-	if err := r.ha.SetLocations(ctx, bucket, key, locationsChange(v, locations, gen+1)); err != nil {
-		return true, err
-	}
-	return here, nil
+	return gen, r.keep(locations, factor, class)
 }
 
 // copyTo makes new copies of write v on nodes until locations reach the

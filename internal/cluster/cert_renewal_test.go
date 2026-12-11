@@ -102,6 +102,25 @@ func TestANodeCertificateFarFromItsEndIsKept(t *testing.T) {
 	assert.Equal(t, current, storedNodeCert(t, m))
 }
 
+// A renewal that fails keeps the certificate the node stores and serves.
+func TestAFailedRenewalKeepsTheCertificate(t *testing.T) {
+	for name, breakIt := range map[string]string{
+		"unreadable certificate": `UPDATE cluster_config SET node_cert = 'not a certificate'`,
+		"node not listed":        `DELETE FROM cluster_nodes`,
+		"CA key not a key":       `UPDATE cluster_config SET ca_key = 'not a key'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, _ := renewalNode(t, 10*24*time.Hour)
+			_, err := m.db.Exec(breakIt)
+			require.NoError(t, err)
+			stored, served := storedNodeCert(t, m), m.currentCert.Load()
+			m.checkAndRenewCert()
+			assert.Equal(t, stored, storedNodeCert(t, m))
+			assert.Same(t, served, m.currentCert.Load())
+		})
+	}
+}
+
 // A node joined with an earlier release, without the CA key, takes it from a
 // node that holds it and renews its certificate, one that ended too. A key
 // that is not its CA's is not taken.

@@ -100,64 +100,20 @@ func (m *STSSessionSyncManager) syncLoop(ctx context.Context, interval time.Dura
 
 // syncAllSessions sends one batch to every healthy peer.
 func (m *STSSessionSyncManager) syncAllSessions(ctx context.Context) {
-	if !m.clusterManager.IsClusterEnabled() {
-		return
-	}
-
-	localNodeID, err := m.clusterManager.GetLocalNodeID(ctx)
-	if err != nil {
-		m.log.WithError(err).Error("Failed to get local node ID")
-		return
-	}
-
-	nodes, err := m.clusterManager.GetHealthyNodes(ctx)
-	if err != nil {
-		m.log.WithError(err).Error("Failed to get healthy nodes")
-		return
-	}
-
-	var targetNodes []*Node
-	for _, node := range nodes {
-		if node.ID != localNodeID {
-			targetNodes = append(targetNodes, node)
-		}
-	}
+	localNodeID, targetNodes := m.targets(ctx)
 	if len(targetNodes) == 0 {
 		return
 	}
-
 	m.pruneStaleTombstones(ctx)
-
-	sessions, err := m.listLocalSessions(ctx)
-	if err != nil {
-		m.log.WithError(err).Error("Failed to list local STS sessions")
+	payload := m.payload(ctx)
+	if payload == nil {
 		return
 	}
-
-	deletions, err := ListDeletions(ctx, m.db, EntityTypeSTSSession)
-	if err != nil {
-		m.log.WithError(err).Error("Failed to list STS session tombstones")
-		return
-	}
-	deletedIDs := make([]string, 0, len(deletions))
-	deletedAt := make(map[string]int64, len(deletions))
-	for _, d := range deletions {
-		deletedIDs = append(deletedIDs, d.EntityID)
-		deletedAt[d.EntityID] = d.DeletedAt
-	}
-
-	if len(sessions) == 0 && len(deletedIDs) == 0 {
-		return
-	}
-
-	payload := &STSSessionSyncPayload{Sessions: sessions, Deletions: deletedIDs, DeletedAt: deletedAt}
-
 	nodeToken, err := m.clusterManager.GetLocalNodeToken(ctx)
 	if err != nil {
 		m.log.WithError(err).Error("Failed to get node token for STS session sync")
 		return
 	}
-
 	for _, node := range targetNodes {
 		if err := m.sendToNode(ctx, payload, node, localNodeID, nodeToken); err != nil {
 			m.log.WithFields(logrus.Fields{
@@ -168,12 +124,53 @@ func (m *STSSessionSyncManager) syncAllSessions(ctx context.Context) {
 	}
 }
 
-// listLocalSessions returns every non-expired local session. Expired ones are
-// never propagated — a peer would reject them anyway.
+// targets gives this node's ID and the healthy peers it sends to; none when it
+// is in no cluster.
+func (m *STSSessionSyncManager) targets(ctx context.Context) (string, []*Node) {
+	if !m.clusterManager.IsClusterEnabled() {
+		return "", nil
+	}
+	localNodeID, err := m.clusterManager.GetLocalNodeID(ctx)
+	if err != nil {
+		m.log.WithError(err).Error("Failed to get local node ID")
+		return "", nil
+	}
+	nodes, err := m.clusterManager.healthyPeers(ctx, localNodeID)
+	if err != nil {
+		m.log.WithError(err).Error("Failed to get healthy nodes")
+		return "", nil
+	}
+	return localNodeID, nodes
+}
+
+// payload is the batch sent to the peers: the sessions in force here and the
+// deletions recorded here; nil when there is neither or they cannot be read.
+func (m *STSSessionSyncManager) payload(ctx context.Context) *STSSessionSyncPayload {
+	sessions, err := m.listLocalSessions(ctx)
+	if err != nil {
+		m.log.WithError(err).Error("Failed to list local STS sessions")
+		return nil
+	}
+	deletions, err := ListDeletions(ctx, m.db, EntityTypeSTSSession)
+	if err != nil {
+		m.log.WithError(err).Error("Failed to list STS session tombstones")
+		return nil
+	}
+	if len(sessions) == 0 && len(deletions) == 0 {
+		return nil
+	}
+	p := &STSSessionSyncPayload{Sessions: sessions, Deletions: make([]string, 0, len(deletions)), DeletedAt: make(map[string]int64, len(deletions))}
+	for _, d := range deletions {
+		p.Deletions = append(p.Deletions, d.EntityID)
+		p.DeletedAt[d.EntityID] = d.DeletedAt
+	}
+	return p
+}
+
 func (m *STSSessionSyncManager) listLocalSessions(ctx context.Context) ([]*STSSessionData, error) {
 	rows, err := m.db.QueryContext(ctx, `
-		SELECT temp_access_key_id, secret_access_key, session_token, user_id, session_policy,
-		       role_arn, role_session_name, policy_mode, created_at, expires_at
+		SELECT temp_access_key_id, secret_access_key, session_token, user_id, COALESCE(session_policy, ''),
+		       COALESCE(role_arn, ''), COALESCE(role_session_name, ''), policy_mode, created_at, expires_at
 		FROM sts_sessions
 		WHERE expires_at > ?
 	`, time.Now().Unix())
@@ -185,20 +182,10 @@ func (m *STSSessionSyncManager) listLocalSessions(ctx context.Context) ([]*STSSe
 	var sessions []*STSSessionData
 	for rows.Next() {
 		var s STSSessionData
-		var policy, roleARN, roleSessionName sql.NullString
 		if err := rows.Scan(&s.TempAccessKeyID, &s.SecretAccessKey, &s.SessionToken,
-			&s.UserID, &policy, &roleARN, &roleSessionName, &s.PolicyMode,
+			&s.UserID, &s.SessionPolicy, &s.RoleARN, &s.RoleSessionName, &s.PolicyMode,
 			&s.CreatedAt, &s.ExpiresAt); err != nil {
 			return nil, err
-		}
-		if policy.Valid {
-			s.SessionPolicy = policy.String
-		}
-		if roleARN.Valid {
-			s.RoleARN = roleARN.String
-		}
-		if roleSessionName.Valid {
-			s.RoleSessionName = roleSessionName.String
 		}
 		sessions = append(sessions, &s)
 	}

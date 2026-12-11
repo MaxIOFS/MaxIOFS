@@ -295,10 +295,9 @@ func TestHealthyPeers_EveryOtherHealthyNode(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	scrubber := NewAntiEntropyScrubber(nil, nil, mgr, newFakeRawKV())
 	localID, err := mgr.GetLocalNodeID(ctx)
 	require.NoError(t, err)
-	peers, err := scrubber.healthyPeers(ctx, localID)
+	peers, err := mgr.healthyPeers(ctx, localID)
 	require.NoError(t, err)
 	require.Len(t, peers, 3)
 	for _, p := range peers {
@@ -306,7 +305,7 @@ func TestHealthyPeers_EveryOtherHealthyNode(t *testing.T) {
 	}
 
 	require.NoError(t, mgr.SetReplicationFactor(ctx, 1))
-	peers, err = scrubber.healthyPeers(ctx, localID)
+	peers, err = mgr.healthyPeers(ctx, localID)
 	require.NoError(t, err)
 	assert.Len(t, peers, 3)
 }

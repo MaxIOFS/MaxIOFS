@@ -181,6 +181,34 @@ func TestTheShardOfARemovedNodeIsMadeAgain(t *testing.T) {
 	assert.True(t, bytes.Equal(data, getBytes(t, spare.s3, "spare", "k")), "read with the rebuilt shard")
 }
 
+// A drained node that repairs its write's shards keeps its own while no node
+// can take it, and is not empty; once a node takes it, it is.
+func TestADrainedNodeKeepsAShardNoNodeCouldTake(t *testing.T) {
+	c, spare, locations, _ := fourWithASpare(t)
+	ctx := context.Background()
+	drained := c.byID(slices.Min(locations)) // the first holder repairs
+	for _, n := range c.nodes {
+		_, err := n.db.Exec(`UPDATE cluster_nodes SET drained = 1 WHERE id = ?`, drained.id)
+		require.NoError(t, err)
+	}
+	held := drained.shardsHeld(t, "spare", "k", "")
+	require.Len(t, held, 1)
+
+	before := drained.entry(t, "spare", "k")
+	spare.down.Store(true)
+	assert.Error(t, drained.haSyncWorker.RepairPlacement(ctx))
+	assert.Equal(t, held, drained.shardsHeld(t, "spare", "k", ""))
+	after := drained.entry(t, "spare", "k")
+	assert.Equal(t, before.Locations, after.Locations)
+	assert.Equal(t, before.LocationsGen, after.LocationsGen, "nothing moved, nothing recorded")
+	assert.False(t, drained.clusterManager.LocalDrainDone(ctx))
+
+	spare.down.Store(false)
+	require.NoError(t, drained.haSyncWorker.RepairPlacement(ctx))
+	assert.Equal(t, held, spare.shardsHeld(t, "spare", "k", ""))
+	assert.True(t, drained.clusterManager.LocalDrainDone(ctx))
+}
+
 // A drained node's shard is moved to a node holding none of the write before
 // the drained node leaves service.
 func TestADrainedNodesShardIsMoved(t *testing.T) {

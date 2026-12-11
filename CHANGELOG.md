@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PutBucketLogging` without a target bucket is refused instead of turning the access logs off.
 - A retention without a valid mode or date, and a batch delete with no keys or more than 1,000, are refused with `MalformedXML`, as in AWS; a batch delete says which of the versions it deleted were delete markers.
 - S3 Select reads a CSV divided by tabs or spaces with empty fields, one that repeats a column name, and delimiters of more than one byte.
+- A cluster sync resumed after the bucket it stopped in was deleted sends every object of the other buckets, and keeps the count of objects it sent before.
 
 ## [1.12.0] - 2026-12-11
 

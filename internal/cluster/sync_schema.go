@@ -14,38 +14,25 @@ import (
 // The name is kept for backwards compatibility with existing test setups.
 func InitReplicationSchema(db *sql.DB) error {
 	ctx := context.Background()
-
-	if err := createClusterTenantSyncTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_tenant_sync table: %w", err)
+	for _, t := range []struct {
+		name   string
+		create func(context.Context, *sql.DB) error
+	}{
+		{"cluster_tenant_sync", createClusterTenantSyncTable},
+		{"cluster_user_sync", createClusterUserSyncTable},
+		{"cluster_access_key_sync", createClusterAccessKeySyncTable},
+		{"cluster_bucket_permission_sync", createClusterBucketPermissionSyncTable},
+		{"cluster_idp_provider_sync", createClusterIDPProviderSyncTable},
+		{"cluster_group_mapping_sync", createClusterGroupMappingSyncTable},
+		{"cluster_group_sync", createClusterGroupSyncTable},
+		{"cluster_global_config", createClusterGlobalConfigTable},
+		{"cluster_deletion_log", createClusterDeletionLogTable},
+		{"ha_scrub_runs", createHAScrubRunsTable},
+	} {
+		if err := t.create(ctx, db); err != nil {
+			return fmt.Errorf("failed to create %s table: %w", t.name, err)
+		}
 	}
-	if err := createClusterUserSyncTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_user_sync table: %w", err)
-	}
-	if err := createClusterAccessKeySyncTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_access_key_sync table: %w", err)
-	}
-	if err := createClusterBucketPermissionSyncTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_bucket_permission_sync table: %w", err)
-	}
-	if err := createClusterIDPProviderSyncTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_idp_provider_sync table: %w", err)
-	}
-	if err := createClusterGroupMappingSyncTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_group_mapping_sync table: %w", err)
-	}
-	if err := createClusterGroupSyncTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_group_sync table: %w", err)
-	}
-	if err := createClusterGlobalConfigTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_global_config table: %w", err)
-	}
-	if err := createClusterDeletionLogTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create cluster_deletion_log table: %w", err)
-	}
-	if err := createHAScrubRunsTable(ctx, db); err != nil {
-		return fmt.Errorf("failed to create ha_scrub_runs table: %w", err)
-	}
-
 	return nil
 }
 

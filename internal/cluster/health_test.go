@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -664,4 +665,111 @@ func TestCleanupHealthHistory_EmptyTable(t *testing.T) {
 	err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cluster_health_history").Scan(&count)
 	require.NoError(t, err)
 	assert.Equal(t, 0, count)
+}
+
+// A probe gives a node its health: a full disk outweighs a slow answer, and a
+// node under storage pressure stays so until its usage drops below release.
+func TestAProbeGivesTheNodeItsHealth(t *testing.T) {
+	probe := func(used int64, latency int) *HealthCheckResult {
+		return &HealthCheckResult{Healthy: true, CapacityTotal: 100, CapacityUsed: used, LatencyMs: latency}
+	}
+	for _, c := range []struct {
+		name, was string
+		result    *HealthCheckResult
+		want      string
+	}{
+		{"no answer", HealthStatusHealthy, &HealthCheckResult{}, HealthStatusUnavailable},
+		{"at the threshold", HealthStatusHealthy, probe(90, 5), HealthStatusStoragePressure},
+		{"below it", HealthStatusHealthy, probe(89, 5), HealthStatusHealthy},
+		{"under pressure, above release", HealthStatusStoragePressure, probe(85, 5), HealthStatusStoragePressure},
+		{"under pressure, below release", HealthStatusStoragePressure, probe(84, 5), HealthStatusHealthy},
+		{"above release, not under pressure", HealthStatusHealthy, probe(86, 5), HealthStatusHealthy},
+		{"no capacity given", HealthStatusStoragePressure, &HealthCheckResult{Healthy: true}, HealthStatusHealthy},
+		{"slow", HealthStatusHealthy, probe(10, 1001), HealthStatusDegraded},
+		{"not slow", HealthStatusHealthy, probe(10, 1000), HealthStatusHealthy},
+		{"full and slow", HealthStatusHealthy, probe(95, 2000), HealthStatusStoragePressure},
+	} {
+		got, _ := probeStatus(c.was, c.result, 90, 85)
+		assert.Equal(t, c.want, got, c.name)
+	}
+	got, _ := probeStatus(HealthStatusStoragePressure, &HealthCheckResult{Healthy: true}, 90, 0)
+	assert.Equal(t, HealthStatusHealthy, got, "no capacity given, release at 0")
+	_, usage := probeStatus(HealthStatusHealthy, probe(25, 5), 90, 85)
+	assert.Equal(t, 25.0, usage)
+}
+
+// A node going into storage pressure or out of it raises an event; staying
+// as it was raises none.
+func TestStoragePressureChangesRaiseAnEvent(t *testing.T) {
+	node := func(status string) *Node { return &Node{ID: "n", Name: "node", HealthStatus: status} }
+	assert.Nil(t, pressureEvent(node(HealthStatusHealthy), HealthStatusDegraded, 50, 90))
+	assert.Nil(t, pressureEvent(node(HealthStatusStoragePressure), HealthStatusStoragePressure, 95, 90))
+	assert.Equal(t, &StoragePressureEvent{NodeID: "n", NodeName: "node", Kind: "node_storage_pressure", UsagePercent: 95, ThresholdPercent: 90},
+		pressureEvent(node(HealthStatusHealthy), HealthStatusStoragePressure, 95, 90))
+	assert.Equal(t, &StoragePressureEvent{NodeID: "n", NodeName: "node", Kind: "node_storage_pressure_resolved", UsagePercent: 80, ThresholdPercent: 90},
+		pressureEvent(node(HealthStatusStoragePressure), HealthStatusHealthy, 80, 90))
+}
+
+// A drained node that does not answer a probe keeps the progress of its drain
+// it last gave, and is not taken for done.
+func TestADrainedNodeThatDoesNotAnswerKeepsItsProgress(t *testing.T) {
+	db, cleanup := setupHealthTestDB(t)
+	defer cleanup()
+	manager := createTestHealthManager(t, db)
+	ctx := context.Background()
+	var silent atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if silent.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `{"drain_done":true,"drain":{"total_objects":10,"remaining_objects":4}}`)
+	}))
+	defer server.Close()
+	node := &Node{Name: "drained", Endpoint: server.URL, NodeToken: "t"}
+	require.NoError(t, manager.AddNode(ctx, node))
+	_, err := db.Exec(`UPDATE cluster_nodes SET drained = 1 WHERE id = ?`, node.ID)
+	require.NoError(t, err)
+
+	_, err = manager.CheckNodeHealth(ctx, node.ID)
+	require.NoError(t, err)
+	require.NotNil(t, manager.DrainProgressOf(node.ID))
+	assert.True(t, manager.drainDone(node.ID))
+
+	silent.Store(true)
+	_, err = manager.CheckNodeHealth(ctx, node.ID)
+	require.NoError(t, err)
+	progress := manager.DrainProgressOf(node.ID)
+	require.NotNil(t, progress, "the progress it last gave is kept")
+	assert.Equal(t, int64(4), progress.RemainingObjects)
+	assert.False(t, manager.drainDone(node.ID))
+}
+
+// A probe that gives the node's capacity stores it; one that gives none keeps
+// the last.
+func TestAProbeWithoutCapacityKeepsTheLast(t *testing.T) {
+	db, cleanup := setupHealthTestDB(t)
+	defer cleanup()
+	manager := createTestHealthManager(t, db)
+	ctx := context.Background()
+	var bare atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if bare.Load() {
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		fmt.Fprint(w, `{"capacity_total":1000,"capacity_used":400,"bucket_count":3}`)
+	}))
+	defer server.Close()
+	node := &Node{Name: "sized", Endpoint: server.URL, NodeToken: "t"}
+	require.NoError(t, manager.AddNode(ctx, node))
+	for _, b := range []bool{false, true} {
+		bare.Store(b)
+		_, err := manager.CheckNodeHealth(ctx, node.ID)
+		require.NoError(t, err)
+		got, err := manager.GetNode(ctx, node.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1000), got.CapacityTotal, "bare %v", b)
+		assert.Equal(t, int64(400), got.CapacityUsed, "bare %v", b)
+	}
 }

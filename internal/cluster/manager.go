@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/maxiofs/maxiofs/internal/bgwork"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -745,6 +746,16 @@ func (m *Manager) markNodeUnavailable(ctx context.Context, nodeID, reason string
 	}
 }
 
+// healthyPeers gives the nodes in service but localID; every node holds every
+// entry.
+func (m *Manager) healthyPeers(ctx context.Context, localID string) ([]*Node, error) {
+	healthy, err := m.GetHealthyNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(healthy, func(n *Node) bool { return n.ID == localID }), nil
+}
+
 // GetClusterStatus returns overall cluster status
 func (m *Manager) GetClusterStatus(ctx context.Context) (*ClusterStatus, error) {
 	status := &ClusterStatus{
@@ -958,24 +969,40 @@ func (m *Manager) EnsureCAKey(ctx context.Context) {
 
 // checkAndRenewCert checks if the node certificate is expiring soon and renews it.
 func (m *Manager) checkAndRenewCert() {
-	var nodeCert, caCert, caKey string
+	caCert, caKey, due := m.nodeCertDue()
+	if !due || !m.renewNodeCert(caCert, caKey) {
+		return
+	}
+	m.log.Info("Node certificate renewed successfully")
+
+	// Check if CA cert is expiring within 1 year and log a warning
+	caExpiring, err := IsCertExpiringSoon([]byte(caCert), 365)
+	if err == nil && caExpiring {
+		m.log.Warn("Cluster CA certificate is expiring within 1 year — consider regenerating via admin endpoint")
+	}
+}
+
+// nodeCertDue reads the CA and reports whether the node certificate is due for
+// renewal: within 30 days of its end.
+func (m *Manager) nodeCertDue() (caCert, caKey string, due bool) {
+	var nodeCert string
 	err := m.db.QueryRow("SELECT node_cert, ca_cert, ca_key FROM cluster_config LIMIT 1").Scan(
 		&nodeCert, &caCert, &caKey,
 	)
 	if err != nil || nodeCert == "" || caCert == "" || caKey == "" {
-		return
+		return "", "", false
 	}
-
 	expiring, err := IsCertExpiringSoon([]byte(nodeCert), 30)
 	if err != nil {
 		m.log.WithError(err).Warn("Failed to check certificate expiry")
-		return
+		return "", "", false
 	}
+	return caCert, caKey, expiring
+}
 
-	if !expiring {
-		return
-	}
-
+// renewNodeCert gives the node a new certificate of the CA, stores it and
+// serves it. It reports whether it did.
+func (m *Manager) renewNodeCert(caCert, caKey string) bool {
 	m.log.Info("Node certificate expiring soon, renewing...")
 
 	// The node's name for the new cert, and the address the nodes reach it at,
@@ -984,14 +1011,14 @@ func (m *Manager) checkAndRenewCert() {
 	if err := m.db.QueryRow(`SELECT c.node_name, n.endpoint FROM cluster_config c JOIN cluster_nodes n ON n.id = c.node_id LIMIT 1`).
 		Scan(&nodeName, &endpoint); err != nil {
 		m.log.WithError(err).Error("Failed to get node name for cert renewal")
-		return
+		return false
 	}
 
 	// Generate new node cert
 	newCertPEM, newKeyPEM, err := GenerateNodeCert([]byte(caCert), []byte(caKey), nodeName, endpoint)
 	if err != nil {
 		m.log.WithError(err).Error("Failed to generate renewed node certificate")
-		return
+		return false
 	}
 
 	// Parsed before it is stored: the database never holds a certificate the
@@ -999,23 +1026,16 @@ func (m *Manager) checkAndRenewCert() {
 	newCert, err := ParseCertKeyPEM(newCertPEM, newKeyPEM)
 	if err != nil {
 		m.log.WithError(err).Error("Failed to parse renewed certificate")
-		return
+		return false
 	}
 	_, err = m.db.Exec("UPDATE cluster_config SET node_cert = ?, node_key = ?",
 		string(newCertPEM), string(newKeyPEM))
 	if err != nil {
 		m.log.WithError(err).Error("Failed to store renewed certificate in database")
-		return
+		return false
 	}
 	m.currentCert.Store(newCert)
-
-	m.log.Info("Node certificate renewed successfully")
-
-	// Check if CA cert is expiring within 1 year and log a warning
-	caExpiring, err := IsCertExpiringSoon([]byte(caCert), 365)
-	if err == nil && caExpiring {
-		m.log.Warn("Cluster CA certificate is expiring within 1 year — consider regenerating via admin endpoint")
-	}
+	return true
 }
 
 // Close stops the cluster manager and waits for its background goroutines.

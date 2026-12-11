@@ -1,10 +1,15 @@
 package server
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/maxiofs/maxiofs/internal/cluster"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // A protection is taken when the cluster has the nodes it needs, and room for
@@ -50,4 +55,18 @@ func TestAProtectionNeedsItsNodesAndRoomForTheData(t *testing.T) {
 			assert.ErrorContains(t, err, "Insufficient free space", tc.name)
 		}
 	}
+}
+
+// A change of protection that is refused answers 400 and changes nothing.
+func TestARefusedChangeOfProtectionChangesNothing(t *testing.T) {
+	c := newHACluster(t, 2, 1)
+	a := c.nodes[0]
+	for _, body := range []string{`{`, `{"factor":0}`, `{"factor":4}`, `{"factor":3}`, `{"parity":true}`} {
+		w := httptest.NewRecorder()
+		a.handleSetClusterHA(w, asGlobalAdmin(httptest.NewRequest(http.MethodPut, "/api/v1/cluster/ha", strings.NewReader(body)), nil))
+		assert.Equal(t, http.StatusBadRequest, w.Code, body)
+	}
+	p, err := a.clusterManager.GetProtection(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, cluster.Protection{Factor: 1}, p)
 }

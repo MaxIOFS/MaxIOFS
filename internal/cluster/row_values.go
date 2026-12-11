@@ -96,8 +96,8 @@ func scanRows(rows *sql.Rows, table, skip string) ([]map[string]RowValue, error)
 	return out, nil
 }
 
-func tableColumns(ctx context.Context, tx *sql.Tx, table string) (map[string]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+func tableColumns(ctx context.Context, db sqlConn, table string) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
 	if err != nil {
 		return nil, err
 	}

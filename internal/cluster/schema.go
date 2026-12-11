@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 )
@@ -63,375 +64,95 @@ CREATE INDEX IF NOT EXISTS idx_cluster_health_node ON cluster_health_history(nod
 CREATE INDEX IF NOT EXISTS idx_cluster_health_timestamp ON cluster_health_history(timestamp);
 CREATE INDEX IF NOT EXISTS idx_cluster_health_status ON cluster_health_history(health_status);
 
+-- Initial sync jobs: one per node a sync sends the objects to
+CREATE TABLE IF NOT EXISTS ha_sync_jobs (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_node_id          TEXT NOT NULL,
+    status                  TEXT NOT NULL DEFAULT 'running',
+    objects_synced          INTEGER NOT NULL DEFAULT 0,
+    last_checkpoint_bucket  TEXT NOT NULL DEFAULT '',
+    last_checkpoint_key     TEXT NOT NULL DEFAULT '',
+    started_at              TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at            TIMESTAMP,
+    error_message           TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ha_sync_jobs_node   ON ha_sync_jobs(target_node_id);
+CREATE INDEX IF NOT EXISTS idx_ha_sync_jobs_status ON ha_sync_jobs(status);
+
+-- Metadata changes a replica missed, delivered in order when it is back
+CREATE TABLE IF NOT EXISTS ha_pending_metadata_ops (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id    TEXT NOT NULL,
+    bucket     TEXT NOT NULL,
+    op         TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ha_pending_metadata_ops_node ON ha_pending_metadata_ops(node_id, id);
+
+-- Buckets deleted here or reported deleted by another node, dated to the
+-- nanosecond like a bucket's configuration so the two can be ordered
+CREATE TABLE IF NOT EXISTS ha_bucket_tombstones (
+    path       TEXT PRIMARY KEY,
+    deleted_at INTEGER NOT NULL
+);
+
+-- The version of each row every node holds, dated to the nanosecond, and the
+-- deletions of such rows
+CREATE TABLE IF NOT EXISTS ha_row_versions (
+    tbl     TEXT NOT NULL,
+    id      TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tbl, id)
+);
 `
+
+// addedColumns are the columns added to a table after its first release, for
+// the databases made before.
+var addedColumns = []struct{ table, name, definition string }{
+	{"cluster_config", "ca_cert", "TEXT DEFAULT ''"},
+	{"cluster_config", "ca_key", "TEXT DEFAULT ''"},
+	{"cluster_config", "node_cert", "TEXT DEFAULT ''"},
+	{"cluster_config", "node_key", "TEXT DEFAULT ''"},
+	// That this node gave its writes their location (see HASyncWorker.PlaceWrites).
+	{"cluster_config", "writes_placed", "INTEGER NOT NULL DEFAULT 0"},
+	{"cluster_nodes", "is_stale", "BOOLEAN NOT NULL DEFAULT 0"},
+	{"cluster_nodes", "last_local_write_at", "TIMESTAMP"},
+	{"cluster_nodes", "api_url", "TEXT DEFAULT ''"},
+	{"cluster_nodes", "unavailable_since", "TIMESTAMP"},
+	// The modification time (unix seconds) of the earliest write the node
+	// missed while it was not a healthy replica, cleared when it is caught up.
+	{"cluster_nodes", "replica_missed_since", "INTEGER"},
+	// What every node keeps alike of a node: when those fields last changed,
+	// and whether an administrator drained it.
+	{"cluster_nodes", "changed_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"cluster_nodes", "drained", "INTEGER NOT NULL DEFAULT 0"},
+	// When a catch-up of the node began that has not ended.
+	{"cluster_nodes", "replica_catchup_since", "INTEGER"},
+	// The storage class whose data the node keeps.
+	{"cluster_nodes", "storage_class", "TEXT NOT NULL DEFAULT ''"},
+}
 
 // InitSchema initializes the cluster database schema
 func InitSchema(db *sql.DB) error {
-	_, err := db.Exec(Schema)
-	if err != nil {
+	if _, err := db.Exec(Schema); err != nil {
 		return err
 	}
-	if err := applyTLSMigration(db); err != nil {
-		return err
-	}
-	if err := applyStaleNodeMigration(db); err != nil {
-		return err
-	}
-	if err := applyAPIURLMigration(db); err != nil {
-		return err
-	}
-	if err := applySyncJobsMigration(db); err != nil {
-		return err
-	}
-	if err := applyDeadNodeMigration(db); err != nil {
-		return err
-	}
-	if err := applyReplicaCatchUpMigration(db); err != nil {
-		return err
-	}
-	if err := applyMetadataQueueMigration(db); err != nil {
-		return err
-	}
-	if err := applyBucketTombstoneMigration(db); err != nil {
-		return err
-	}
-	if err := applyRowVersionMigration(db); err != nil {
-		return err
-	}
-	if err := applyMembershipMigration(db); err != nil {
-		return err
-	}
-	if err := applyWritesPlacedMigration(db); err != nil {
-		return err
-	}
-	return applyStorageClassMigration(db)
-}
-
-// applyStorageClassMigration adds the storage class whose data a node keeps.
-func applyStorageClassMigration(db *sql.DB) error {
-	rows, err := db.Query("PRAGMA table_info(cluster_nodes)")
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
+	ctx := context.Background()
+	have := map[string]map[string]bool{}
+	for _, c := range addedColumns {
+		if have[c.table] == nil {
+			known, err := tableColumns(ctx, db, c.table)
+			if err != nil {
+				return err
+			}
+			have[c.table] = known
 		}
-		if name == "storage_class" {
-			rows.Close()
-			return nil
-		}
-	}
-	rows.Close()
-	if _, err := db.Exec("ALTER TABLE cluster_nodes ADD COLUMN storage_class TEXT NOT NULL DEFAULT ''"); err != nil {
-		return fmt.Errorf("failed to add column storage_class: %w", err)
-	}
-	return nil
-}
-
-// applyWritesPlacedMigration adds the record that this node gave its writes
-// their location (see HASyncWorker.PlaceWrites).
-func applyWritesPlacedMigration(db *sql.DB) error {
-	rows, err := db.Query("PRAGMA table_info(cluster_config)")
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		if name == "writes_placed" {
-			rows.Close()
-			return nil
-		}
-	}
-	rows.Close()
-	if _, err := db.Exec("ALTER TABLE cluster_config ADD COLUMN writes_placed INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return fmt.Errorf("failed to add column writes_placed: %w", err)
-	}
-	return nil
-}
-
-// applyMembershipMigration adds what every node keeps alike of a node (when
-// those fields last changed, and whether an administrator drained it) and
-// when a catch-up of the node began that has not ended.
-func applyMembershipMigration(db *sql.DB) error {
-	existing := map[string]bool{}
-	rows, err := db.Query("PRAGMA table_info(cluster_nodes)")
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		existing[name] = true
-	}
-	rows.Close()
-	for _, c := range []struct{ name, definition string }{
-		{"changed_at", "changed_at INTEGER NOT NULL DEFAULT 0"},
-		{"drained", "drained INTEGER NOT NULL DEFAULT 0"},
-		{"replica_catchup_since", "replica_catchup_since INTEGER"},
-	} {
-		if existing[c.name] {
+		if have[c.table][c.name] {
 			continue
 		}
-		if _, err := db.Exec("ALTER TABLE cluster_nodes ADD COLUMN " + c.definition); err != nil {
+		if _, err := db.Exec("ALTER TABLE " + c.table + " ADD COLUMN " + c.name + " " + c.definition); err != nil {
 			return fmt.Errorf("failed to add column %s: %w", c.name, err)
-		}
-	}
-	return nil
-}
-
-// applyDeadNodeMigration adds the unavailable_since column needed for the
-// dead-node redistribution loop on existing databases.
-func applyDeadNodeMigration(db *sql.DB) error {
-	var exists bool
-	rows, err := db.Query("PRAGMA table_info(cluster_nodes)")
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dfltValue sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		if name == "unavailable_since" {
-			exists = true
-			break
-		}
-	}
-	rows.Close()
-
-	if !exists {
-		if _, err := db.Exec("ALTER TABLE cluster_nodes ADD COLUMN unavailable_since TIMESTAMP"); err != nil {
-			return fmt.Errorf("failed to add column unavailable_since: %w", err)
-		}
-	}
-	return nil
-}
-
-// applyMetadataQueueMigration creates the queue of metadata changes a replica
-// missed, delivered in order when it is back.
-func applyMetadataQueueMigration(db *sql.DB) error {
-	_, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS ha_pending_metadata_ops (
-			id         INTEGER PRIMARY KEY AUTOINCREMENT,
-			node_id    TEXT NOT NULL,
-			bucket     TEXT NOT NULL,
-			op         TEXT NOT NULL,
-			created_at INTEGER NOT NULL
-		);
-		CREATE INDEX IF NOT EXISTS idx_ha_pending_metadata_ops_node ON ha_pending_metadata_ops(node_id, id);
-	`)
-	return err
-}
-
-// applyBucketTombstoneMigration creates the record of the buckets deleted on
-// this node or reported deleted by another, dated to the nanosecond like a
-// bucket's configuration so the two can be ordered.
-func applyBucketTombstoneMigration(db *sql.DB) error {
-	_, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS ha_bucket_tombstones (
-			path       TEXT PRIMARY KEY,
-			deleted_at INTEGER NOT NULL
-		);
-	`)
-	return err
-}
-
-// applyRowVersionMigration creates the record of the version of each row every
-// node holds, dated to the nanosecond, and of the deletions of such rows.
-func applyRowVersionMigration(db *sql.DB) error {
-	_, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS ha_row_versions (
-			tbl     TEXT NOT NULL,
-			id      TEXT NOT NULL,
-			version INTEGER NOT NULL,
-			deleted INTEGER NOT NULL DEFAULT 0,
-			PRIMARY KEY (tbl, id)
-		);
-	`)
-	return err
-}
-
-// applyReplicaCatchUpMigration adds replica_missed_since to cluster_nodes: the
-// modification time (unix seconds) of the earliest write the node missed while
-// it was not a healthy replica, cleared when it is caught up.
-func applyReplicaCatchUpMigration(db *sql.DB) error {
-	rows, err := db.Query("PRAGMA table_info(cluster_nodes)")
-	if err != nil {
-		return err
-	}
-	exists := false
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dfltValue sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		if name == "replica_missed_since" {
-			exists = true
-		}
-	}
-	rows.Close()
-	if exists {
-		return nil
-	}
-	if _, err := db.Exec("ALTER TABLE cluster_nodes ADD COLUMN replica_missed_since INTEGER"); err != nil {
-		return fmt.Errorf("failed to add column replica_missed_since: %w", err)
-	}
-	return nil
-}
-
-// applySyncJobsMigration creates the ha_sync_jobs table for tracking initial sync state.
-func applySyncJobsMigration(db *sql.DB) error {
-	_, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS ha_sync_jobs (
-			id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-			target_node_id          TEXT NOT NULL,
-			status                  TEXT NOT NULL DEFAULT 'running',
-			objects_synced          INTEGER NOT NULL DEFAULT 0,
-			last_checkpoint_bucket  TEXT NOT NULL DEFAULT '',
-			last_checkpoint_key     TEXT NOT NULL DEFAULT '',
-			started_at              TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			completed_at            TIMESTAMP,
-			error_message           TEXT NOT NULL DEFAULT ''
-		);
-		CREATE INDEX IF NOT EXISTS idx_ha_sync_jobs_node   ON ha_sync_jobs(target_node_id);
-		CREATE INDEX IF NOT EXISTS idx_ha_sync_jobs_status ON ha_sync_jobs(status);
-	`)
-	return err
-}
-
-// applyAPIURLMigration adds the api_url column to cluster_nodes for existing databases.
-func applyAPIURLMigration(db *sql.DB) error {
-	var exists bool
-	rows, err := db.Query("PRAGMA table_info(cluster_nodes)")
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dfltValue sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		if name == "api_url" {
-			exists = true
-			break
-		}
-	}
-	rows.Close()
-
-	if !exists {
-		_, err := db.Exec("ALTER TABLE cluster_nodes ADD COLUMN api_url TEXT DEFAULT ''")
-		if err != nil {
-			return fmt.Errorf("failed to add column api_url: %w", err)
-		}
-	}
-	return nil
-}
-
-// applyStaleNodeMigration adds stale-node tracking columns to cluster_nodes for existing databases.
-func applyStaleNodeMigration(db *sql.DB) error {
-	type colDef struct {
-		name       string
-		definition string
-	}
-	cols := []colDef{
-		{"is_stale", "is_stale BOOLEAN NOT NULL DEFAULT 0"},
-		{"last_local_write_at", "last_local_write_at TIMESTAMP"},
-	}
-	for _, c := range cols {
-		var exists bool
-		rows, err := db.Query("PRAGMA table_info(cluster_nodes)")
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var cid int
-			var name, ctype string
-			var notnull int
-			var dfltValue sql.NullString
-			var pk int
-			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
-				rows.Close()
-				return err
-			}
-			if name == c.name {
-				exists = true
-				break
-			}
-		}
-		rows.Close()
-
-		if !exists {
-			_, err := db.Exec("ALTER TABLE cluster_nodes ADD COLUMN " + c.definition)
-			if err != nil {
-				return fmt.Errorf("failed to add column %s: %w", c.name, err)
-			}
-		}
-	}
-	return nil
-}
-
-// applyTLSMigration adds TLS certificate columns to cluster_config for existing databases.
-func applyTLSMigration(db *sql.DB) error {
-	columns := []string{"ca_cert", "ca_key", "node_cert", "node_key"}
-	for _, col := range columns {
-		// SQLite: ALTER TABLE ADD COLUMN is a no-op if column already exists when using IF NOT EXISTS (3.35+),
-		// but for broader compatibility we check pragma first.
-		var exists bool
-		rows, err := db.Query("PRAGMA table_info(cluster_config)")
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var cid int
-			var name, ctype string
-			var notnull int
-			var dfltValue sql.NullString
-			var pk int
-			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
-				rows.Close()
-				return err
-			}
-			if name == col {
-				exists = true
-				break
-			}
-		}
-		rows.Close()
-
-		if !exists {
-			_, err := db.Exec("ALTER TABLE cluster_config ADD COLUMN " + col + " TEXT DEFAULT ''")
-			if err != nil {
-				return fmt.Errorf("failed to add column %s: %w", col, err)
-			}
 		}
 	}
 	return nil

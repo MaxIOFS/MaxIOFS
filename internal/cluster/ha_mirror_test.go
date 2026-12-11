@@ -771,3 +771,163 @@ func TestARefusedDeleteIsNotAMissedWrite(t *testing.T) {
 		assert.Equal(t, c.missed, missedSince(t, db, nodes[0].ID).Valid, "status %d", c.status)
 	}
 }
+
+// A sync resumed sends what follows the key it reached in its bucket, and the
+// buckets after it. Resumed from a bucket deleted since, it sends every object
+// of the buckets left: the key it had reached was of that bucket only. The
+// objects sent before the restart still count.
+func TestASyncResumesWhereItStopped(t *testing.T) {
+	local := newLocalNode(t)
+	ctx := context.Background()
+	for _, name := range []string{"done", "kept"} {
+		require.NoError(t, local.store.CreateBucket(ctx, &metadata.BucketMetadata{Name: name}))
+	}
+	for _, path := range []string{"done/b", "kept/a", "kept/z"} {
+		bucket, key, _ := strings.Cut(path, "/")
+		_, err := local.objects.PutObject(ctx, bucket, key, strings.NewReader(key), http.Header{})
+		require.NoError(t, err)
+	}
+	var mu sync.Mutex
+	var sent []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasSuffix(r.URL.Path, "/ha/checksum-batch") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mu.Lock()
+		sent = append(sent, r.Header.Get(HABucketHeader)+"/"+r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	mgr, _, nodes := newClusterWithPeers(t, 2, srv)
+	w := NewHASyncWorker(local.objects, local.buckets, mgr, local.store)
+	for _, c := range []struct {
+		bucket string
+		want   []string
+	}{
+		{"kept", []string{"kept/z"}},
+		{"deleted", []string{"done/b", "kept/a", "kept/z"}},
+	} {
+		res, err := mgr.db.ExecContext(ctx, `INSERT INTO ha_sync_jobs (target_node_id, status, objects_synced, last_checkpoint_bucket, last_checkpoint_key)
+			VALUES (?, ?, 5, ?, 'm')`, nodes[0].ID, SyncJobRunning, c.bucket)
+		require.NoError(t, err)
+		jobID, err := res.LastInsertId()
+		require.NoError(t, err)
+		sent = nil
+		require.NoError(t, w.runSync(ctx, jobID, nodes[0], c.bucket, "m"))
+		require.Equal(t, c.want, sent, c.bucket)
+		var synced int
+		require.NoError(t, mgr.db.QueryRowContext(ctx, `SELECT objects_synced FROM ha_sync_jobs WHERE id = ?`, jobID).Scan(&synced))
+		require.Equal(t, 5+len(c.want), synced, c.bucket)
+	}
+}
+
+// A sync that cannot send some objects records that the node missed the
+// writes since the oldest of them, for the catch-up, and says how many.
+func TestASyncLeavesWhatItCannotSendToTheCatchUp(t *testing.T) {
+	local := newLocalNode(t)
+	ctx := context.Background()
+	require.NoError(t, local.store.CreateBucket(ctx, &metadata.BucketMetadata{Name: "part"}))
+	written := map[string]int64{}
+	for _, key := range []string{"b", "a", "c"} {
+		obj, err := local.objects.PutObject(ctx, "part", key, strings.NewReader(key), http.Header{})
+		require.NoError(t, err)
+		written[key] = obj.LastModified.Unix()
+		time.Sleep(1100 * time.Millisecond)
+	}
+	var mu sync.Mutex
+	failing := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasSuffix(r.URL.Path, "/ha/checksum-batch") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mu.Lock()
+		fail := failing[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]
+		mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	mgr, db, nodes := newClusterWithPeers(t, 2, srv)
+	w := NewHASyncWorker(local.objects, local.buckets, mgr, local.store)
+	for _, c := range []struct {
+		failing []string
+		since   int64
+		note    string
+	}{
+		{[]string{"a"}, written["a"], "1 object(s) not sent; the catch-up sends them"},
+		{[]string{"a", "b"}, written["b"], "2 object(s) not sent; the catch-up sends them"},
+		{nil, 0, ""},
+	} {
+		mu.Lock()
+		failing = map[string]bool{}
+		for _, k := range c.failing {
+			failing[k] = true
+		}
+		mu.Unlock()
+		_, err := db.ExecContext(ctx, `UPDATE cluster_nodes SET replica_missed_since = NULL`)
+		require.NoError(t, err)
+		res, err := db.ExecContext(ctx, `INSERT INTO ha_sync_jobs (target_node_id, status) VALUES (?, ?)`, nodes[0].ID, SyncJobRunning)
+		require.NoError(t, err)
+		jobID, err := res.LastInsertId()
+		require.NoError(t, err)
+		require.NoError(t, w.runSync(ctx, jobID, nodes[0], "", ""))
+		missed := missedSince(t, db, nodes[0].ID)
+		assert.Equal(t, c.since != 0, missed.Valid, c.failing)
+		assert.Equal(t, c.since, missed.Int64, c.failing)
+		var note string
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT error_message FROM ha_sync_jobs WHERE id = ?`, jobID).Scan(&note))
+		assert.Equal(t, c.note, note, c.failing)
+	}
+}
+
+// A sync stopped partway keeps, every syncCheckpointEvery objects sent, how
+// far it got, so that a restart resumes from there.
+func TestAStoppedSyncKeepsItsCheckpoint(t *testing.T) {
+	local := newLocalNode(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, local.store.CreateBucket(ctx, &metadata.BucketMetadata{Name: "many"}))
+	for i := 0; i < syncCheckpointEvery+20; i++ {
+		_, err := local.objects.PutObject(ctx, "many", fmt.Sprintf("k%04d", i), strings.NewReader("x"), http.Header{})
+		require.NoError(t, err)
+	}
+	var mu sync.Mutex
+	puts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasSuffix(r.URL.Path, "/ha/checksum-batch") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		mu.Lock()
+		puts++
+		if puts == syncCheckpointEvery+10 {
+			cancel()
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	mgr, db, nodes := newClusterWithPeers(t, 2, srv)
+	res, err := db.ExecContext(context.Background(), `INSERT INTO ha_sync_jobs (target_node_id, status) VALUES (?, ?)`, nodes[0].ID, SyncJobRunning)
+	require.NoError(t, err)
+	jobID, err := res.LastInsertId()
+	require.NoError(t, err)
+	w := NewHASyncWorker(local.objects, local.buckets, mgr, local.store)
+	require.ErrorIs(t, w.runSync(ctx, jobID, nodes[0], "", ""), context.Canceled)
+	var synced int
+	var bucket, key string
+	require.NoError(t, db.QueryRow(`SELECT objects_synced, last_checkpoint_bucket, last_checkpoint_key FROM ha_sync_jobs WHERE id = ?`, jobID).
+		Scan(&synced, &bucket, &key))
+	assert.Equal(t, syncCheckpointEvery, synced)
+	assert.Equal(t, "many", bucket)
+	assert.Equal(t, fmt.Sprintf("k%04d", syncCheckpointEvery-1), key)
+}
