@@ -122,19 +122,7 @@ func (s *Server) handleCreateIDP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.logAuditEvent(r.Context(), &audit.AuditEvent{
-		TenantID:     user.TenantID,
-		UserID:       user.ID,
-		Username:     user.Username,
-		EventType:    audit.EventTypeUserCreated,
-		ResourceType: "identity_provider",
-		ResourceID:   provider.ID,
-		ResourceName: provider.Name,
-		Action:       "create_identity_provider",
-		Status:       audit.StatusSuccess,
-		IPAddress:    getClientIP(r, s.proxyTrust()),
-		UserAgent:    r.Header.Get("User-Agent"),
-	})
+	s.auditChange(r, providerChange(audit.EventTypeIdentityProviderCreated, &provider, nil))
 
 	if s.idpProviderSyncMgr != nil {
 		s.idpProviderSyncMgr.TriggerSync(r.Context())
@@ -162,6 +150,17 @@ func (s *Server) handleGetIDP(w http.ResponseWriter, r *http.Request) {
 	if provider := s.managedProvider(w, r, user); provider != nil {
 		s.writeJSON(w, provider)
 	}
+}
+
+// providerChange is a change to provider.
+func providerChange(event string, provider *idp.IdentityProvider, details map[string]interface{}) adminChange {
+	return adminChange{event: event, resourceType: "identity_provider", id: provider.ID, name: provider.Name, details: details}
+}
+
+// auditMapping records a change to a group mapping of provider.
+func (s *Server) auditMapping(r *http.Request, event string, provider *idp.IdentityProvider, mapping *idp.GroupMapping) {
+	s.auditChange(r, providerChange(event, provider, map[string]interface{}{
+		"mapping_id": mapping.ID, "external_group": mapping.ExternalGroup, "role": mapping.Role}))
 }
 
 // providerRefusal is why a provider sent to be saved is refused, or "".
@@ -233,6 +232,7 @@ func (s *Server) handleUpdateIDP(w http.ResponseWriter, r *http.Request) {
 		s.writeProviderSaveError(w, err, "update")
 		return
 	}
+	s.auditChange(r, providerChange(audit.EventTypeIdentityProviderUpdated, &updated, nil))
 
 	if s.idpProviderSyncMgr != nil {
 		s.idpProviderSyncMgr.TriggerSync(r.Context())
@@ -264,22 +264,7 @@ func (s *Server) handleDeleteIDP(w http.ResponseWriter, r *http.Request) {
 
 	s.recordClusterDeletion(r.Context(), cluster.EntityTypeIDPProvider, providerID, providerChanged, "IDP provider")
 
-	s.logAuditEvent(r.Context(), &audit.AuditEvent{
-		TenantID:     user.TenantID,
-		UserID:       user.ID,
-		Username:     user.Username,
-		EventType:    audit.EventTypeUserDeleted,
-		ResourceType: "identity_provider",
-		ResourceID:   providerID,
-		ResourceName: existing.Name,
-		Action:       "delete_identity_provider",
-		Status:       audit.StatusSuccess,
-		IPAddress:    getClientIP(r, s.proxyTrust()),
-		UserAgent:    r.Header.Get("User-Agent"),
-		Details: map[string]interface{}{
-			"linked_users": linkedCount,
-		},
-	})
+	s.auditChange(r, providerChange(audit.EventTypeIdentityProviderDeleted, existing, map[string]interface{}{"linked_users": linkedCount}))
 
 	if s.idpProviderSyncMgr != nil {
 		s.idpProviderSyncMgr.TriggerSync(r.Context())
@@ -589,6 +574,7 @@ func (s *Server) handleCreateGroupMapping(w http.ResponseWriter, r *http.Request
 		s.writeError(w, "Failed to create group mapping", http.StatusInternalServerError)
 		return
 	}
+	s.auditMapping(r, audit.EventTypeGroupMappingCreated, provider, &mapping)
 
 	if s.groupMappingSyncMgr != nil {
 		s.groupMappingSyncMgr.TriggerSync(r.Context())
@@ -622,9 +608,11 @@ func (s *Server) handleUpdateGroupMapping(w http.ResponseWriter, r *http.Request
 	if provider.TenantID != "" {
 		mapping.TenantID = provider.TenantID
 	}
-	// The role a mapping already gave stays; a new one is held to the caller.
-	if mapping.Role != "" && mapping.Role != existing.Role &&
-		s.refuseIDPRoleBeyondCaller(w, r, mapping.Role, mapping.TenantID) {
+	// The role a mapping already gave its group stays; a new one, or the same
+	// to another group, is held to the caller.
+	changed := mapping.Role != existing.Role || mapping.ExternalGroup != existing.ExternalGroup ||
+		mapping.ExternalGroupName != existing.ExternalGroupName
+	if mapping.Role != "" && changed && s.refuseIDPRoleBeyondCaller(w, r, mapping.Role, mapping.TenantID) {
 		return
 	}
 
@@ -632,6 +620,7 @@ func (s *Server) handleUpdateGroupMapping(w http.ResponseWriter, r *http.Request
 		s.writeError(w, "Failed to update group mapping", http.StatusInternalServerError)
 		return
 	}
+	s.auditMapping(r, audit.EventTypeGroupMappingUpdated, provider, &mapping)
 
 	if s.groupMappingSyncMgr != nil {
 		s.groupMappingSyncMgr.TriggerSync(r.Context())
@@ -661,6 +650,7 @@ func (s *Server) handleDeleteGroupMapping(w http.ResponseWriter, r *http.Request
 		s.writeError(w, "Failed to delete group mapping", http.StatusInternalServerError)
 		return
 	}
+	s.auditMapping(r, audit.EventTypeGroupMappingDeleted, provider, mapping)
 
 	s.recordClusterDeletion(r.Context(), cluster.EntityTypeGroupMapping, mappingID, mappingChanged, "group mapping")
 

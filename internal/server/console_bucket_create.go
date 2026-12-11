@@ -10,6 +10,7 @@ import (
 
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bucket"
+	"github.com/maxiofs/maxiofs/internal/object"
 )
 
 // createBucketRequest is what the console creates a bucket with.
@@ -48,8 +49,13 @@ func (r *consoleRefusal) Error() string { return r.message }
 
 func refused(status int, message string) error { return &consoleRefusal{status, message} }
 
-// writeRefusal answers err: a refusal with its status, anything else 500.
+// writeRefusal answers err: a refusal with its status, a bucket that does not
+// exist 404, anything else 500.
 func (s *Server) writeRefusal(w http.ResponseWriter, err error) {
+	if errors.Is(err, bucket.ErrBucketNotFound) || errors.Is(err, object.ErrBucketNotFound) {
+		s.writeError(w, "Bucket not found", http.StatusNotFound)
+		return
+	}
 	var refusal *consoleRefusal
 	if errors.As(err, &refusal) {
 		s.writeError(w, refusal.message, refusal.status)
@@ -226,7 +232,7 @@ func (s *Server) createConfiguredBucket(ctx context.Context, tenantID, name, cre
 		_ = s.bucketManager.DeleteBucket(ctx, tenantID, name)
 		return errors.New(message + err.Error())
 	}
-	if err := s.bucketManager.SetOwnershipControls(ctx, tenantID, name,
+	if err := s.bucketManager.SetOwnershipControls(bucket.WithinCreation(ctx), tenantID, name,
 		&bucket.OwnershipControlsConfig{ObjectOwnership: ownership}); err != nil {
 		return undo("Failed to set the bucket's Object Ownership: ", err)
 	}

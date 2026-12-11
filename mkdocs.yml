@@ -130,3 +130,4 @@ nav:
       - Changelog: changelog.md
       - Architecture: internals/architecture.md
       - Performance: internals/performance.md
+  - Support: support.md

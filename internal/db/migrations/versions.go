@@ -34,7 +34,7 @@ func getAllMigrations() []Migration {
 		migration21_v180_EncryptionSecret(),
 		migration22_v190_ConsoleSessions(),
 		migration23_v1110_AccountUnlockedAt(),
-		migration24_v1111_AuthGeneration(),
+		migration24_v1120_AuthGeneration(),
 	}
 }
 
@@ -57,14 +57,14 @@ var authGenerationTables = []struct{ table, columns string }{
 	{"user_capability_overrides", ""},
 }
 
-// migration24_v1111_AuthGeneration counts every change to the auth tables in
+// migration24_v1120_AuthGeneration counts every change to the auth tables in
 // auth_generation, whoever makes it: the server keeps what requests read from
 // them while the count stands. A migration that rebuilds one of these tables
 // creates its triggers again.
-func migration24_v1111_AuthGeneration() Migration {
+func migration24_v1120_AuthGeneration() Migration {
 	return Migration{
 		Version:     24,
-		Description: "v1.11.1 - Count changes to the auth tables in auth_generation",
+		Description: "v1.12.0 - Count changes to the auth tables in auth_generation",
 		Up: func(tx *sql.Tx) error {
 			stmts := []string{
 				`CREATE TABLE IF NOT EXISTS auth_generation (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL)`,

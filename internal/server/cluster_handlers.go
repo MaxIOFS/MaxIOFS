@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/cluster"
 	"github.com/maxiofs/maxiofs/internal/kek"
@@ -29,8 +30,7 @@ import (
 
 // handleInitializeCluster initializes a new cluster
 func (s *Server) handleInitializeCluster(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 
@@ -91,6 +91,7 @@ func (s *Server) handleInitializeCluster(w http.ResponseWriter, r *http.Request)
 		s.startClusterBackgroundServices(bgCtx)
 	})
 
+	s.auditClusterChange(r, "created", map[string]interface{}{"node": req.NodeName})
 	s.writeJSON(w, map[string]interface{}{
 		"message":       "Cluster initialized successfully",
 		"cluster_token": clusterToken,
@@ -323,8 +324,7 @@ func (s *Server) heldData(ctx context.Context) ([]string, error) {
 
 // handleLeaveCluster removes this node from the cluster
 func (s *Server) handleLeaveCluster(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 
@@ -341,6 +341,7 @@ func (s *Server) handleLeaveCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.auditClusterChange(r, "left", map[string]interface{}{})
 	s.writeJSON(w, map[string]interface{}{
 		"message": "Successfully left cluster",
 	})
@@ -367,9 +368,7 @@ func (s *Server) handleGetClusterStatus(w http.ResponseWriter, r *http.Request) 
 
 // handleGetClusterToken returns the cluster token (global admin only)
 func (s *Server) handleGetClusterToken(w http.ResponseWriter, r *http.Request) {
-	currentUser := s.getAuthUser(r)
-	if currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 
@@ -425,8 +424,7 @@ type clusterNodeResponse struct {
 // The local node is enriched with live OS disk stats and flagged with is_local=true,
 // since the local entry in the DB starts at zero and is not updated by health checks.
 func (s *Server) handleListClusterNodes(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 	nodes, err := s.clusterManager.ListNodes(r.Context())
@@ -497,8 +495,7 @@ func (s *Server) compareEncryptionSecrets(ctx context.Context, nodes []clusterNo
 // code its administrator opened on it: the join package is sealed with the
 // code, and the node's answer is read only when the same code opens it.
 func (s *Server) handleAddClusterNode(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 	req, err := addNodeRequestOf(r)
@@ -542,6 +539,7 @@ func (s *Server) handleAddClusterNode(w http.ResponseWriter, r *http.Request) {
 		s.kickstartNewNodeSync(bgCtx, newNode)
 	})
 	logrus.WithField("endpoint", req.endpoint).Info("Remote node joined cluster successfully")
+	s.auditNodeChange(r, audit.EventTypeClusterNodeAdded, newNode.ID, newNode.Name, map[string]interface{}{"endpoint": newNode.Endpoint})
 	s.writeJSON(w, map[string]interface{}{
 		"message": "Node added to cluster successfully",
 	})
@@ -752,8 +750,7 @@ func openJoinAnswer(key []byte, status int, body []byte) (APIResponse, error) {
 
 // handleGetClusterNode gets details of a specific node
 func (s *Server) handleGetClusterNode(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 	vars := mux.Vars(r)
@@ -771,8 +768,7 @@ func (s *Server) handleGetClusterNode(w http.ResponseWriter, r *http.Request) {
 
 // handleUpdateClusterNode updates a node's information
 func (s *Server) handleUpdateClusterNode(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 
@@ -794,6 +790,7 @@ func (s *Server) handleUpdateClusterNode(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	s.auditNodeChange(r, audit.EventTypeClusterNodeUpdated, nodeID, s.nodeName(r.Context(), nodeID), nil)
 	s.writeJSON(w, map[string]interface{}{
 		"message": "Node updated successfully",
 	})
@@ -801,8 +798,7 @@ func (s *Server) handleUpdateClusterNode(w http.ResponseWriter, r *http.Request)
 
 // handleRemoveClusterNode removes a node from the cluster
 func (s *Server) handleRemoveClusterNode(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 
@@ -816,6 +812,7 @@ func (s *Server) handleRemoveClusterNode(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	name := s.nodeName(r.Context(), nodeID)
 	err = s.clusterManager.RemoveNode(r.Context(), nodeID)
 	if err != nil {
 		logrus.WithError(err).Error("Failed to remove cluster node")
@@ -825,6 +822,7 @@ func (s *Server) handleRemoveClusterNode(w http.ResponseWriter, r *http.Request)
 	// The other nodes remove it too; the node itself leaves the cluster when
 	// they answer it that it was removed.
 	s.syncMembershipNow()
+	s.auditNodeChange(r, audit.EventTypeClusterNodeRemoved, nodeID, name, nil)
 
 	s.writeJSON(w, map[string]interface{}{
 		"message": "Node removed successfully",
@@ -833,8 +831,7 @@ func (s *Server) handleRemoveClusterNode(w http.ResponseWriter, r *http.Request)
 
 // handleCheckNodeHealth performs a health check on a specific node
 func (s *Server) handleCheckNodeHealth(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 	vars := mux.Vars(r)
@@ -969,51 +966,42 @@ func (s *Server) broadcastNewNodeToCluster(ctx context.Context, newNode *cluster
 
 	proxyClient := cluster.NewProxyClient(s.clusterManager.GetTLSConfig())
 
-	// Serialize with node_token explicitly (Node.NodeToken is json:"-")
-	type nodePayload struct {
-		ID        string `json:"id"`
-		Name      string `json:"name"`
-		Endpoint  string `json:"endpoint"`
-		APIURL    string `json:"api_url"`
-		NodeToken string `json:"node_token"`
-		Region    string `json:"region"`
-		Priority  int    `json:"priority"`
-	}
-	body, _ := json.Marshal(nodePayload{
-		ID:        newNode.ID,
-		Name:      newNode.Name,
-		Endpoint:  newNode.Endpoint,
-		APIURL:    newNode.APIURL,
-		NodeToken: newNode.NodeToken,
-		Region:    newNode.Region,
-		Priority:  newNode.Priority,
+	// Node.NodeToken is json:"-": it is sent on its own.
+	body, _ := json.Marshal(map[string]any{
+		"id": newNode.ID, "name": newNode.Name, "endpoint": newNode.Endpoint, "api_url": newNode.APIURL,
+		"node_token": newNode.NodeToken, "region": newNode.Region, "priority": newNode.Priority,
 	})
 
 	for _, node := range nodes {
 		if node.ID == newNode.ID || node.ID == localNodeID {
 			continue
 		}
-
-		url := strings.TrimRight(node.Endpoint, "/") + "/api/internal/cluster/peer-node"
-		req, err := proxyClient.CreateAuthenticatedRequest(ctx, "POST", url, bytes.NewReader(body), localNodeID, localNodeToken)
-		if err != nil {
-			logrus.WithError(err).WithField("target_node", node.ID).Warn("broadcastNewNode: failed to create request")
+		log := logrus.WithFields(logrus.Fields{"new_node": newNode.ID, "target_node": node.ID})
+		if err := sendNewNode(ctx, proxyClient, node, body, localNodeID, localNodeToken); err != nil {
+			log.WithError(err).Warn("broadcastNewNode: request failed")
 			continue
 		}
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := proxyClient.DoAuthenticatedRequest(req)
-		if err != nil {
-			logrus.WithError(err).WithField("target_node", node.ID).Warn("broadcastNewNode: request failed")
-			continue
-		}
-		resp.Body.Close()
-
-		logrus.WithFields(logrus.Fields{
-			"new_node":    newNode.ID,
-			"target_node": node.ID,
-		}).Info("New node broadcast to cluster member")
+		log.Info("New node broadcast to cluster member")
 	}
+}
+
+// sendNewNode tells node of a new member of the cluster.
+func sendNewNode(ctx context.Context, client *cluster.ProxyClient, node *cluster.Node, body []byte, localNodeID, localNodeToken string) error {
+	url := strings.TrimRight(node.Endpoint, "/") + "/api/internal/cluster/peer-node"
+	req, err := client.CreateAuthenticatedRequest(ctx, "POST", url, bytes.NewReader(body), localNodeID, localNodeToken)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.DoAuthenticatedRequest(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("the node answered %s", resp.Status)
+	}
+	return nil
 }
 
 // resolveLocalClusterEndpoint returns this node's cluster endpoint: an IP
@@ -1083,7 +1071,7 @@ func parseNodeAddress(input, defaultPort string) (string, error) {
 		port = defaultPort
 	}
 
-	return u.Scheme + "://" + host + ":" + port, nil
+	return u.Scheme + "://" + net.JoinHostPort(host, port), nil
 }
 
 // kickstartNewNodeSync checks the new node's health, so the sync loops target
@@ -1095,65 +1083,24 @@ func (s *Server) kickstartNewNodeSync(ctx context.Context, newNode *cluster.Node
 		logrus.WithError(err).WithField("node_id", newNode.ID).Warn("kickstartNewNodeSync: health check failed, sync may be delayed")
 	}
 
-	// The node emptied itself: it is sent everything the cluster holds.
-	if s.settingsSyncMgr != nil {
-		s.settingsSyncMgr.SyncToNode(ctx, newNode)
-	}
-	if s.globalConfigSyncMgr != nil {
-		s.globalConfigSyncMgr.SyncNow(ctx)
-	}
-	if s.deletionLogSyncMgr != nil {
-		s.deletionLogSyncMgr.SyncNow(ctx)
-	}
-
-	// Push tenants first (users may belong to tenants).
-	if s.tenantSyncMgr != nil {
-		s.tenantSyncMgr.SyncToNode(ctx, newNode)
-	}
-
-	// Push all users so that authentication works on the new node immediately.
-	if s.userSyncMgr != nil {
-		s.userSyncMgr.SyncToNode(ctx, newNode)
-	}
-
-	// Push all access keys so that S3 API calls work from both nodes immediately.
-	if s.accessKeySyncMgr != nil {
-		s.accessKeySyncMgr.SyncToNode(ctx, newNode)
-	}
-
-	// Push active temporary credentials so in-flight STS sessions keep working.
-	if s.consoleSessionSync != nil {
-		s.consoleSessionSync.SyncToNode(ctx, newNode)
-	}
-	if s.stsSessionSyncMgr != nil {
-		s.stsSessionSyncMgr.SyncToNode(ctx, newNode)
-	}
-
-	// Push IAM policies and roles. Without them a synchronized credential would
-	// arrive on the new node with no permissions attached to it.
-	if s.iamSyncMgr != nil {
-		s.iamSyncMgr.SyncToNode(ctx, newNode)
-	}
-
-	// Push all groups + memberships so that group-based bucket permissions resolve immediately.
-	if s.groupSyncMgr != nil {
-		s.groupSyncMgr.SyncToNode(ctx, newNode)
-	}
-	if s.bucketPermissionSyncMgr != nil {
-		s.bucketPermissionSyncMgr.TriggerSync(ctx)
-	}
-	if s.idpProviderSyncMgr != nil {
-		s.idpProviderSyncMgr.TriggerSync(ctx)
-	}
-	if s.groupMappingSyncMgr != nil {
-		s.groupMappingSyncMgr.TriggerSync(ctx)
-	}
-
-	// The node is sent every bucket and the entry of every object; it has none
-	// of them.
-	if s.haSyncWorker != nil {
-		s.haSyncWorker.Trigger(ctx)
-	}
+	// The node emptied itself: it is sent everything the cluster holds. Tenants
+	// go before the users that belong to them, and those before their keys,
+	// sessions, policies and groups.
+	s.settingsSyncMgr.SyncToNode(ctx, newNode)
+	s.globalConfigSyncMgr.SyncNow(ctx)
+	s.deletionLogSyncMgr.SyncNow(ctx)
+	s.tenantSyncMgr.SyncToNode(ctx, newNode)
+	s.userSyncMgr.SyncToNode(ctx, newNode)
+	s.accessKeySyncMgr.SyncToNode(ctx, newNode)
+	s.consoleSessionSync.SyncToNode(ctx, newNode)
+	s.stsSessionSyncMgr.SyncToNode(ctx, newNode)
+	s.iamSyncMgr.SyncToNode(ctx, newNode)
+	s.groupSyncMgr.SyncToNode(ctx, newNode)
+	s.bucketPermissionSyncMgr.TriggerSync(ctx)
+	s.idpProviderSyncMgr.TriggerSync(ctx)
+	s.groupMappingSyncMgr.TriggerSync(ctx)
+	// Every bucket and the entry of every object.
+	s.haSyncWorker.Trigger(ctx)
 
 	logrus.WithFields(logrus.Fields{
 		"node_id":   newNode.ID,

@@ -144,7 +144,7 @@ func (s *Server) handleCreateIAMPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.auditIAMChange(r, change)
+	s.auditChange(r, change)
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
@@ -165,7 +165,7 @@ func (s *Server) handleDeleteIAMPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.recordIAMDeletions(r.Context(), gone)
-	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyDeleted, name, nil))
+	s.auditChange(r, iamPolicyChange(audit.EventTypePolicyDeleted, name, nil))
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
@@ -263,7 +263,7 @@ func (s *Server) handleCreateIAMRole(w http.ResponseWriter, r *http.Request) {
 		s.writeIAMConsoleError(w, err)
 		return
 	}
-	s.auditIAMChange(r, change)
+	s.auditChange(r, change)
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
@@ -284,12 +284,12 @@ type consoleIAMRole struct {
 // trust policy, and says which it did. A trust policy is optional: without
 // one the role is assigned to users, with one it can also be assumed through
 // AssumeRole.
-func saveIAMRole(ctx context.Context, im auth.IAMManager, req *consoleIAMRole) (iamChange, error) {
+func saveIAMRole(ctx context.Context, im auth.IAMManager, req *consoleIAMRole) (adminChange, error) {
 	trust := decodeIAMDocument(req.TrustPolicy)
 	if existing, err := im.GetIAMRole(ctx, req.Name); err == nil && existing != nil {
 		if trust != "" {
 			if err := im.UpdateIAMRoleTrustPolicy(ctx, req.Name, trust); err != nil {
-				return iamChange{}, err
+				return adminChange{}, err
 			}
 		}
 		return iamRoleChange(audit.EventTypeRoleUpdated, req.Name), nil
@@ -335,7 +335,7 @@ func (s *Server) handleDeleteIAMRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordIAMDeletions(r.Context(), role, held)
-	s.auditIAMChange(r, iamRoleChange(audit.EventTypeRoleDeleted, name))
+	s.auditChange(r, iamRoleChange(audit.EventTypeRoleDeleted, name))
 
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")
@@ -474,7 +474,7 @@ func (s *Server) handleSetUserPermissions(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	s.auditIAMChange(r, iamChange{event: audit.EventTypePermissionsChanged, resourceType: audit.ResourceTypeUser,
+	s.auditChange(r, adminChange{event: audit.EventTypePermissionsChanged, resourceType: audit.ResourceTypeUser,
 		id: target.ID, name: target.Username})
 	s.afterIAMWrite(r.Context())
 	w.Header().Set("Content-Type", "application/json")

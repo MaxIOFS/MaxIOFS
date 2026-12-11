@@ -4,10 +4,14 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
+	"github.com/maxiofs/maxiofs/internal/audit"
+	"github.com/maxiofs/maxiofs/internal/inventory"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -64,4 +68,44 @@ func TestS3InventoryConfigurationRefusals(t *testing.T) {
 		assert.Equal(t, "json", cfg.Format)
 		assert.Equal(t, "inv-dst", cfg.DestinationBucket)
 	}
+}
+
+// A bucket's inventory set or deleted by the S3 API is audited; a second one
+// is refused.
+func TestABucketsInventoryIsAudited(t *testing.T) {
+	env := setupCompleteS3Environment(t)
+	defer env.cleanup()
+	ctx := context.Background()
+	for _, name := range []string{"inv-src", "inv-dst"} {
+		require.NoError(t, env.bucketManager.CreateBucket(ctx, env.tenantID, name, env.userID))
+	}
+	logger, _ := logtest.NewNullLogger()
+	store, err := audit.NewSQLiteStore(filepath.Join(t.TempDir(), "audit.db"), logger)
+	require.NoError(t, err)
+	log := audit.NewManager(store, logger)
+	defer log.Close()
+	env.bucketManager.(interface{ SetAuditManager(*audit.Manager) }).SetAuditManager(log)
+	stored := &storedInventories{}
+	env.handler.SetInventoryManager(stored)
+
+	const config = `<InventoryConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>daily</Id><IsEnabled>true</IsEnabled>` +
+		`<Destination><S3BucketDestination><Bucket>arn:aws:s3:::inv-dst</Bucket><Format>CSV</Format></S3BucketDestination></Destination>` +
+		`<Schedule><Frequency>Daily</Frequency></Schedule><IncludedObjectVersions>Current</IncludedObjectVersions></InventoryConfiguration>`
+	code, out := s3Call(t, env, "PUT", "/inv-src?inventory&id=daily", config)
+	require.Equal(t, http.StatusOK, code, out)
+	code, out = s3Call(t, env, "DELETE", "/inv-src?inventory&id=daily", "")
+	require.Equal(t, http.StatusNoContent, code, out)
+	stored.refusal = inventory.ErrTooManyConfigs
+	code, out = s3Call(t, env, "PUT", "/inv-src?inventory&id=weekly", config)
+	assert.Equal(t, http.StatusBadRequest, code)
+	assert.Contains(t, out, "TooManyConfigurations")
+
+	log.Flush()
+	logs, _, err := log.GetLogs(ctx, &audit.AuditLogFilters{EventType: audit.EventTypeBucketInventoryChanged, PageSize: 10})
+	require.NoError(t, err)
+	var got []string
+	for _, e := range logs {
+		got = append(got, e.Action+" "+e.ResourceName+" "+e.UserID)
+	}
+	assert.ElementsMatch(t, []string{"update inv-src " + env.userID, "delete inv-src " + env.userID}, got)
 }

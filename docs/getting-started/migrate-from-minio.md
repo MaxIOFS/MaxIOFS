@@ -145,3 +145,8 @@ Veeam set on each object. Add MaxIOFS as a new repository
 ([Veeam](../integrations/veeam.md)) and point the jobs at it. Move the backups
 with Veeam's own tools, where your version allows it, or keep the MinIO
 repository until its restore points expire.
+
+## Help with the migration
+
+Prefer somebody else to do it? Migrations are a paid service of the author:
+see [Professional support](../support.md#professional-support).

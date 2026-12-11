@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +18,12 @@ const (
 	ConfigsTable = "bucket_inventory_configs"
 	ReportsTable = "bucket_inventory_reports"
 )
+
+// ErrConfigNotFound: the bucket has no such inventory configuration.
+var ErrConfigNotFound = errors.New("inventory configuration not found")
+
+// ErrTooManyConfigs: the bucket has an inventory configuration already.
+var ErrTooManyConfigs = errors.New("the bucket has an inventory configuration already")
 
 // ChangeObserver is told, once stored, of every change to a row of the
 // inventory tables: the table, the row's ID, and whether it was deleted.
@@ -85,6 +93,9 @@ func (m *Manager) CreateConfig(ctx context.Context, config *InventoryConfig) err
 		config.CreatedAt, config.UpdatedAt,
 	)
 
+	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return ErrTooManyConfigs
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create inventory config: %w", err)
 	}
@@ -120,7 +131,7 @@ func (m *Manager) GetConfig(ctx context.Context, bucketName, tenantID string) (*
 	)
 
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("inventory configuration not found")
+		return nil, ErrConfigNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get inventory config: %w", err)
@@ -176,7 +187,7 @@ func (m *Manager) UpdateConfig(ctx context.Context, config *InventoryConfig) err
 
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
-		return fmt.Errorf("inventory configuration not found")
+		return ErrConfigNotFound
 	}
 	m.changed(ctx, ConfigsTable, config.ID, false)
 
@@ -195,7 +206,7 @@ func (m *Manager) DeleteConfig(ctx context.Context, bucketName, tenantID string)
 		return err
 	}
 	if deleted == 0 {
-		return fmt.Errorf("inventory configuration not found")
+		return ErrConfigNotFound
 	}
 
 	m.log.WithField("bucket", bucketName).Info("Inventory configuration deleted")
@@ -463,13 +474,26 @@ const selectConfigCols = `
 	       created_at, updated_at
 	FROM bucket_inventory_configs`
 
-// GetConfigByID retrieves an inventory configuration by its ID.
-func (m *Manager) GetConfigByID(ctx context.Context, id, tenantID string) (*InventoryConfig, error) {
+// s3RowID is the row that keeps the configuration the S3 API calls id in a
+// bucket: two buckets may call theirs the same.
+func s3RowID(bucketName, tenantID, id string) string {
+	return tenantID + "/" + bucketName + "/" + id
+}
+
+// S3ID is the id the S3 API knows a configuration by.
+func (c *InventoryConfig) S3ID() string {
+	return strings.TrimPrefix(c.ID, s3RowID(c.BucketName, c.TenantID, ""))
+}
+
+// GetConfigByID retrieves the configuration the S3 API calls id in a bucket:
+// one it made, or one of the console, whose row has that id.
+func (m *Manager) GetConfigByID(ctx context.Context, bucketName, tenantID, id string) (*InventoryConfig, error) {
 	query := selectConfigCols + `
-		WHERE id = ? AND (tenant_id = ? OR (tenant_id IS NULL AND ? = ''))`
-	config, err := m.scanConfig(m.db.QueryRowContext(ctx, query, id, tenantID, tenantID))
+		WHERE id IN (?, ?) AND bucket_name = ? AND (tenant_id = ? OR (tenant_id IS NULL AND ? = ''))`
+	config, err := m.scanConfig(m.db.QueryRowContext(ctx, query,
+		s3RowID(bucketName, tenantID, id), id, bucketName, tenantID, tenantID))
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("inventory configuration not found")
+		return nil, ErrConfigNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get inventory config by ID: %w", err)
@@ -500,83 +524,31 @@ func (m *Manager) ListConfigsByBucket(ctx context.Context, bucketName, tenantID 
 	return configs, nil
 }
 
-// UpsertConfigByID creates or updates an inventory configuration by its ID.
-// Used by the S3 API (PUT /{bucket}?inventory&id=xxx) where the caller controls the ID.
+// UpsertConfigByID creates or updates the configuration the S3 API calls
+// config.ID in its bucket.
 func (m *Manager) UpsertConfigByID(ctx context.Context, config *InventoryConfig) error {
-	now := time.Now().Unix()
-
-	fieldsJSON, err := json.Marshal(config.IncludedFields)
+	stored, err := m.GetConfigByID(ctx, config.BucketName, config.TenantID, config.ID)
+	if errors.Is(err, ErrConfigNotFound) {
+		config.ID = s3RowID(config.BucketName, config.TenantID, config.ID)
+		return m.CreateConfig(ctx, config)
+	}
 	if err != nil {
-		return fmt.Errorf("failed to marshal included fields: %w", err)
+		return err
 	}
-
-	nextRun, err := CalculateNextRunTime(config.Frequency, config.ScheduleTime, config.LastRunAt)
-	if err != nil {
-		return fmt.Errorf("failed to calculate next run time: %w", err)
-	}
-	config.NextRunAt = &nextRun
-
-	// Try update first
-	updateQuery := `
-		UPDATE bucket_inventory_configs
-		SET bucket_name = ?, tenant_id = ?, enabled = ?, frequency = ?, format = ?,
-		    destination_bucket = ?, destination_prefix = ?, included_fields = ?,
-		    schedule_time = ?, next_run_at = ?, updated_at = ?
-		WHERE id = ?`
-
-	result, err := m.db.ExecContext(ctx, updateQuery,
-		config.BucketName, nullString(config.TenantID), config.Enabled,
-		config.Frequency, config.Format, config.DestinationBucket, config.DestinationPrefix,
-		string(fieldsJSON), config.ScheduleTime, config.NextRunAt, now,
-		config.ID,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to upsert inventory config: %w", err)
-	}
-	rows, _ := result.RowsAffected()
-	if rows > 0 {
-		config.UpdatedAt = now
-		m.changed(ctx, ConfigsTable, config.ID, false)
-		return nil
-	}
-
-	// Not found — insert
-	config.CreatedAt = now
-	config.UpdatedAt = now
-	insertQuery := `
-		INSERT INTO bucket_inventory_configs
-		(id, bucket_name, tenant_id, enabled, frequency, format, destination_bucket,
-		 destination_prefix, included_fields, schedule_time, last_run_at, next_run_at,
-		 created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-
-	_, err = m.db.ExecContext(ctx, insertQuery,
-		config.ID, config.BucketName, nullString(config.TenantID), config.Enabled,
-		config.Frequency, config.Format, config.DestinationBucket, config.DestinationPrefix,
-		string(fieldsJSON), config.ScheduleTime, config.LastRunAt, config.NextRunAt,
-		config.CreatedAt, config.UpdatedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to insert inventory config: %w", err)
-	}
-	m.changed(ctx, ConfigsTable, config.ID, false)
-	return nil
+	config.ID, config.LastRunAt = stored.ID, stored.LastRunAt
+	return m.UpdateConfig(ctx, config)
 }
 
-// DeleteConfigByID deletes an inventory configuration by its ID.
-func (m *Manager) DeleteConfigByID(ctx context.Context, id, tenantID string) error {
-	query := `DELETE FROM bucket_inventory_configs
-		WHERE id = ? AND (tenant_id = ? OR (tenant_id IS NULL AND ? = ''))`
-
-	result, err := m.db.ExecContext(ctx, query, id, tenantID, tenantID)
+// DeleteConfigByID deletes the configuration the S3 API calls id in a bucket.
+func (m *Manager) DeleteConfigByID(ctx context.Context, bucketName, tenantID, id string) error {
+	config, err := m.GetConfigByID(ctx, bucketName, tenantID, id)
 	if err != nil {
+		return err
+	}
+	if _, err := m.db.ExecContext(ctx, `DELETE FROM bucket_inventory_configs WHERE id = ?`, config.ID); err != nil {
 		return fmt.Errorf("failed to delete inventory config: %w", err)
 	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return fmt.Errorf("inventory configuration not found")
-	}
-	m.changed(ctx, ConfigsTable, id, true)
-	m.log.WithField("config_id", id).Info("Inventory configuration deleted by ID")
+	m.changed(ctx, ConfigsTable, config.ID, true)
+	m.log.WithField("config_id", config.ID).Info("Inventory configuration deleted by ID")
 	return nil
 }

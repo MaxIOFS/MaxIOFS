@@ -1,3 +1,18 @@
+maxiofs (1:1.12.0) stable; urgency=high
+
+  * Release v1.12.0 — S3 closer to AWS, a faster S3 request, a fuller audit
+    log, security fixes.
+  * Before upgrading: set the tenant of each Microsoft identity provider; add
+    a bucket policy rule where a public-read bucket ACL opened its objects;
+    check the webhooks set in the console, which are sent from now on.
+  * Presigned URLs work for any request; an S3 request takes half the CPU.
+  * Object Ownership as in AWS: a bucket created after upgrading has its ACLs
+    off.
+  * Bucket, IAM, identity provider and cluster changes are audited.
+  * Built with Go 1.27.5.
+
+ -- Aluisco Ricardo <aluisco@maxiofs.com>  Fri, 11 Dec 2026 12:00:00 -0300
+
 maxiofs (1:1.11.0) stable; urgency=high
 
   * Release v1.11.0 — S3 Select over Parquet, permissions held to what each

@@ -328,79 +328,85 @@ export default function AboutPage() {
 
             <div className="border-l-4 border-blue-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                S3 Select over Parquet
+                Faster S3 Requests
               </h3>
               <p className="text-sm text-muted-foreground">
-                S3 Select reads Parquet objects, as AWS does, their columns uncompressed or compressed with
-                Snappy, GZIP, ZSTD, Brotli or LZ4. Columns keep their types: numbers compare as numbers,
-                decimals are exact, dates and timestamps read as ISO 8601. Objects compressed with GZIP or
-                BZIP2 are read too, and only a SELECT runs.
+                An S3 request takes half the CPU it took: one node serves twice the GETs of small objects
+                and almost three times the HEADs.
               </p>
             </div>
 
             <div className="border-l-4 border-purple-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Bucket Owners
+                Presigned URLs
               </h3>
               <p className="text-sm text-muted-foreground">
-                The owner of a bucket holds on it what its own permissions allow, no longer{' '}
-                <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">s3:*</code>. Before upgrading, grant each user that works on its own buckets, a
-                Veeam account for one, its permissions on them, and{' '}
-                <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">s3:ListAllMyBuckets</code> if it lists them.
+                A presigned URL works for any request, the parts of a multipart upload too, and for a bucket
+                named in the host. Those made in the console open.
               </p>
             </div>
 
             <div className="border-l-4 border-emerald-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Tenant Administrators
+                ACLs and Object Ownership
               </h3>
               <p className="text-sm text-muted-foreground">
-                A tenant administrator grants only what it holds, and holds every permission a bucket or an
-                object takes in its tenant. The console takes for an administrator whoever administers by
-                role or by permission.
+                A bucket created from now on has its ACLs off, as in AWS:{' '}
+                <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">BucketOwnerEnforced</code>. Object Ownership turns them on, when the
+                bucket is created or in its settings. A <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">public-read</code>{' '}
+                bucket lists its objects to everyone and no longer opens them: that takes a bucket policy or the
+                object's own ACL.
               </p>
             </div>
 
             <div className="border-l-4 border-amber-500 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Inactive Tenants
+                Webhooks
               </h3>
               <p className="text-sm text-muted-foreground">
-                A tenant set inactive stops as a whole: none of its users signs in or authenticates, and
-                nothing of it is served without credentials, share links and public buckets included.
-                Reactivating it gives everything back.
+                The notifications set in a bucket's settings are sent, and the S3 API reads and sets the same
+                ones. A webhook that fails is tried three times.
               </p>
             </div>
 
             <div className="border-l-4 border-red-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Quotas Count Uploads in Progress
+                Object Lock on Existing Buckets
               </h3>
               <p className="text-sm text-muted-foreground">
-                The parts of multipart uploads in progress count against the bucket and tenant quotas: a part
-                is refused with <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">QuotaExceeded</code> once what is stored and what is in progress
-                reach the quota.
+                The S3 API turns Object Lock on for a bucket that exists, as in AWS, when its versioning is
+                enabled.
               </p>
             </div>
 
             <div className="border-l-4 border-blue-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Accounts
+                Audit Logs
               </h3>
               <p className="text-sm text-muted-foreground">
-                Changing a password ends the console sessions of its account. Disabling your own 2FA and
-                regenerating your backup codes ask for your password.
+                Changes to bucket settings, IAM roles, policies and permissions, groups, identity providers, the
+                cluster and log targets are recorded, with the address they came from. The page filters by every
+                event.
               </p>
             </div>
 
             <div className="border-l-4 border-purple-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Signed Requests
+                Cluster
               </h3>
               <p className="text-sm text-muted-foreground">
-                A presigned URL and a share link serve only what their signer may read now, a POST form
-                upload is held to all of its policy, and STS federation applies the provider's groups.
-                Built with Go 1.27.4.
+                Multipart uploads work behind a load balancer. Every node adds nodes and renews its certificate,
+                and what is deleted through IAM is deleted on every node.
+              </p>
+            </div>
+
+            <div className="border-l-4 border-amber-500 pl-4">
+              <h3 className="text-sm font-semibold text-foreground mb-1">
+                Sign-In
+              </h3>
+              <p className="text-sm text-muted-foreground">
+                A Microsoft identity provider names its tenant, and only that tenant's users sign in. Console
+                sessions are signed with a key of this installation's own. Built with Go 1.27.5.
               </p>
             </div>
 

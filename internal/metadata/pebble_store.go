@@ -832,6 +832,9 @@ func (s *PebbleStore) RecalculateBucketStatsCounting(ctx context.Context, tenant
 	defer mu.Unlock()
 
 	data, err := s.pebbleGet(key)
+	if err == pebble.ErrNotFound {
+		return retained, ErrBucketNotFound
+	}
 	if err != nil {
 		return retained, err
 	}

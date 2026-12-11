@@ -19,15 +19,22 @@ func migrateStorageLayout(cfg *config.Config, store metadata.Store) error {
 	if err != nil {
 		return fmt.Errorf("storage layout migration failed: %w", err)
 	}
+	if !report.AlreadyCurrent || report.FoldersPurged > 0 {
+		recountBuckets(store)
+	}
+	logLayoutReport(report)
+	return nil
+}
+
+// logLayoutReport logs what a migration moved, and what it could not.
+func logLayoutReport(report *layout.Report) {
 	if report.AlreadyCurrent {
 		if report.FoldersPurged > 0 {
 			logrus.WithField("folders", report.FoldersPurged).
 				Info("Removed folder objects earlier releases invented for parent prefixes")
-			recountBuckets(store)
 		}
-		return nil
+		return
 	}
-	recountBuckets(store)
 
 	logrus.WithFields(logrus.Fields{
 		"buckets":           report.Buckets,
@@ -40,19 +47,20 @@ func migrateStorageLayout(cfg *config.Config, store metadata.Store) error {
 		"bytes":             report.BytesMoved,
 	}).Info("Storage layout migrated")
 
-	for _, entry := range report.Stranded {
-		logrus.WithField("bucket", entry).Warn("Storage layout migration: bucket directory on disk is not in the metadata store — left in the old layout")
+	for _, problem := range []struct {
+		level          logrus.Level
+		field, message string
+		entries        []string
+	}{
+		{logrus.WarnLevel, "bucket", "bucket directory on disk is not in the metadata store — left in the old layout", report.Stranded},
+		{logrus.WarnLevel, "object", "indexed object has no data on disk", report.MissingData},
+		{logrus.WarnLevel, "object", "object could not be migrated", report.Damaged},
+		{logrus.ErrorLevel, "detail", "failure", report.Failures},
+	} {
+		for _, entry := range problem.entries {
+			logrus.WithField(problem.field, entry).Log(problem.level, "Storage layout migration: "+problem.message)
+		}
 	}
-	for _, entry := range report.MissingData {
-		logrus.WithField("object", entry).Warn("Storage layout migration: indexed object has no data on disk")
-	}
-	for _, entry := range report.Damaged {
-		logrus.WithField("object", entry).Warn("Storage layout migration: object could not be migrated")
-	}
-	for _, entry := range report.Failures {
-		logrus.WithField("detail", entry).Error("Storage layout migration: failure")
-	}
-	return nil
 }
 
 // recountBuckets rebuilds the cached object count and size of every bucket. The

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,7 +47,10 @@ func TestATenantBucketsAccessLogsReachItsTarget(t *testing.T) {
 	require.NoError(t, s.bucketManager.SetLogging(ctx, "acme", "acme-src", &bucket.LoggingConfig{TargetBucket: "acme-logs", TargetPrefix: "logs/"}))
 	require.NoError(t, s.bucketManager.SetLogging(ctx, "acme", "acme-astray", &bucket.LoggingConfig{TargetBucket: "global-bucket", TargetPrefix: "planted/"}))
 
+	require.NoError(t, s.bucketManager.SetLogging(ctx, "", "global-bucket", &bucket.LoggingConfig{TargetBucket: "acme/acme-logs", TargetPrefix: "planted/"}))
+
 	l := NewBucketAccessLogger(s.bucketManager, s.objectManager, s.bucketTenant)
+	l.Log(AccessLogEntry{Timestamp: time.Now(), BucketName: "global-bucket", ObjectKey: "o", Operation: "REST.GET.OBJECT", RemoteIP: "127.0.0.1", Requester: "admin", HTTPStatus: 200})
 	for _, requester := range []string{"acme-user", "-", "admin"} {
 		l.Log(AccessLogEntry{Timestamp: time.Now(), BucketName: "acme-src", ObjectKey: "o", Operation: "REST.GET.OBJECT", RemoteIP: "127.0.0.1", Requester: requester, HTTPStatus: 200})
 	}
@@ -58,6 +62,28 @@ func TestATenantBucketsAccessLogsReachItsTarget(t *testing.T) {
 		assert.Contains(t, logs, "] 127.0.0.1 "+requester+" ", "a request of "+requester)
 	}
 	assert.Empty(t, deliveredLogs(t, s, "global-bucket", ""), "nothing in a bucket of another tenant")
+	assert.Empty(t, deliveredLogs(t, s, "acme/acme-logs", "planted/"), "nor of a bucket of no tenant in a tenant's")
+}
+
+// A key is logged encoded: one with a line break does not write lines of its
+// own in the log.
+func TestTheAccessLogEncodesKeys(t *testing.T) {
+	s := newClusterTestNode(t)
+	ctx := context.Background()
+	for _, name := range []string{"src", "logs"} {
+		require.NoError(t, s.bucketManager.CreateBucket(ctx, "", name+"-keys", ""))
+	}
+	require.NoError(t, s.bucketManager.SetLogging(ctx, "", "src-keys", &bucket.LoggingConfig{TargetBucket: "logs-keys"}))
+	l := NewBucketAccessLogger(s.bucketManager, s.objectManager, s.bucketTenant)
+	for _, key := range []string{"a b/c\nforged", ""} {
+		l.Log(AccessLogEntry{Timestamp: time.Now(), BucketName: "src-keys", ObjectKey: key, Operation: "REST.GET.OBJECT", HTTPStatus: 200})
+	}
+	l.Stop()
+
+	logs := deliveredLogs(t, s, "logs-keys", "")
+	assert.Contains(t, logs, " REST.GET.OBJECT a%20b/c%0Aforged - 200 ")
+	assert.Contains(t, logs, " REST.GET.OBJECT - - 200 ", "a request on the bucket")
+	assert.Equal(t, 2, strings.Count(logs, "\n"))
 }
 
 // In the console too, a bucket's inventory reports go only to a bucket the

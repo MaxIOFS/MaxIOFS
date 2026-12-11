@@ -104,10 +104,10 @@ type Handler struct {
 		GetShareByObject(ctx context.Context, bucketName, objectKey, tenantID string) (interface{}, error)
 	}
 	inventoryManager interface {
-		GetConfigByID(ctx context.Context, id, tenantID string) (*inventory.InventoryConfig, error)
+		GetConfigByID(ctx context.Context, bucketName, tenantID, id string) (*inventory.InventoryConfig, error)
 		ListConfigsByBucket(ctx context.Context, bucketName, tenantID string) ([]*inventory.InventoryConfig, error)
 		UpsertConfigByID(ctx context.Context, config *inventory.InventoryConfig) error
-		DeleteConfigByID(ctx context.Context, id, tenantID string) error
+		DeleteConfigByID(ctx context.Context, bucketName, tenantID, id string) error
 	}
 	metadataStore interface {
 		ListObjectVersionsPage(ctx context.Context, bucket, prefix, delimiter, keyMarker, versionIDMarker string, maxKeys int) (*metadata.VersionsPage, error)
@@ -242,10 +242,10 @@ func (h *Handler) SetDataDir(dataDir string) {
 
 // SetInventoryManager sets the inventory manager for S3 BucketInventory operations
 func (h *Handler) SetInventoryManager(im interface {
-	GetConfigByID(ctx context.Context, id, tenantID string) (*inventory.InventoryConfig, error)
+	GetConfigByID(ctx context.Context, bucketName, tenantID, id string) (*inventory.InventoryConfig, error)
 	ListConfigsByBucket(ctx context.Context, bucketName, tenantID string) ([]*inventory.InventoryConfig, error)
 	UpsertConfigByID(ctx context.Context, config *inventory.InventoryConfig) error
-	DeleteConfigByID(ctx context.Context, id, tenantID string) error
+	DeleteConfigByID(ctx context.Context, bucketName, tenantID, id string) error
 }) {
 	h.inventoryManager = im
 }
@@ -1009,10 +1009,11 @@ func (h *Handler) writeCreateBucketError(w http.ResponseWriter, r *http.Request,
 // Lock, its ownership, its ACL. A bucket that cannot have them is removed, not
 // left behind; false when it answered the request.
 func (h *Handler) settleNewBucket(w http.ResponseWriter, r *http.Request, tenantID, bucketName, ownership string, createACL *acl.ACL) bool {
-	undo := func() { _ = h.bucketManager.DeleteBucket(r.Context(), tenantID, bucketName) }
+	ctx := bucket.WithinCreation(r.Context())
+	undo := func() { _ = h.bucketManager.DeleteBucket(ctx, tenantID, bucketName) }
 	// AWS S3: Object Lock asked with x-amz-bucket-object-lock-enabled is on from the start.
 	if strings.EqualFold(r.Header.Get("x-amz-bucket-object-lock-enabled"), "true") {
-		if err := h.bucketManager.SetObjectLockConfig(r.Context(), tenantID, bucketName, &bucket.ObjectLockConfig{
+		if err := h.bucketManager.SetObjectLockConfig(ctx, tenantID, bucketName, &bucket.ObjectLockConfig{
 			ObjectLockEnabled: true,
 		}); err != nil {
 			logrus.WithError(err).WithFields(logrus.Fields{
@@ -1028,7 +1029,7 @@ func (h *Handler) settleNewBucket(w http.ResponseWriter, r *http.Request, tenant
 			"tenantID": tenantID,
 		}).Info("CreateBucket: Object Lock enabled via x-amz-bucket-object-lock-enabled header")
 	}
-	if err := h.bucketManager.SetOwnershipControls(r.Context(), tenantID, bucketName,
+	if err := h.bucketManager.SetOwnershipControls(ctx, tenantID, bucketName,
 		&bucket.OwnershipControlsConfig{ObjectOwnership: ownership}); err != nil {
 		undo()
 		h.writeError(w, "InternalError", err.Error(), bucketName, r)
@@ -1041,7 +1042,7 @@ func (h *Handler) settleNewBucket(w http.ResponseWriter, r *http.Request, tenant
 		undo()
 		return false
 	}
-	if err := h.bucketManager.SetBucketACL(r.Context(), tenantID, bucketName, createACL); err != nil {
+	if err := h.bucketManager.SetBucketACL(ctx, tenantID, bucketName, createACL); err != nil {
 		undo()
 		h.writeError(w, "InternalError", err.Error(), bucketName, r)
 		return false
@@ -2264,17 +2265,25 @@ func (h *Handler) PutObjectLockConfiguration(w http.ResponseWriter, r *http.Requ
 		h.writeError(w, "MalformedXML", refusal, bucketName, r)
 		return
 	}
-	if bucketInfo, ok = h.withObjectLockOn(w, r, tenantID, bucketName, bucketInfo, newConfig); !ok {
-		return
+	locked := bucketInfo.ObjectLock != nil && bucketInfo.ObjectLock.ObjectLockEnabled
+	if !locked {
+		if code, refusal := objectLockRefusal(bucketInfo, newConfig); code != "" {
+			h.writeError(w, code, refusal, bucketName, r)
+			return
+		}
+		bucketInfo.ObjectLock = &bucket.ObjectLockConfig{ObjectLockEnabled: true}
 	}
 	applyObjectLockRule(bucketName, bucketInfo, newConfig)
 
-	if err := h.bucketManager.UpdateBucket(r.Context(), tenantID, bucketName, bucketInfo); err != nil {
+	if err := h.bucketManager.SetObjectLockConfig(r.Context(), tenantID, bucketName, bucketInfo.ObjectLock); err != nil {
 		logrus.WithError(err).Error("PutObjectLockConfiguration - Failed to update bucket")
 		h.writeError(w, "InternalError", "Failed to update Object Lock configuration", bucketName, r)
 		return
 	}
 
+	if !locked {
+		logrus.WithField("bucket", bucketName).Info("PutObjectLockConfiguration - Object Lock enabled on an existing bucket")
+	}
 	logrus.WithField("bucket", bucketName).Info("PutObjectLockConfiguration - Configuration saved successfully")
 
 	w.WriteHeader(http.StatusOK)
@@ -2331,36 +2340,17 @@ func objectLockRuleRefusal(cfg *ObjectLockConfiguration) string {
 	return ""
 }
 
-// withObjectLockOn is the bucket with Object Lock on. It is turned on for a
-// bucket that exists as AWS allows: the configuration must enable it and the
-// bucket's versioning be Enabled; it is never turned off again. It answers a
-// refusal itself.
-func (h *Handler) withObjectLockOn(w http.ResponseWriter, r *http.Request, tenantID, bucketName string,
-	bucketInfo *bucket.Bucket, cfg *ObjectLockConfiguration) (*bucket.Bucket, bool) {
-	if bucketInfo.ObjectLock != nil && bucketInfo.ObjectLock.ObjectLockEnabled {
-		return bucketInfo, true
-	}
+// objectLockRefusal is why Object Lock is not turned on for a bucket that
+// exists, "" when it is, as AWS allows: the configuration must enable it and
+// the bucket's versioning be Enabled. It is never turned off again.
+func objectLockRefusal(bucketInfo *bucket.Bucket, cfg *ObjectLockConfiguration) (code, message string) {
 	if cfg.ObjectLockEnabled != "Enabled" {
-		h.writeError(w, "MalformedXML",
-			"The XML you provided was not well-formed or did not validate against our published schema", bucketName, r)
-		return nil, false
+		return "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema"
 	}
 	if bucketInfo.Versioning == nil || bucketInfo.Versioning.Status != "Enabled" {
-		h.writeError(w, "InvalidBucketState",
-			"Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration", bucketName, r)
-		return nil, false
+		return "InvalidBucketState", "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration"
 	}
-	if err := h.bucketManager.SetObjectLockConfig(r.Context(), tenantID, bucketName, &bucket.ObjectLockConfig{ObjectLockEnabled: true}); err != nil {
-		h.writeError(w, "InternalError", "Failed to enable Object Lock", bucketName, r)
-		return nil, false
-	}
-	logrus.WithField("bucket", bucketName).Info("PutObjectLockConfiguration - Object Lock enabled on an existing bucket")
-	updated, err := h.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
-	if err != nil {
-		h.writeError(w, "InternalError", "Failed to retrieve bucket info", bucketName, r)
-		return nil, false
-	}
-	return updated, true
+	return "", ""
 }
 
 // applyObjectLockRule gives the bucket the configuration's default retention,
@@ -2461,7 +2451,7 @@ var s3ErrorStatus = statusesOf(map[int][]string{
 		"InvalidDigest", "InvalidStorageClass", "KeyTooLongError", "MetadataTooLarge",
 		"InvalidEncryptionAlgorithmError", "InvalidTargetBucketForLogging", "InvalidCompressionFormat",
 		"OverMaxRecordSize", "AuthorizationQueryParametersError", "InvalidURI", "AccessControlListNotSupported",
-		"InvalidBucketAclWithObjectOwnership",
+		"InvalidBucketAclWithObjectOwnership", "TooManyConfigurations",
 	},
 	http.StatusUnauthorized: {
 		"Unauthorized",

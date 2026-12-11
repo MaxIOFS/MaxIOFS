@@ -18,19 +18,7 @@ const diskAlertKey = "disk"
 func (s *Server) startDiskAlertMonitor(ctx context.Context) {
 	state := &alertLevels{}
 	s.goWorker("disk alert monitor", func() {
-		// Check immediately on startup
-		s.checkDiskAlerts(state)
-
-		ticker := time.NewTicker(5 * time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				s.checkDiskAlerts(state)
-			}
-		}
+		runEvery(ctx, 0, 5*time.Minute, func() { s.checkDiskAlerts(state) })
 	})
 }
 

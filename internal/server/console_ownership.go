@@ -1,13 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/acl"
-	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bucket"
 )
@@ -21,21 +22,26 @@ func consoleBucketTenant(r *http.Request, user *auth.User) string {
 	return user.TenantID
 }
 
+// consoleBucket is the bucket a console request names, its tenant, and the
+// user who asks, when that user may do action on it. One who may not is
+// answered with denied.
+func (s *Server) consoleBucket(w http.ResponseWriter, r *http.Request, action, denied string) (name, tenantID string, user *auth.User, ok bool) {
+	name = mux.Vars(r)["bucket"]
+	if !s.requireConsoleBucketS3Action(w, r, name, action, denied) {
+		return "", "", nil, false
+	}
+	user, _ = auth.GetUserFromContext(r.Context())
+	return name, consoleBucketTenant(r, user), user, true
+}
+
 // handleGetBucketOwnership gives the bucket's Object Ownership; "" for a bucket
 // without one, whose ACLs are on.
 func (s *Server) handleGetBucketOwnership(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketOwnership,
-		"You do not have permission to read this bucket") {
-		return
-	}
-	user, ok := auth.GetUserFromContext(r.Context())
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketOwnership, "You do not have permission to read this bucket")
 	if !ok {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
 		return
 	}
-
-	cfg, err := s.bucketManager.GetOwnershipControls(r.Context(), consoleBucketTenant(r, user), bucketName)
+	cfg, err := s.bucketManager.GetOwnershipControls(r.Context(), tenantID, bucketName)
 	switch {
 	case errors.Is(err, bucket.ErrBucketNotFound):
 		s.writeError(w, "Bucket not found", http.StatusNotFound)
@@ -51,17 +57,10 @@ func (s *Server) handleGetBucketOwnership(w http.ResponseWriter, r *http.Request
 // handlePutBucketOwnership sets the bucket's Object Ownership. Turning ACLs off
 // needs an ACL of the bucket that grants nothing to others, as in AWS.
 func (s *Server) handlePutBucketOwnership(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	user, ok := auth.GetUserFromContext(r.Context())
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketOwnership, "You do not have permission to configure this bucket")
 	if !ok {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketOwnership,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-	tenantID := consoleBucketTenant(r, user)
 
 	var req struct {
 		ObjectOwnership string `json:"objectOwnership"`
@@ -74,32 +73,30 @@ func (s *Server) handlePutBucketOwnership(w http.ResponseWriter, r *http.Request
 		s.writeError(w, "objectOwnership must be BucketOwnerEnforced, BucketOwnerPreferred or ObjectWriter", http.StatusBadRequest)
 		return
 	}
-	// ACLs are turned off only once the bucket's ACL grants nothing to others,
-	// as AWS asks; an ACL that cannot be read may.
 	if req.ObjectOwnership == bucket.ObjectOwnershipBucketOwnerEnforced {
-		stored, err := s.bucketManager.GetBucketACL(r.Context(), tenantID, bucketName)
-		if err != nil && !errors.Is(err, bucket.ErrBucketNotFound) {
-			s.writeError(w, "The bucket's ACL could not be read: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if current, ok := stored.(*acl.ACL); ok && !current.OwnerOnly() {
-			s.writeError(w, "The bucket's ACL grants access to others: make it private before turning ACLs off", http.StatusBadRequest)
+		if err := s.bucketACLMayGoOff(r.Context(), tenantID, bucketName); err != nil {
+			s.writeRefusal(w, err)
 			return
 		}
 	}
-
-	err := s.bucketManager.SetOwnershipControls(r.Context(), tenantID, bucketName,
-		&bucket.OwnershipControlsConfig{ObjectOwnership: req.ObjectOwnership})
-	switch {
-	case errors.Is(err, bucket.ErrBucketNotFound):
-		s.writeError(w, "Bucket not found", http.StatusNotFound)
-		return
-	case err != nil:
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+	if err := s.bucketManager.SetOwnershipControls(r.Context(), tenantID, bucketName,
+		&bucket.OwnershipControlsConfig{ObjectOwnership: req.ObjectOwnership}); err != nil {
+		s.writeRefusal(w, err)
 		return
 	}
 
-	s.auditBucketSetting(r, user, tenantID, bucketName, "bucket_ownership_controls_configured", audit.ActionUpdate,
-		map[string]interface{}{"object_ownership": req.ObjectOwnership})
 	s.writeJSON(w, map[string]interface{}{"success": true, "objectOwnership": req.ObjectOwnership})
+}
+
+// bucketACLMayGoOff refuses to turn a bucket's ACLs off while its ACL grants
+// something to others, as AWS does, or cannot be read: it may.
+func (s *Server) bucketACLMayGoOff(ctx context.Context, tenantID, bucketName string) error {
+	stored, err := s.bucketManager.GetBucketACL(ctx, tenantID, bucketName)
+	if err != nil && !errors.Is(err, bucket.ErrBucketNotFound) {
+		return fmt.Errorf("The bucket's ACL could not be read: %w", err)
+	}
+	if current, ok := stored.(*acl.ACL); ok && !current.OwnerOnly() {
+		return refused(http.StatusBadRequest, "The bucket's ACL grants access to others: make it private before turning ACLs off")
+	}
+	return nil
 }

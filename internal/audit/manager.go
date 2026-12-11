@@ -41,6 +41,14 @@ func (m *Manager) SetSettingsManager(sm SettingsManager) {
 	m.settingsManager = sm
 }
 
+type clientIPKey struct{}
+
+// WithClientIP keeps in ctx the address a request came from, for the events
+// recorded with it.
+func WithClientIP(ctx context.Context, ip string) context.Context {
+	return context.WithValue(ctx, clientIPKey{}, ip)
+}
+
 // LogEvent records an audit event
 // This is the main entry point for logging audit events from across the application
 func (m *Manager) LogEvent(ctx context.Context, event *AuditEvent) error {
@@ -50,6 +58,9 @@ func (m *Manager) LogEvent(ctx context.Context, event *AuditEvent) error {
 	}
 	if !m.audited(event) {
 		return nil
+	}
+	if event.IPAddress == "" {
+		event.IPAddress, _ = ctx.Value(clientIPKey{}).(string)
 	}
 	if missing := missingField(event); missing != "" {
 		m.logger.Warn("Audit event missing required " + missing + " field")

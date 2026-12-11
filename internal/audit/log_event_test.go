@@ -119,3 +119,22 @@ func TestAKeptEventIsLogged(t *testing.T) {
 	assert.Error(t, refusing.LogEvent(context.Background(), e))
 	assert.Equal(t, logrus.ErrorLevel, hook.LastEntry().Level)
 }
+
+// An event without an address has the one its request came from; one that
+// names its own keeps it.
+func TestAnEventHasTheAddressOfItsRequest(t *testing.T) {
+	m, _ := newLoggingManager(t)
+	ctx := WithClientIP(context.Background(), "198.51.100.7")
+	unnamed, named := event(ResourceTypeUser), event(ResourceTypeUser)
+	named.IPAddress = "203.0.113.9"
+	require.NoError(t, m.LogEvent(ctx, unnamed))
+	require.NoError(t, m.LogEvent(ctx, named))
+	m.Flush()
+	logs, _, err := m.GetLogs(context.Background(), &AuditLogFilters{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	var got []string
+	for _, l := range logs {
+		got = append(got, l.IPAddress)
+	}
+	assert.ElementsMatch(t, []string{"198.51.100.7", "203.0.113.9"}, got)
+}

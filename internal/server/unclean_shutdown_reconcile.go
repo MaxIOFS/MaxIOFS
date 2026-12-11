@@ -23,15 +23,14 @@ func (s *Server) startUncleanShutdownReconcile(ctx context.Context) {
 			logrus.Info("Unclean-shutdown reconciliation stopped half way: the next start runs it again")
 			return
 		}
-		ps.OweReconcile(false)
+		if report != nil {
+			logReconcileReport(report)
+		}
 		if err != nil {
-			if report != nil {
-				logReconcileReport(report)
-			}
 			logrus.WithError(err).Error("Unclean-shutdown reconciliation aborted")
 			return
 		}
-		logReconcileReport(report)
+		ps.OweReconcile(false)
 	})
 }
 

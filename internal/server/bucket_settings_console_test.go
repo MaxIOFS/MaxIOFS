@@ -35,39 +35,77 @@ func lockedBucket(t *testing.T, s *Server, tenantID, name string) {
 	require.NoError(t, s.bucketManager.SetObjectLockConfig(ctx, tenantID, name, &bucket.ObjectLockConfig{ObjectLockEnabled: true}))
 }
 
-// Each change of a bucket's settings from the console is in the audit log,
-// with what was done to it.
+// Each change of a bucket's settings is in the audit log, set or removed,
+// with who made it and from where. What a bucket is created with is not a
+// change, nor is one refused.
 func TestABucketsSettingsChangesAreAudited(t *testing.T) {
 	s := newClusterTestNodeWith(t, func(cfg *config.Config) { cfg.Audit.Enable = true })
-	ctx := context.Background()
 	admin := storedUser(t, s, "admin")
-	lockedBucket(t, s, "", "settings")
-	for _, tc := range []struct {
-		handler http.HandlerFunc
-		body    string
-		event   string
-		action  string
-	}{
-		{s.handlePutBucketOwnership, `{"objectOwnership":"ObjectWriter"}`, "bucket_ownership_controls_configured", audit.ActionUpdate},
-		{s.handlePutBucketEncryption, `{"type":"AES256"}`, "bucket_encryption_configured", audit.ActionUpdate},
-		{s.handlePutPublicAccessBlock, `{"blockPublicAcls":true,"ignorePublicAcls":true,"blockPublicPolicy":true,"restrictPublicBuckets":true}`,
-			"bucket_public_access_block_configured", audit.ActionUpdate},
-		{s.handlePutBucketNotification, `{"rules":[{"id":"r1","enabled":true,"webhookUrl":"https://hooks.example.test/x","events":["s3:ObjectCreated:*"]}]}`,
-			"bucket_notification_configured", audit.ActionUpdate},
-		{s.handleDeleteBucketNotification, ``, "bucket_notification_deleted", audit.ActionDelete},
-		{s.handlePutObjectLockConfiguration, `{"mode":"GOVERNANCE","days":2}`, "bucket_object_lock_configured", audit.ActionUpdate},
-	} {
-		rec := settingCall(admin, tc.handler, "settings", "", tc.body)
-		require.Equal(t, http.StatusOK, rec.Code, "%s: %s", tc.event, rec.Body.String())
-		s.auditManager.Flush()
-		logs, total, err := s.auditManager.GetLogs(ctx, &audit.AuditLogFilters{EventType: tc.event})
-		require.NoError(t, err)
-		require.Equal(t, 1, total, tc.event)
-		assert.Equal(t, tc.action, logs[0].Action, tc.event)
-		assert.Equal(t, audit.StatusSuccess, logs[0].Status, tc.event)
-		assert.Equal(t, "settings", logs[0].ResourceID, tc.event)
-		assert.Equal(t, admin.ID, logs[0].UserID, tc.event)
+	ask := func(handler http.HandlerFunc, body string, actions ...string) *httptest.ResponseRecorder {
+		req := mux.SetURLVars(consoleRequestWith(admin, body, actions...), map[string]string{"bucket": "settings"})
+		req.RemoteAddr = "198.51.100.7:4000"
+		req.Header.Set("x-amz-acl", "public-read")
+		rec := httptest.NewRecorder()
+		s.policyRequestFacts(handler).ServeHTTP(rec, req)
+		return rec
 	}
+	rec := ask(s.handleCreateBucket, `{"name":"settings","versioning":{"Status":"Enabled"},"objectLock":{"enabled":true}}`, "s3:*")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusConflict, ask(s.handlePutBucketVersioning, `{"status":"Suspended"}`, "s3:*").Code)
+	const (
+		policy    = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::settings/*"}]}`
+		tags      = `<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>`
+		cors      = `<CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>`
+		lifecycle = `<LifecycleConfiguration><Rule><ID>a</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>3</Days></Expiration></Rule></LifecycleConfiguration>`
+		hook      = `{"rules":[{"id":"r1","enabled":true,"webhookUrl":"https://hooks.example.test/x","events":["s3:ObjectCreated:*"]}]}`
+		inventory = `{"enabled":true,"frequency":"daily","format":"csv","destination_bucket":"reports","schedule_time":"06:15"}`
+	)
+	require.NoError(t, s.bucketManager.CreateBucket(context.Background(), "", "reports", ""))
+	want := []string{"bucket_created create"}
+	for _, tc := range []struct {
+		event    string
+		put, del http.HandlerFunc
+		body     string
+	}{
+		{"bucket_ownership_controls_changed", s.handlePutBucketOwnership, nil, `{"objectOwnership":"ObjectWriter"}`},
+		{"bucket_acl_changed", s.handlePutBucketACL, nil, ``},
+		{"bucket_encryption_changed", s.handlePutBucketEncryption, s.handleDeleteBucketEncryption, `{"type":"AES256"}`},
+		{"bucket_policy_changed", s.handlePutBucketPolicy, s.handleDeleteBucketPolicy, policy},
+		{"bucket_public_access_block_changed", s.handlePutPublicAccessBlock, s.handleDeletePublicAccessBlock, `{"ignorePublicAcls":true}`},
+		{"bucket_notification_changed", s.handlePutBucketNotification, s.handleDeleteBucketNotification, hook},
+		{"bucket_object_lock_changed", s.handlePutObjectLockConfiguration, nil, `{"mode":"GOVERNANCE","days":2}`},
+		{"bucket_versioning_changed", s.handlePutBucketVersioning, nil, `{"status":"Enabled"}`},
+		{"bucket_lifecycle_changed", s.handlePutBucketLifecycle, s.handleDeleteBucketLifecycle, lifecycle},
+		{"bucket_cors_changed", s.handlePutBucketCors, s.handleDeleteBucketCors, cors},
+		{"bucket_website_changed", s.handlePutBucketWebsite, s.handleDeleteBucketWebsite, `{"indexDocument":"index.html"}`},
+		{"bucket_quota_changed", s.handlePutBucketQuota, s.handleDeleteBucketQuota, `{"maxSizeBytes":1000000}`},
+		{"bucket_tagging_changed", s.handlePutBucketTagging, s.handleDeleteBucketTagging, tags},
+		{"bucket_inventory_changed", s.handlePutBucketInventory, s.handleDeleteBucketInventory, inventory},
+	} {
+		rec := ask(tc.put, tc.body, "s3:*")
+		require.Less(t, rec.Code, 300, "%s: %s", tc.event, rec.Body.String())
+		want = append(want, tc.event+" update")
+		if tc.del != nil {
+			rec := ask(tc.del, "", "s3:*")
+			require.Less(t, rec.Code, 300, "%s: %s", tc.event, rec.Body.String())
+			want = append(want, tc.event+" delete")
+		}
+	}
+	var got []string
+	s.auditManager.Flush()
+	logs, _, err := s.auditManager.GetLogs(context.Background(), &audit.AuditLogFilters{PageSize: 100})
+	require.NoError(t, err)
+	for _, e := range logs {
+		got = append(got, e.EventType+" "+e.Action)
+		assert.Equal(t, "settings", e.ResourceName, e.EventType)
+		assert.Equal(t, audit.ResourceTypeBucket, e.ResourceType, e.EventType)
+		assert.Equal(t, admin.ID, e.UserID, e.EventType)
+		assert.Equal(t, "198.51.100.7", e.IPAddress, e.EventType)
+		if e.EventType == "bucket_object_lock_changed" {
+			assert.Equal(t, map[string]any{"enabled": true, "mode": "GOVERNANCE", "days": 2.0}, e.Details)
+		}
+	}
+	assert.ElementsMatch(t, want, got)
 }
 
 // The administrator of a tenant changes the default retention of its

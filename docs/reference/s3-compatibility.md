@@ -22,7 +22,7 @@ details of each operation are in the [API reference](api.md#s3-api-port-8080).
 | Notifications | ⚠️ | `Get`/`PutBucketNotificationConfiguration`. The `Topic`, `Queue` or `CloudFunction` of a configuration is the `http` or `https` URL events are posted to; an SNS, SQS or Lambda ARN is refused |
 | Website | ✅ | `Get`/`Put`/`DeleteBucketWebsite`, served at `{bucket}.{website_hostname}` |
 | Access logging | ✅ | `Get`/`PutBucketLogging`, delivered to a bucket of the same tenant |
-| Inventory | ⚠️ | `Get`/`Put`/`Delete`/`ListBucketInventoryConfigurations`; reports in CSV or JSON, not ORC or Parquet |
+| Inventory | ⚠️ | `Get`/`Put`/`Delete`/`ListBucketInventoryConfigurations`; one configuration for each bucket; reports in CSV or JSON, not ORC or Parquet |
 | Replication | ❌ | `PutBucketReplication` answers `501 NotImplemented`; `GetBucketReplication`, not found. Replication to any S3 endpoint is set in the console |
 | Transfer Acceleration | ❌ | `GetBucketAccelerateConfiguration` answers it is off; `PutBucketAccelerateConfiguration` is accepted and does nothing |
 | Requester Pays | ❌ | `GetBucketRequestPayment` answers `BucketOwner`; `PutBucketRequestPayment` is accepted and does nothing |

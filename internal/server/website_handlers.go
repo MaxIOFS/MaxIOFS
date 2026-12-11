@@ -99,11 +99,7 @@ func (s *Server) handlePutBucketWebsite(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := s.bucketManager.SetWebsite(ctx, tenantID, bucketName, cfg); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -140,11 +136,7 @@ func (s *Server) handleDeleteBucketWebsite(w http.ResponseWriter, r *http.Reques
 	tenantID := consoleBucketTenant(r, currentUser)
 
 	if err := s.bucketManager.DeleteWebsite(ctx, tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 

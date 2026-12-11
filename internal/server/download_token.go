@@ -122,18 +122,10 @@ func (s *Server) downloadTokenResource(r *http.Request) (string, bool) {
 // permission is checked here, as an ordinary authenticated request; the archive
 // itself re-checks every object as it enumerates.
 func (s *Server) handleCreateDownloadZipToken(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not authenticated", http.StatusUnauthorized)
+	bucketName, _, user, ok := s.consoleBucket(w, r, auth.ActionListBucket, "You do not have permission to list this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionListBucket,
-		"You do not have permission to list this bucket") {
-		return
-	}
-
 	query := r.URL.Query()
 	token, err := s.authManager.GenerateDownloadToken(r.Context(), user,
 		downloadZipResource(query.Get("tenantId"), bucketName, query.Get("prefix")))

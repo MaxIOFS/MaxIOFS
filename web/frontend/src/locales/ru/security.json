@@ -69,7 +69,7 @@
   "advancedLoggingSystem": "Расширенная система логирования",
   "advancedLoggingSystemDesc": "HTTP-вывод с пакетной обработкой и интеграцией Syslog (TCP/UDP)",
   "comprehensiveAuditLogging": "Комплексное журналирование аудита",
-  "comprehensiveAuditLoggingDesc": "Отслеживание 20+ типов событий с автоматическим хранением ({{days}} дней)",
+  "comprehensiveAuditLoggingDesc": "Отслеживание 70+ типов событий с автоматическим хранением ({{days}} дней)",
   "bucketNotifications": "Уведомления бакета (Webhooks)",
   "bucketNotificationsDesc": "Webhook-уведомления в реальном времени для S3-событий (ObjectCreated, ObjectRemoved)",
   "prometheusMetrics": "Метрики Prometheus",

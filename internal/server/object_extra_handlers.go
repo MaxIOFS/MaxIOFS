@@ -255,7 +255,7 @@ func (s *Server) handleFolderSize(w http.ResponseWriter, r *http.Request) {
 	for {
 		result, err := s.objectManager.ListObjects(r.Context(), bucketPath, prefix, "", marker, 1000)
 		if err != nil {
-			s.writeError(w, fmt.Sprintf("Failed to list objects: %v", err), http.StatusInternalServerError)
+			s.writeRefusal(w, fmt.Errorf("Failed to list objects: %w", err))
 			return
 		}
 		for _, obj := range result.Objects {
@@ -282,19 +282,10 @@ func (s *Server) handleFolderSize(w http.ResponseWriter, r *http.Request) {
 // handleListBucketVersions implements GET /buckets/{bucket}/versions?prefix=&maxKeys=
 // Returns all object versions and delete markers for the bucket (or a prefix within it).
 func (s *Server) handleListBucketVersions(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionListBucketVersions, "You do not have permission to list object versions")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionListBucketVersions, "You do not have permission to list object versions") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 	bucketPath := buildBucketPath(tenantID, bucketName)
 
 	prefix := r.URL.Query().Get("prefix")

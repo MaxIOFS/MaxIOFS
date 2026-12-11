@@ -69,7 +69,7 @@
   "advancedLoggingSystem": "Sistema di registrazione avanzato",
   "advancedLoggingSystemDesc": "Output HTTP con batch e integrazione Syslog (TCP/UDP)",
   "comprehensiveAuditLogging": "Registrazione audit completa",
-  "comprehensiveAuditLoggingDesc": "Oltre 20 tipi di eventi tracciati con conservazione automatica ({{days}} giorni)",
+  "comprehensiveAuditLoggingDesc": "Oltre 70 tipi di eventi tracciati con conservazione automatica ({{days}} giorni)",
   "bucketNotifications": "Notifiche bucket (Webhook)",
   "bucketNotificationsDesc": "Webhook HTTP in tempo reale per eventi S3 (ObjectCreated, ObjectRemoved)",
   "prometheusMetrics": "Metriche Prometheus",

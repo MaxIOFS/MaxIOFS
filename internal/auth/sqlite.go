@@ -55,7 +55,10 @@ func NewSQLiteStore(dataDir string) (*SQLiteStore, error) {
 	if err := ensureDir(filepath.Dir(dbPath)); err != nil {
 		return nil, fmt.Errorf("failed to create db directory: %w", err)
 	}
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)")
+	// A transaction takes the write lock as it begins: one that took it at its
+	// first write, after a read, would fail at once with "database is locked"
+	// if another connection had written in between.
+	db, err := sql.Open("sqlite", dbPath+"?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}

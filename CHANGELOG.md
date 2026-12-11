@@ -7,11 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-11
+
 ### Before upgrading
 - A Microsoft identity provider must name its tenant: one saved without it, or with `common` or `organizations`, signs nobody in after upgrading, and the console sessions it opened end. Set its **Directory (tenant) ID** in **Identity Providers**, before upgrading if you can. A custom provider whose URLs are Microsoft's sign-in is held to the same.
 - Webhooks set in a bucket's notifications in the console were never sent: after upgrading they are. Check them, in the bucket's **Notifications**, before upgrading.
 - A bucket created after upgrading has its ACLs off (Object Ownership `BucketOwnerEnforced`), as AWS creates one: an ACL other than `private` or `bucket-owner-full-control` set on it or its objects is refused with `400 AccessControlListNotSupported`, and no ACL decides access to it. Where clients set ACLs, create the bucket with `x-amz-object-ownership: ObjectWriter`, or choose *ACLs enabled* in the console. Buckets that exist keep their ACLs.
 - A bucket whose ACL grants READ to everyone (`public-read`) no longer opens its objects to requests without credentials, as in AWS: it lists them. Where objects are downloaded without credentials, add the bucket policy rule *Everyone can download* (`s3:GetObject` to `"*"`), or give the objects a `public-read` ACL, before upgrading. Share links, presigned URLs and static websites are not affected.
+- In a cluster, until the last node is upgraded, a console session opened on an upgraded node is not taken by one that is not: whoever uses the console meanwhile is asked to sign in again. S3 clients notice nothing.
 
 ### Added
 - Object Ownership as AWS has it: `BucketOwnerEnforced` turns a bucket's ACLs off, `ObjectWriter` and `BucketOwnerPreferred` keep them. `CreateBucket` takes `x-amz-object-ownership`; the console chooses it when a bucket is created and changes it in the bucket's settings.
@@ -22,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The client key of a syslog target over TLS can be removed: **Remove key**, in the target's form, asks first and deletes it on save. The form shows when a key is stored.
 - A form upload without a policy or signature is taken where an upload without credentials is, as in AWS: a bucket policy allowing `s3:PutObject` to everyone, or a bucket ACL granting WRITE to everyone.
 - Changes to IAM roles and managed policies, and to the permissions of users, groups and roles, are audited, from the IAM API and the console: `role_*`, `policy_*` and `permissions_changed`.
+- Audited too: every setting of a bucket, its owner and permissions, from the S3 API or the console; object ACLs, legal holds and deleted shares, in the console; groups, identity providers and their mappings, the cluster and its nodes, log targets, the rotation of the encryption key and the download of the recovery bundle.
 - The audit log page filters by every event and resource type the server records, and shows events, resources, actions and times in the console's language.
 
 ### Changed
@@ -33,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An S3 request takes half the CPU it took: one node serves twice the GETs of small objects (10,789 per second of 4 KiB, from 5,255 on the same machine) and almost three times the HEADs.
 - The signature trace of each S3 request (`ValidateS3Signature called`, `Delegating…`, `Parsed SigV4 signature`, `Canonical request components`) is logged at Debug: at Info it took a sixth of a request's CPU.
 - Errors as AWS gives them: an expired presigned URL is `403 AccessDenied` "Request has expired" with its `X-Amz-Expires`, `Expires` and `ServerTime`; an `X-Amz-Expires` negative or over a week `400 AuthorizationQueryParametersError`, and 0 expired; a request without credentials about a bucket that does not exist, but creating it, `404 NoSuchBucket`; reading the retention or legal hold of an object in a bucket without Object Lock `400 InvalidRequest`.
+
+### Security
+- A tenant administrator could give another group of its identity provider the role of a mapping, the administrator's too, by editing the mapping's group: the role must be one the tenant administrator holds.
+- The access logs of a bucket of no tenant could still be written into a tenant's bucket where that was set before 1.11.0: they are not.
+- Built with Go 1.27.5: six standard-library advisories of Go 1.27.4 closed (HTTP, multipart forms, JSON).
 
 ### Fixed
 - A presigned URL could be turned into a copy of any object its signer reads: an `x-amz-copy-source` header it was not signed with was obeyed. A request with an `x-amz-*` header its presigned URL does not sign is refused with `403`, as in AWS.
@@ -48,10 +57,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a cluster, a user deleted with IAM `DeleteUser` stayed on the other nodes, with its keys, and could come back: it is deleted on every node.
 - IAM `CreateAccessKey` ignored the tenant's access key quota: over it, it answers `409 LimitExceeded`.
 - IAM `CreateAccessKey` was audited as a user created, and `DeleteAccessKey` was not audited: both are audited as the console's access keys are.
+- Bucket inventories set by the S3 API under the same id in two buckets overwrote each other, in another tenant too: an id is its bucket's. A second inventory of a bucket answered `500`: it answers `400 TooManyConfigurations`.
+- An identity provider or a group mapping created or deleted was audited as a user created or deleted.
+- The audit log did not say from which address buckets, users and tenants were changed.
 - IAM `CreateRole` was audited as a user created, IAM `CreateUser` was audited twice, and IAM `CreateUser` and `DeleteUser` named the user created or deleted as who did it.
 - IAM `DeleteAccessKey` deleted a key of any user it could see: it deletes a key of the user named in `UserName`, or of the caller when none is named, as AWS does.
 - The console deleted a key under the path of a user it did not belong to: a key is deleted under its own user's path.
 - In a cluster, a user that had the name of a user of another node, with access keys, groups or permissions, never synchronized: it takes the other node's user.
+- The console API gave a bucket to a user that does not exist, or of another tenant: only a user of the bucket's tenant can own it.
+- In a cluster, the previous owner of a bucket could get its access to it back from another node.
+- A bucket's access log named the wrong operation when the value of a parameter held the name of one: listing `prefix=uploads/` was logged as `LISTMULTIPARTUPLOADS`. `SelectObjectContent` is logged as `REST.SELECT.OBJECT`.
+- A bucket's access log wrote keys as they are, and one with a space broke its line: they are URL-encoded, as in AWS.
+- An object with a line break in its key answered `404`.
+- A presigned URL made in the console never opened: its signature was wrong.
+- Asking the console for a presigned URL with no access key answered `500`: it answers `400`, with the reason.
+- The metrics of a replication rule that had copied nothing answered `500`.
+- The console API answered `500` for a bucket that does not exist, in its folder sizes, ZIP downloads and statistics, and for an inventory not configured: it answers `404`.
 - The password policy's minimum length counted bytes: it counts characters.
 - A password over 72 bytes failed with `500`: it is refused with a message.
 - Editing an identity provider took an empty name or a type MaxIOFS does not have.
@@ -60,6 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A console session signed in through an identity provider that gave no refresh token outlived the provider: deleted or turned inactive, it ends that session as it ends the others.
 - `maxiofs repair-pointers` could rebuild a pointer from an older version: when another key began with the same key and a colon, or when no version was marked latest and one was the null version. It takes the newest version.
 - After an unclean shutdown, a lost version newer than the null version came back as not the latest, so reads served the null version: it is the latest.
+- After an unclean shutdown, a check of the objects that could not run, as when their directory was missing, was not run again: the next start runs it.
+- A change could fail with `database is locked` when another was made at the same moment, as when a cluster synchronizes a group: it waits for its turn.
+- A node could not be added by its IPv6 address.
+- In a cluster, a change of the replication factor asked for less free space the more copies it made: it took one whose copies did not fit, and refused fewer copies on disks nearly full. It asks for the room the data needs.
 - `maxiofs recover` indexed a file whose sidecar does not name its object as an object named after its path, served as it is, ciphertext too: it is a failure of the report, as in the reconciliation after an unclean shutdown.
 - A search with filters in the console could leave objects out: those named after a folder up to the next letter (`big0.txt` after `big/`), and, when a page filled up with folders, every object after them, with no **Load more**. It gives each object and folder once, page after page.
 - Deleting the latest version of a key whose two previous versions were written in the same second, one of them a delete marker, could count the key in a bucket's objects while it was hidden, or out while it was shown: the count follows what the bucket shows.
@@ -110,7 +135,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tenant could be given a status other than active or inactive, or a negative quota of buckets, access keys or storage: they are refused.
 - The security overview (`/api/v1/security/status`) gave a user of no tenant who is not a global administrator the numbers of every tenant: it is refused. For a global administrator it counts the buckets with Object Lock or a policy of every tenant.
 - The security overview never counted a failed sign-in, and came wrapped twice in `data`; a user's record never gave its failed sign-ins or the last one. They are counted and given, in one `data`.
-- The audit log never kept a change made from the console to a bucket's Object Ownership, encryption, public access block or event notifications: each event lacked what was done and was dropped. A change of its default Object Lock retention is recorded too.
 - ACLs were turned off (`BucketOwnerEnforced`) for a bucket whose ACL could not be read, which might grant others access: it is refused.
 - Versioning was suspended from the console on a bucket with Object Lock when the bucket could not be read to tell: it is refused.
 - A global administrator could not revoke a permission given to a tenant on a bucket of no tenant: the tenant it was given to was taken for the bucket's, and the bucket was not found.

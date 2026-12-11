@@ -19,16 +19,9 @@ const maxCorruptionEmails = 10
 // the first scan fires after the initial 24-hour tick.
 func (s *Server) startIntegrityScrubber(ctx context.Context) {
 	s.goWorker("integrity scrubber", func() {
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				s.runTask(ctx, "integrity_scrub", func() error { return s.runIntegrityScrub(ctx) })
-			}
-		}
+		runEvery(ctx, 24*time.Hour, 24*time.Hour, func() {
+			s.runTask(ctx, "integrity_scrub", func() error { return s.runIntegrityScrub(ctx) })
+		})
 	})
 }
 

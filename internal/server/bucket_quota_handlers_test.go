@@ -17,6 +17,9 @@ import (
 func TestBucketQuotaAuthorization(t *testing.T) {
 	s := getSharedServer()
 	tenantOwnedBucket(t, "quota-owner", "quota-owned")
+	if _, err := s.authManager.GetTenant(t.Context(), "other"); err != nil {
+		require.NoError(t, s.authManager.CreateTenant(t.Context(), &auth.Tenant{ID: "other", Name: "other", Status: "active"}))
+	}
 	cleanupTestData(t, "", "quota-global")
 	require.NoError(t, s.bucketManager.CreateBucket(t.Context(), "", "quota-global", ""))
 	cases := []struct {

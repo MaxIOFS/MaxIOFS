@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/cluster"
 	"github.com/maxiofs/maxiofs/internal/kek"
@@ -155,6 +156,8 @@ func (s *Server) handleRotateKEK(w http.ResponseWriter, r *http.Request) {
 	}
 	logrus.WithFields(logrus.Fields{"user": user.Username, "kek_version": newVersion}).
 		Info("Encryption KEK rotated by admin")
+	s.auditChange(r, adminChange{event: audit.EventTypeEncryptionKeyRotated, resourceType: audit.ResourceTypeSystem,
+		details: map[string]interface{}{"kek_version": newVersion}})
 
 	syncCtx := s.serverCtx
 	if syncCtx == nil {
@@ -220,6 +223,7 @@ func (s *Server) handleDownloadRecoveryBundle(w http.ResponseWriter, r *http.Req
 	s.noteRecoveryBundle(r.Context(), time.Now().Unix())
 
 	logrus.WithField("user", user.Username).Info("Encryption recovery bundle downloaded")
+	s.auditChange(r, adminChange{event: audit.EventTypeRecoveryBundleDownloaded, resourceType: audit.ResourceTypeSystem})
 
 	filename := fmt.Sprintf("maxiofs-recovery-bundle-%s.json", time.Now().UTC().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/json")

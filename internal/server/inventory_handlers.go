@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -52,6 +53,7 @@ func (s *Server) handlePutBucketInventory(w http.ResponseWriter, r *http.Request
 		s.writeError(w, fmt.Sprintf("Failed to save inventory configuration: %v", err), http.StatusInternalServerError)
 		return
 	}
+	s.bucketManager.AuditSetting(ctx, "PutBucketInventoryConfiguration", tenantID, bucketName)
 	s.writeJSON(w, config)
 }
 
@@ -207,7 +209,12 @@ func (s *Server) handleDeleteBucketInventory(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Delete configuration
-	if err := s.inventoryManager.DeleteConfig(ctx, bucketName, tenantID); err != nil {
+	err = s.inventoryManager.DeleteConfig(ctx, bucketName, tenantID)
+	if errors.Is(err, inventory.ErrConfigNotFound) {
+		s.writeError(w, "Inventory configuration not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
 		s.writeError(w, fmt.Sprintf("Failed to delete inventory configuration: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -216,6 +223,7 @@ func (s *Server) handleDeleteBucketInventory(w http.ResponseWriter, r *http.Requ
 		"bucket":    bucketName,
 		"tenant_id": tenantID,
 	}).Info("Bucket inventory configuration deleted")
+	s.bucketManager.AuditSetting(r.Context(), "DeleteBucketInventoryConfiguration", tenantID, bucketName)
 
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,

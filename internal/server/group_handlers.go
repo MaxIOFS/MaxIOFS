@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/sirupsen/logrus"
 )
@@ -107,11 +108,17 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Failed to create group", http.StatusInternalServerError)
 		return
 	}
+	s.auditChange(r, groupChange(audit.EventTypeGroupCreated, group, nil))
 
 	if s.groupSyncMgr != nil {
 		s.groupSyncMgr.TriggerSync(r.Context())
 	}
 	s.writeCreated(w, group)
+}
+
+// groupChange is a change to group.
+func groupChange(event string, group *auth.Group, details map[string]interface{}) adminChange {
+	return adminChange{event: event, resourceType: audit.ResourceTypeGroup, id: group.ID, name: group.Name, details: details}
 }
 
 // handleGetGroup returns a single group by ID.
@@ -175,6 +182,7 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Failed to update group", http.StatusInternalServerError)
 		return
 	}
+	s.auditChange(r, groupChange(audit.EventTypeGroupUpdated, group, nil))
 
 	if s.groupSyncMgr != nil {
 		s.groupSyncMgr.TriggerSync(r.Context())
@@ -219,6 +227,7 @@ func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Failed to delete group", http.StatusInternalServerError)
 		return
 	}
+	s.auditChange(r, groupChange(audit.EventTypeGroupDeleted, group, nil))
 
 	if s.groupSyncMgr != nil {
 		s.groupSyncMgr.TriggerSync(r.Context())
@@ -319,6 +328,7 @@ func (s *Server) handleAddGroupMember(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Failed to add member", http.StatusInternalServerError)
 		return
 	}
+	s.auditChange(r, groupChange(audit.EventTypeGroupUpdated, group, map[string]interface{}{"member_added": req.UserID}))
 
 	if s.groupSyncMgr != nil {
 		s.groupSyncMgr.TriggerSync(r.Context())
@@ -353,6 +363,7 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, "Failed to remove member", http.StatusInternalServerError)
 		return
 	}
+	s.auditChange(r, groupChange(audit.EventTypeGroupUpdated, group, map[string]interface{}{"member_removed": userID}))
 
 	if s.groupSyncMgr != nil {
 		s.groupSyncMgr.TriggerSync(r.Context())

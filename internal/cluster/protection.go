@@ -93,6 +93,37 @@ func targetOf(p Protection, layout erasure.Layout, haveLayout bool, size int64) 
 	return dataTarget{layout: layout}
 }
 
+// stored is the disk data bytes take on all their nodes, kept as t keeps them.
+func (t dataTarget) stored(data int64) int64 {
+	if t.sharded() {
+		return data * int64(t.layout.Width()) / int64(t.layout.Data)
+	}
+	return data * int64(t.copies)
+}
+
+// ProtectionFits reports whether nodes, which hold data bytes as from keeps
+// them, have room for them as to keeps them, with a fifth more. A node that
+// has not told of its disk is taken to have it.
+func ProtectionFits(nodes []*Node, data int64, from, to Protection) bool {
+	var used float64
+	for _, n := range nodes {
+		used += float64(n.CapacityUsed)
+	}
+	layout, ok := erasure.For(len(nodes))
+	// What each node holds of the data goes with how full its disk is.
+	share := min(1, float64(targetOf(from, layout, ok, 1).stored(data))/max(used, 1))
+	needed := data + data/5
+	room := make([]int64, 0, len(nodes))
+	for _, n := range nodes {
+		if n.CapacityTotal <= 0 {
+			room = append(room, needed)
+			continue
+		}
+		room = append(room, n.CapacityTotal-n.CapacityUsed+int64(share*float64(n.CapacityUsed)))
+	}
+	return targetOf(to, layout, ok, 1).space(room) >= needed
+}
+
 // writeTarget is how the data of a write of storage class sc and size bytes
 // made now is to be kept.
 func (m *Manager) writeTarget(ctx context.Context, sc string, size int64) (dataTarget, error) {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/maxiofs/maxiofs/internal/cluster"
 )
@@ -20,8 +21,14 @@ func (s *Server) policyRequestFacts(next http.Handler) http.Handler {
 			SecureTransport: r.TLS != nil || (fromTrustedProxy(r, s.proxyTrust()) &&
 				strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")),
 		}
-		next.ServeHTTP(w, r.WithContext(bucket.WithRequestFacts(r.Context(), facts)))
+		next.ServeHTTP(w, r.WithContext(withRequestFacts(r.Context(), facts)))
 	})
+}
+
+// withRequestFacts keeps the facts of a request in ctx, and its client's
+// address for what the audit log records of it.
+func withRequestFacts(ctx context.Context, facts bucket.RequestFacts) context.Context {
+	return audit.WithClientIP(bucket.WithRequestFacts(ctx, facts), facts.SourceIP)
 }
 
 // withForwardedFacts records, for a request another node forwarded and
@@ -33,7 +40,7 @@ func withForwardedFacts(ctx context.Context, r *http.Request) context.Context {
 		facts.SourceIP = ip.String()
 	}
 	facts.SecureTransport = r.Header.Get(cluster.SecureTransportHeader) == "true"
-	return bucket.WithRequestFacts(ctx, facts)
+	return withRequestFacts(ctx, facts)
 }
 
 // clientAddr is who sent r, for a log: the client a trusted proxy forwarded it

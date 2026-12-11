@@ -51,7 +51,7 @@ const DATE_LOCALES: Record<string, Locale> = { de, en: enUS, es, fr, it, ja, pt:
 const formatEventType = (eventType: string | undefined): string => {
   if (!eventType) return 'Unknown';
   return eventType
-    .split('_')
+    .split(/[_.]/)
     .map(word => word.charAt(0).toUpperCase() + word.slice(1))
     .join(' ');
 };

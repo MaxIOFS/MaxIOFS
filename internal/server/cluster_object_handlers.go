@@ -858,60 +858,67 @@ func (s *Server) handleHAGetObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	obj, reader, err := s.objectManager.GetObject(ctx, bucketPath, key, r.URL.Query().Get("versionId"))
-	if err != nil {
-		var elsewhere *object.DataElsewhereError
-		if err == object.ErrObjectNotFound || errors.As(err, &elsewhere) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
+	var elsewhere *object.DataElsewhereError
+	switch {
+	case err == object.ErrObjectNotFound || errors.As(err, &elsewhere):
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	case err != nil:
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	defer reader.Close()
-	offset, err := haRangeStart(r.Header.Get("Range"), obj.Size)
+	setHAObjectHeaders(w.Header(), obj)
+	serveHARange(w, r, reader, obj.Size)
+}
+
+// setHAObjectHeaders sends an object's metadata as headers, so the receiver
+// can reconstruct it.
+func setHAObjectHeaders(h http.Header, obj *object.Object) {
+	h.Set("Content-Type", obj.ContentType)
+	obj.SetStoredHeaders(h)
+	if obj.StorageClass != "" {
+		h.Set("x-amz-storage-class", obj.StorageClass)
+	}
+	if obj.VersionID != "" {
+		h.Set(cluster.HAObjectVersionHeader, obj.VersionID)
+		h.Set("x-amz-version-id", obj.VersionID)
+	}
+	if !obj.LastModified.IsZero() && obj.LastModified.Unix() > 0 {
+		h.Set(cluster.HALastModifiedHeader, fmt.Sprintf("%d", obj.LastModified.Unix()))
+	}
+	cluster.SetHAWrittenAt(h, obj.WrittenAt)
+	if obj.ChecksumAlgorithm != "" && obj.ChecksumValue != "" {
+		h.Set("x-amz-checksum-algorithm", obj.ChecksumAlgorithm)
+		h.Set("x-amz-checksum-"+strings.ToLower(obj.ChecksumAlgorithm), obj.ChecksumValue)
+	}
+	for k, v := range obj.Metadata {
+		h.Set("x-amz-meta-"+k, v)
+	}
+	cluster.SetHAObjectLock(h, obj)
+	cluster.SetHAAttributes(h, obj)
+	h.Set(cluster.HAETagHeader, obj.ETag)
+	cluster.SetHALocations(h, obj)
+}
+
+// serveHARange sends another node the size bytes of reader, from the start
+// of the "bytes=N-" range it asks for.
+func serveHARange(w http.ResponseWriter, r *http.Request, reader io.Reader, size int64) {
+	offset, err := haRangeStart(r.Header.Get("Range"), size)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-
-	// Forward all object metadata as headers so the receiver can reconstruct it.
-	w.Header().Set("Content-Type", obj.ContentType)
-	obj.SetStoredHeaders(w.Header())
-	if obj.StorageClass != "" {
-		w.Header().Set("x-amz-storage-class", obj.StorageClass)
-	}
-	if obj.VersionID != "" {
-		w.Header().Set(cluster.HAObjectVersionHeader, obj.VersionID)
-		w.Header().Set("x-amz-version-id", obj.VersionID)
-	}
-	if !obj.LastModified.IsZero() && obj.LastModified.Unix() > 0 {
-		w.Header().Set(cluster.HALastModifiedHeader, fmt.Sprintf("%d", obj.LastModified.Unix()))
-	}
-	cluster.SetHAWrittenAt(w.Header(), obj.WrittenAt)
-	if obj.ChecksumAlgorithm != "" && obj.ChecksumValue != "" {
-		w.Header().Set("x-amz-checksum-algorithm", obj.ChecksumAlgorithm)
-		w.Header().Set("x-amz-checksum-"+strings.ToLower(obj.ChecksumAlgorithm), obj.ChecksumValue)
-	}
-	for k, v := range obj.Metadata {
-		w.Header().Set("x-amz-meta-"+k, v)
-	}
-	cluster.SetHAObjectLock(w.Header(), obj)
-	cluster.SetHAAttributes(w.Header(), obj)
-	w.Header().Set(cluster.HAETagHeader, obj.ETag)
-	cluster.SetHALocations(w.Header(), obj)
+	status := http.StatusOK
 	if offset > 0 {
 		if _, err := io.CopyN(io.Discard, reader, offset); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", obj.Size-offset))
-		w.WriteHeader(http.StatusPartialContent)
-	} else {
-		if obj.Size > 0 {
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", obj.Size))
-		}
-		w.WriteHeader(http.StatusOK)
+		status = http.StatusPartialContent
 	}
+	w.Header().Set("Content-Length", strconv.FormatInt(size-offset, 10))
+	w.WriteHeader(status)
 	io.Copy(w, reader) //nolint:errcheck
 }
 
@@ -925,11 +932,11 @@ func (s *Server) serveStoredBytes(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 	reader, sidecar, entry, err := raw.GetObjectRaw(r.Context(), bucketPath, key, r.URL.Query().Get("versionId"))
-	if err != nil {
-		if errors.Is(err, object.ErrObjectNotFound) || errors.Is(err, storage.ErrObjectNotFound) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
+	switch {
+	case errors.Is(err, object.ErrObjectNotFound) || errors.Is(err, storage.ErrObjectNotFound):
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	case err != nil:
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -939,25 +946,8 @@ func (s *Server) serveStoredBytes(w http.ResponseWriter, r *http.Request, bucket
 		http.Error(w, "the stored bytes have no size", http.StatusInternalServerError)
 		return
 	}
-	offset, err := haRangeStart(r.Header.Get("Range"), size)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
-		return
-	}
-	if offset > 0 {
-		if _, err := io.CopyN(io.Discard, reader, offset); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
 	w.Header().Set(cluster.HAETagHeader, entry.ETag)
-	w.Header().Set("Content-Length", strconv.FormatInt(size-offset, 10))
-	if offset > 0 {
-		w.WriteHeader(http.StatusPartialContent)
-	} else {
-		w.WriteHeader(http.StatusOK)
-	}
-	io.Copy(w, reader) //nolint:errcheck
+	serveHARange(w, r, reader, size)
 }
 
 // haRangeStart is where a "bytes=N-" range another node asks for starts: 0
@@ -1075,59 +1065,74 @@ func (s *Server) handleHAChecksumBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writer, holds := cluster.ReplicaWriter(s.objectManager)
-	held := func(key, versionID string) (bool, error) {
-		if !holds {
-			return false, nil
-		}
-		return writer.HoldsData(r.Context(), req.Bucket, key, versionID)
-	}
 	entries := make([]cluster.ChecksumEntry, 0, len(req.Keys))
 	for _, key := range req.Keys {
-		entry := cluster.ChecksumEntry{Key: key}
-		if req.Versions {
-			var err error
-			if entry.Versions, err = cluster.KeyVersionIDs(r.Context(), s.objectManager, req.Bucket, key); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			for _, id := range entry.Versions {
-				ok, err := held(key, id)
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-				if ok {
-					entry.Held = append(entry.Held, id)
-				}
-				if holds {
-					if version, err := writer.ObjectEntry(r.Context(), req.Bucket, key, id); err == nil && version.LocationsGen > 0 {
-						if entry.Gens == nil {
-							entry.Gens = make(map[string]int64)
-						}
-						entry.Gens[id] = version.LocationsGen
-					}
-				}
-			}
-		}
-		if obj, err := s.objectManager.GetObjectMetadata(r.Context(), req.Bucket, key); err == nil && obj != nil {
-			entry.Found = true
-			entry.ETag = obj.ETag
-			entry.Size = obj.Size
-			entry.LastModified = obj.LastModified.Unix()
-			entry.WrittenAt = obj.WrittenAt
-			if req.Versions {
-				entry.Locations, entry.LocationsGen = obj.Locations, obj.LocationsGen
-				_, entry.Sharded = obj.Erasure()
-				if entry.HoldsCurrent, err = held(key, ""); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
+		entry, err := s.checksumEntry(r.Context(), req.Bucket, key, req.Versions)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
 		entries = append(entries, entry)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(cluster.ChecksumResponse{Entries: entries, Versions: req.Versions}) //nolint:errcheck
+}
+
+// checksumEntry is what this node holds of a key and, with its versions, of
+// each of them.
+func (s *Server) checksumEntry(ctx context.Context, bucketPath, key string, versions bool) (cluster.ChecksumEntry, error) {
+	entry := cluster.ChecksumEntry{Key: key}
+	if versions {
+		if err := s.addVersionsHeld(ctx, bucketPath, &entry); err != nil {
+			return entry, err
+		}
+	}
+	obj, err := s.objectManager.GetObjectMetadata(ctx, bucketPath, key)
+	if err != nil || obj == nil {
+		return entry, nil
+	}
+	entry.Found = true
+	entry.ETag = obj.ETag
+	entry.Size = obj.Size
+	entry.LastModified = obj.LastModified.Unix()
+	entry.WrittenAt = obj.WrittenAt
+	if !versions {
+		return entry, nil
+	}
+	entry.Locations, entry.LocationsGen = obj.Locations, obj.LocationsGen
+	_, entry.Sharded = obj.Erasure()
+	if writer, ok := cluster.ReplicaWriter(s.objectManager); ok {
+		entry.HoldsCurrent, err = writer.HoldsData(ctx, bucketPath, key, "")
+	}
+	return entry, err
+}
+
+// addVersionsHeld adds to entry the IDs of the versions and delete markers of
+// its key: those whose data this node holds, and the generation of their
+// locations.
+func (s *Server) addVersionsHeld(ctx context.Context, bucketPath string, entry *cluster.ChecksumEntry) (err error) {
+	if entry.Versions, err = cluster.KeyVersionIDs(ctx, s.objectManager, bucketPath, entry.Key); err != nil {
+		return err
+	}
+	writer, ok := cluster.ReplicaWriter(s.objectManager)
+	if !ok {
+		return nil
+	}
+	for _, id := range entry.Versions {
+		held, err := writer.HoldsData(ctx, bucketPath, entry.Key, id)
+		if err != nil {
+			return err
+		}
+		if held {
+			entry.Held = append(entry.Held, id)
+		}
+		if version, err := writer.ObjectEntry(ctx, bucketPath, entry.Key, id); err == nil && version.LocationsGen > 0 {
+			if entry.Gens == nil {
+				entry.Gens = make(map[string]int64)
+			}
+			entry.Gens[id] = version.LocationsGen
+		}
+	}
+	return nil
 }

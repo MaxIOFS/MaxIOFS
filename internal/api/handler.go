@@ -122,7 +122,7 @@ func (h *Handler) RegisterRoutes(router *mux.Router) {
 
 	// The object routes come first: their paths never match a bucket's, and an
 	// object request then skips the bucket routes.
-	objectRouter := bucketRouter.PathPrefix("/{object:.+}").Subrouter()
+	objectRouter := bucketRouter.PathPrefix("/{object:(?s:.+)}").Subrouter()
 	objectRouter.Use(h.s3Handler.RequireUTF8Key)
 
 	// Gorilla Mux matches in registration order. The routes that need a query

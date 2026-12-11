@@ -14,19 +14,7 @@ import (
 func (s *Server) startClusterNodeAlertMonitor(ctx context.Context) {
 	states := &alertLevels{}
 	s.goWorker("cluster node alert monitor", func() {
-		// Check immediately on startup
-		s.checkClusterNodeAlerts(ctx, states)
-
-		ticker := time.NewTicker(5 * time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				s.checkClusterNodeAlerts(ctx, states)
-			}
-		}
+		runEvery(ctx, 0, 5*time.Minute, func() { s.checkClusterNodeAlerts(ctx, states) })
 	})
 }
 

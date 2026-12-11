@@ -6,11 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/gorilla/mux"
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/cluster"
-	"github.com/maxiofs/maxiofs/internal/erasure"
 	"github.com/maxiofs/maxiofs/internal/storageclass"
 	"github.com/sirupsen/logrus"
 )
@@ -19,13 +18,7 @@ import (
 // factor, or parity with the shards of a write — and node status.
 // GET /cluster/ha
 func (s *Server) handleGetClusterHA(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
-		return
-	}
-
-	if !s.clusterManager.IsClusterEnabled() {
-		s.writeError(w, "Cluster is not enabled", http.StatusBadRequest)
+	if !s.requireClusterAdmin(w, r) {
 		return
 	}
 
@@ -60,45 +53,9 @@ func (s *Server) handleGetClusterHA(w http.ResponseWriter, r *http.Request) {
 	toleratedFailures := standard.ToleratedFailures
 	dataShards, parityShards := standard.DataShards, standard.ParityShards
 
-	type nodeStatus struct {
-		ID            string `json:"id"`
-		Name          string `json:"name"`
-		HealthStatus  string `json:"health_status"`
-		CapacityTotal int64  `json:"capacity_total"`
-		CapacityUsed  int64  `json:"capacity_used"`
-		CapacityFree  int64  `json:"capacity_free"`
-		Drained       bool   `json:"drained"`
-		StorageClass  string `json:"storage_class"`
-		// DrainProgress is how far a node being drained is in moving its
-		// objects.
-		DrainProgress *cluster.DrainProgress `json:"drain_progress,omitempty"`
-	}
-
 	var localNodeID string
 	if cfg, cfgErr := s.clusterManager.GetConfig(r.Context()); cfgErr == nil {
 		localNodeID = cfg.NodeID
-	}
-
-	nodeStatuses := make([]nodeStatus, 0, len(nodes))
-	for _, n := range nodes {
-		st := nodeStatus{
-			ID:            n.ID,
-			Name:          n.Name,
-			HealthStatus:  n.HealthStatus,
-			CapacityTotal: n.CapacityTotal,
-			CapacityUsed:  n.CapacityUsed,
-			CapacityFree:  n.CapacityTotal - n.CapacityUsed,
-			Drained:       n.Drained,
-			StorageClass:  s.clusterManager.NodeStorageClass(r.Context(), n),
-		}
-		if n.Drained && n.HealthStatus != cluster.HealthStatusDead {
-			if n.ID == localNodeID && s.haSyncWorker != nil {
-				st.DrainProgress = s.haSyncWorker.DrainProgress()
-			} else {
-				st.DrainProgress = s.clusterManager.DrainProgressOf(n.ID)
-			}
-		}
-		nodeStatuses = append(nodeStatuses, st)
 	}
 
 	s.writeJSON(w, map[string]interface{}{
@@ -113,15 +70,55 @@ func (s *Server) handleGetClusterHA(w http.ResponseWriter, r *http.Request) {
 		"total_bytes":        totalBytes,
 		"usable_bytes":       usableBytes,
 		"local_node_id":      localNodeID,
-		"nodes":              nodeStatuses,
+		"nodes":              s.haNodeStatuses(r.Context(), nodes, localNodeID),
 	})
+}
+
+// haNodeStatus is what the HA page shows of a node.
+type haNodeStatus struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	HealthStatus  string `json:"health_status"`
+	CapacityTotal int64  `json:"capacity_total"`
+	CapacityUsed  int64  `json:"capacity_used"`
+	CapacityFree  int64  `json:"capacity_free"`
+	Drained       bool   `json:"drained"`
+	StorageClass  string `json:"storage_class"`
+	// DrainProgress is how far a node being drained is in moving its
+	// objects.
+	DrainProgress *cluster.DrainProgress `json:"drain_progress,omitempty"`
+}
+
+// haNodeStatuses are the nodes as the HA page shows them.
+func (s *Server) haNodeStatuses(ctx context.Context, nodes []*cluster.Node, localNodeID string) []haNodeStatus {
+	statuses := make([]haNodeStatus, 0, len(nodes))
+	for _, n := range nodes {
+		st := haNodeStatus{
+			ID:            n.ID,
+			Name:          n.Name,
+			HealthStatus:  n.HealthStatus,
+			CapacityTotal: n.CapacityTotal,
+			CapacityUsed:  n.CapacityUsed,
+			CapacityFree:  n.CapacityTotal - n.CapacityUsed,
+			Drained:       n.Drained,
+			StorageClass:  s.clusterManager.NodeStorageClass(ctx, n),
+		}
+		if n.Drained && n.HealthStatus != cluster.HealthStatusDead {
+			if n.ID == localNodeID {
+				st.DrainProgress = s.haSyncWorker.DrainProgress()
+			} else {
+				st.DrainProgress = s.clusterManager.DrainProgressOf(n.ID)
+			}
+		}
+		statuses = append(statuses, st)
+	}
+	return statuses
 }
 
 // handleGetHASyncJobs returns all HA initial-sync and delta-sync job records.
 // GET /cluster/ha/sync-jobs
 func (s *Server) handleGetHASyncJobs(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 	if s.haSyncWorker == nil {
@@ -143,8 +140,7 @@ func (s *Server) handleGetHASyncJobs(w http.ResponseWriter, r *http.Request) {
 // plus the in-progress checkpoint when a cycle is active.
 // GET /cluster/ha/scrub-status
 func (s *Server) handleGetHAScrubStatus(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 	if s.antiEntropyScrubber == nil {
@@ -171,13 +167,7 @@ func (s *Server) handleGetHAScrubStatus(w http.ResponseWriter, r *http.Request) 
 // handleDrainClusterNode starts the drain of a node, this one included (see
 // DeadNodeReconciler.DrainNode).
 func (s *Server) handleDrainClusterNode(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
-		return
-	}
-
-	if !s.clusterManager.IsClusterEnabled() {
-		s.writeError(w, "Cluster is not enabled", http.StatusBadRequest)
+	if !s.requireClusterAdmin(w, r) {
 		return
 	}
 	if s.deadNodeReconciler == nil {
@@ -211,6 +201,7 @@ func (s *Server) handleDrainClusterNode(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.syncMembershipNow()
+	s.auditNodeChange(r, audit.EventTypeClusterNodeUpdated, nodeID, s.nodeName(r.Context(), nodeID), map[string]interface{}{"drained": body.Reason})
 
 	s.writeJSON(w, map[string]interface{}{
 		"message": "Drain started: the node takes no new data and its objects are moved to the other nodes",
@@ -223,8 +214,7 @@ func (s *Server) handleDrainClusterNode(w http.ResponseWriter, r *http.Request) 
 // they are now ("" when healthy). Used by the UI to render the degraded banner.
 // GET /cluster/ha/degraded-state
 func (s *Server) handleGetClusterDegradedState(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 	reason := s.deadNodeReconciler.DegradedReason(r.Context())
@@ -237,12 +227,7 @@ func (s *Server) handleGetClusterDegradedState(w http.ResponseWriter, r *http.Re
 // handleSetClusterHA changes how the cluster keeps its data: a replication
 // factor of whole copies, or parity.
 func (s *Server) handleSetClusterHA(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
-		return
-	}
-	if !s.clusterManager.IsClusterEnabled() {
-		s.writeError(w, "Cluster is not enabled", http.StatusBadRequest)
+	if !s.requireClusterAdmin(w, r) {
 		return
 	}
 	var req struct {
@@ -262,7 +247,17 @@ func (s *Server) handleSetClusterHA(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Failed to retrieve cluster nodes: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := haNodesSuffice(nodes, req.Factor, req.Parity); err != nil {
+	data, err := s.dataHeld(r.Context())
+	if err != nil {
+		s.writeError(w, "Failed to read the size of the data: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	before, err := s.clusterManager.GetProtection(r.Context())
+	if err != nil {
+		s.writeError(w, "Failed to read the protection: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := haNodesSuffice(nodes, data, before, cluster.Protection{Factor: req.Factor, Parity: req.Parity}); err != nil {
 		s.writeError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -271,6 +266,7 @@ func (s *Server) handleSetClusterHA(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, "Failed to set replication factor: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.auditClusterChange(r, "protection", map[string]interface{}{"factor": current.Factor, "parity": current.Parity})
 	message := "Replication factor updated"
 	if current.Parity {
 		message = "Parity turned on"
@@ -300,42 +296,32 @@ func (s *Server) healthyStandardNodes(ctx context.Context) ([]*cluster.Node, err
 	return nodes, nil
 }
 
-// haNodesSuffice checks a protection has the nodes it needs, three for parity
-// and factor for copies, and that each has room for its share of the data
-// held now, with a fifth more. The nodes without it are named.
-func haNodesSuffice(nodes []*cluster.Node, factor int, parity bool) error {
-	if parity && len(nodes) < 3 {
+// haNodesSuffice checks a change of protection has the nodes it needs, three
+// for parity and factor for copies, and that the data fits on them.
+func haNodesSuffice(nodes []*cluster.Node, data int64, from, to cluster.Protection) error {
+	if to.Parity && len(nodes) < 3 {
 		return fmt.Errorf("Not enough healthy nodes: parity requires 3 healthy nodes, cluster has %d", len(nodes))
 	}
-	if !parity && len(nodes) < factor {
-		return fmt.Errorf("Not enough healthy nodes: factor %d requires %d healthy node(s), cluster has %d", factor, factor, len(nodes))
+	if !to.Parity && len(nodes) < to.Factor {
+		return fmt.Errorf("Not enough healthy nodes: factor %d requires %d healthy node(s), cluster has %d", to.Factor, to.Factor, len(nodes))
 	}
-	var held int64
-	for _, n := range nodes {
-		held += n.CapacityUsed
-	}
-	// Copies: each node holds the data over the factor. Parity: each node a
-	// shard of each write, Width/Data of the data over the nodes.
-	var share int64
-	if parity {
-		if layout, ok := erasure.For(len(nodes)); ok {
-			share = held * int64(layout.Width()) / int64(layout.Data) / int64(len(nodes))
-		}
-	} else {
-		share = held / int64(factor)
-	}
-	need := int64(float64(share) * 1.2)
-	var short []string
-	for _, n := range nodes {
-		if n.CapacityTotal-n.CapacityUsed < need {
-			short = append(short, n.Name)
-		}
-	}
-	if len(short) > 0 {
-		return fmt.Errorf("Insufficient free space on %d node(s) (%s). Each node needs at least %d bytes free (current data × 1.2 headroom).",
-			len(short), strings.Join(short, ", "), need)
+	if !cluster.ProtectionFits(nodes, data, from, to) {
+		return fmt.Errorf("Insufficient free space: %d bytes of data, and a fifth more, do not fit on the %d healthy nodes with this protection", data, len(nodes))
 	}
 	return nil
+}
+
+// dataHeld is the size of every object of every bucket.
+func (s *Server) dataHeld(ctx context.Context) (int64, error) {
+	buckets, err := s.metadataStore.ListBuckets(ctx, "")
+	if err != nil {
+		return 0, err
+	}
+	var held int64
+	for _, b := range buckets {
+		held += b.TotalSize
+	}
+	return held, nil
 }
 
 // setProtection sets the cluster to parity or to a factor of copies, and has

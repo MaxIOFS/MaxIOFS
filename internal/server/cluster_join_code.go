@@ -141,8 +141,7 @@ func joinAEAD(key []byte) (cipher.AEAD, error) {
 // handleOpenJoinCode opens a join code on this node, to be added to a cluster
 // from the console of one of its nodes. POST /api/v1/cluster/join-code
 func (s *Server) handleOpenJoinCode(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return
 	}
 	if s.clusterManager.IsClusterEnabled() {

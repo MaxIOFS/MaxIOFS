@@ -10,6 +10,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// lockSaves counts the changes of a bucket's Object Lock configuration, each
+// of which the audit log keeps.
+type lockSaves struct {
+	bucket.Manager
+	n int
+}
+
+func (l *lockSaves) SetObjectLockConfig(ctx context.Context, tenantID, name string, config *bucket.ObjectLockConfig) error {
+	l.n++
+	return l.Manager.SetObjectLockConfig(ctx, tenantID, name, config)
+}
+
 // A bucket's Object Lock configuration: a default retention set, then cleared
 // by a configuration without a rule, as in AWS. A rule without a default
 // retention, or with one that is not valid, is refused and changes nothing;
@@ -31,8 +43,11 @@ func TestObjectLockConfiguration_DefaultRetentionIsSetAndCleared(t *testing.T) {
 		return info.ObjectLock.Rule
 	}
 
+	saves := &lockSaves{Manager: env.bucketManager}
+	env.handler.bucketManager = saves
 	code, body := s3Call(t, env, "PUT", path, withRule)
 	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, 1, saves.n, "turned on with its rule in one change")
 	require.NotNil(t, rule())
 	assert.Equal(t, "GOVERNANCE", rule().DefaultRetention.Mode)
 

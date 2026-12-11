@@ -1,13 +1,13 @@
 # Testing
 
-**Version**: 1.11.0
-**Last Updated**: November 22, 2026
+**Version**: 1.12.0
+**Last Updated**: December 11, 2026
 
 ---
 
 ## Overview
 
-MaxIOFS has **409 Go test files**, **22 frontend test files** (Vitest), and **4 K6 performance scripts**. All Go tests run with the `-race` flag enabled by default. The project uses pure-Go SQLite (`modernc.org/sqlite`) and Pebble, so tests require no external dependencies — no Docker, no databases, no network services.
+MaxIOFS has **590+ Go test files**, **26 frontend test files** (Vitest), and **4 K6 performance scripts**. All Go tests run with the `-race` flag enabled by default. The project uses pure-Go SQLite (`modernc.org/sqlite`) and Pebble, so tests require no external dependencies — no Docker, no databases, no network services.
 
 ### Test Stack
 

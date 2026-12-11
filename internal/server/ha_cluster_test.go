@@ -468,6 +468,27 @@ func TestADeleteReachesEveryNode(t *testing.T) {
 	}
 }
 
+// A key may have a line break: every node takes it, serves it and deletes it.
+func TestAKeyWithALineBreak(t *testing.T) {
+	c, a, b, far := placedCluster(t, "placed")
+	ctx := context.Background()
+	key := aws.String("a line\nbreak.txt")
+
+	_, err := a.s3.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("placed"), Key: key, Body: strings.NewReader("data")})
+	require.NoError(t, err)
+	assert.True(t, far.holds(t, "placed", *key, ""))
+	for _, n := range c.nodes {
+		assert.Equal(t, "data", getBody(t, n.s3, "placed", *key))
+	}
+	_, err = b.s3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String("placed"), Key: key})
+	require.NoError(t, err)
+	for _, n := range c.nodes {
+		assert.False(t, n.holds(t, "placed", *key, ""))
+		_, err := n.s3.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String("placed"), Key: key})
+		assert.Equal(t, http.StatusNotFound, s3Status(err))
+	}
+}
+
 // An overwrite made on another node is held where that write is placed: a
 // node that held the earlier data and does not hold the new one removes it.
 func TestAnOverwriteMovesItsData(t *testing.T) {
@@ -1512,9 +1533,7 @@ func TestADrainedNodeMovesItsObjectsAndGoesOutOfService(t *testing.T) {
 
 			_, err := b.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("moving"), Key: aws.String("k1")})
 			assert.Equal(t, http.StatusServiceUnavailable, s3Status(err), "b serves no S3 request")
-			var apiURL string
-			require.NoError(t, a.db.QueryRow(`SELECT api_url FROM cluster_nodes WHERE id = ?`, b.id).Scan(&apiURL))
-			resp, err := http.Get(apiURL + "/health")
+			resp, err := http.Get(aws.ToString(b.s3.Options().BaseEndpoint) + "/health")
 			require.NoError(t, err)
 			resp.Body.Close()
 			assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode, "a load balancer takes b out")

@@ -110,7 +110,7 @@ MaxIOFS is a single-binary S3-compatible object storage system built in Go with 
 | `internal/inventory` | S3 Inventory reports generation |
 | `internal/idp` | Identity Provider management (LDAP/AD, OAuth2/OIDC), AES-256-GCM secrets |
 | `internal/logging` | Configurable log outputs (stdout, HTTP webhook, syslog) |
-| `internal/audit` | Immutable audit logging (20+ event types, SQLite storage) |
+| `internal/audit` | Immutable audit logging (70+ event types, SQLite storage) |
 | `internal/metrics` | Prometheus metrics, system metrics, performance history (Pebble) |
 | `internal/settings` | Dynamic runtime configuration (no restart required) |
 | `internal/config` | Static configuration (YAML, env vars, CLI flags) |
@@ -381,7 +381,7 @@ MaxIOFS supports **five authentication methods**:
 
 | Component | Technology | Version |
 |-----------|-----------|---------|
-| **Language** | Go | 1.27.3+ |
+| **Language** | Go | 1.27.5+ |
 | **Frontend** | React + TypeScript | React 19, Vite 7 |
 | **CSS** | TailwindCSS | 4 (Oxide) |
 | **State Management** | TanStack Query | v5 |

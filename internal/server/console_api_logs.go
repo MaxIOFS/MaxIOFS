@@ -93,11 +93,8 @@ func shouldLogLevel(level, minLevel string) bool {
 
 // handleReconfigureLogging reconfigures logging based on current settings
 func (s *Server) handleReconfigureLogging(w http.ResponseWriter, r *http.Request) {
-	// Only global admins can reconfigure logging
-	user, exists := auth.GetUserFromContext(r.Context())
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !exists || !isGlobalAdmin {
-		s.writeError(w, "Forbidden", http.StatusForbidden)
+	user := s.requireGlobalAdmin(w, r, "Forbidden")
+	if user == nil {
 		return
 	}
 
@@ -224,6 +221,12 @@ func (s *Server) handleGetLoggingTarget(w http.ResponseWriter, r *http.Request) 
 	s.writeJSON(w, target)
 }
 
+// auditLoggingTarget records a change to a logging target, as a setting.
+func (s *Server) auditLoggingTarget(r *http.Request, change, id, name string) {
+	s.auditChange(r, adminChange{event: "setting_updated", resourceType: "setting", id: "logging.target." + id, name: name,
+		details: map[string]interface{}{"logging_target": change}})
+}
+
 // handleCreateLoggingTarget creates a logging target
 func (s *Server) handleCreateLoggingTarget(w http.ResponseWriter, r *http.Request) {
 	user, store, ok := s.loggingAdmin(w, r)
@@ -248,6 +251,7 @@ func (s *Server) handleCreateLoggingTarget(w http.ResponseWriter, r *http.Reques
 		"target_name": cfg.Name,
 		"target_type": cfg.Type,
 	}).Info("Logging target created by admin")
+	s.auditLoggingTarget(r, "created", cfg.ID, cfg.Name)
 	s.writeJSONWithStatus(w, http.StatusCreated, APIResponse{
 		Success: true,
 		Data: map[string]interface{}{
@@ -285,6 +289,7 @@ func (s *Server) handleUpdateLoggingTarget(w http.ResponseWriter, r *http.Reques
 		"target_id":   id,
 		"target_name": cfg.Name,
 	}).Info("Logging target updated by admin")
+	s.auditLoggingTarget(r, "updated", id, cfg.Name)
 	s.writeJSON(w, map[string]interface{}{
 		"id":      id,
 		"message": "Logging target updated successfully",
@@ -298,6 +303,10 @@ func (s *Server) handleDeleteLoggingTarget(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	id := mux.Vars(r)["id"]
+	name := id
+	if target, err := store.Get(id); err == nil {
+		name = target.Name
+	}
 	targetChanged := s.changedAt(r.Context(), cluster.EntityTypeLoggingTarget, id)
 	if err := store.Delete(id); err != nil {
 		s.writeError(w, "Failed to delete logging target: "+err.Error(), http.StatusNotFound)
@@ -310,6 +319,7 @@ func (s *Server) handleDeleteLoggingTarget(w http.ResponseWriter, r *http.Reques
 		"username":  user.Username,
 		"target_id": id,
 	}).Info("Logging target deleted by admin")
+	s.auditLoggingTarget(r, "deleted", id, name)
 	s.writeJSON(w, map[string]interface{}{
 		"id":      id,
 		"message": "Logging target deleted successfully",

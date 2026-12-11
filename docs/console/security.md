@@ -22,7 +22,9 @@ changed.
 
 **Audit Logs** (administrators; a tenant administrator sees their tenant)
 records who did what, when, from where, and whether it worked: sign-ins,
-users, keys, buckets, policies, settings, uploads and deletes.
+users, keys, permissions, buckets and their settings, identity providers,
+the cluster, and what the console does with objects. See
+[what it records](../reference/security.md#event-categories).
 
 ![Audit Logs](../assets/screenshots/audit-logs-light.png#only-light)
 ![Audit Logs](../assets/screenshots/audit-logs-dark.png#only-dark)
@@ -35,8 +37,8 @@ users, keys, buckets, policies, settings, uploads and deletes.
 - **Export CSV** downloads what the filters show.
 
 Entries are kept for `audit.retention_days` (90 by default, in
-**Settings → Audit**). Whether S3 operations and console operations are
-recorded is set there too. To keep them longer or elsewhere, send them to
+**Settings → Audit**). Whether the operations on objects, and everything
+else, are recorded is set there too. To keep them longer or elsewhere, send them to
 syslog (**Settings → Logging**).
 
 ## Alerts

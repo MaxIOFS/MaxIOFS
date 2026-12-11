@@ -69,7 +69,7 @@
   "advancedLoggingSystem": "高度なログシステム",
   "advancedLoggingSystemDesc": "バッチ処理とSyslog統合（TCP/UDP）を備えたHTTP出力",
   "comprehensiveAuditLogging": "包括的な監査ログ",
-  "comprehensiveAuditLoggingDesc": "自動保持付きの20種以上のイベントタイプを追跡（{{days}}日間）",
+  "comprehensiveAuditLoggingDesc": "自動保持付きの70種以上のイベントタイプを追跡（{{days}}日間）",
   "bucketNotifications": "バケット通知（Webhook）",
   "bucketNotificationsDesc": "S3イベント（ObjectCreated、ObjectRemoved）のリアルタイムHTTP Webhook",
   "prometheusMetrics": "Prometheusメトリクス",

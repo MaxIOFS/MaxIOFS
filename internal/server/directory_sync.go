@@ -26,18 +26,11 @@ const (
 // startDirectorySync reads the directories every directorySyncEvery, on the
 // node that runs the cluster's jobs.
 func (s *Server) startDirectorySync(ctx context.Context) {
-	ticker := time.NewTicker(directorySyncEvery)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-		case <-ctx.Done():
-			return
-		}
+	runEvery(ctx, directorySyncEvery, directorySyncEvery, func() {
 		if s.clusterJobs == nil || s.clusterJobs() {
 			s.runTask(ctx, "directory_sync", func() error { s.syncDirectories(ctx); return nil })
 		}
-	}
+	})
 }
 
 // syncDirectories reads the directory of each active provider with a mapping

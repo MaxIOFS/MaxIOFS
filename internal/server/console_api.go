@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -143,24 +144,6 @@ type MetricsResponse struct {
 
 const consoleJSONBodyLimitBytes = 1 << 20
 
-// metricsResponseWriter wraps http.ResponseWriter to capture status code
-type metricsResponseWriter struct {
-	http.ResponseWriter
-	statusCode int
-}
-
-func (w *metricsResponseWriter) WriteHeader(statusCode int) {
-	w.statusCode = statusCode
-	w.ResponseWriter.WriteHeader(statusCode)
-}
-
-// Flush implements http.Flusher for SSE support
-func (w *metricsResponseWriter) Flush() {
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
-}
-
 func consoleAPIRelativePath(path string) string {
 	const apiV1Segment = "/api/v1"
 	if idx := strings.Index(path, apiV1Segment); idx >= 0 {
@@ -288,7 +271,7 @@ func (s *Server) setupConsoleAPIRoutes(router *mux.Router) {
 			start := time.Now()
 
 			// Wrap response writer to capture status code
-			wrapped := &metricsResponseWriter{
+			wrapped := &captureResponseWriter{
 				ResponseWriter: w,
 				statusCode:     200,
 			}
@@ -417,35 +400,35 @@ func (s *Server) setupConsoleAPIRoutes(router *mux.Router) {
 
 	// Share endpoints (MUST be registered BEFORE generic object endpoints to avoid route conflicts)
 	router.HandleFunc("/buckets/{bucket}/shares", s.handleListBucketShares).Methods("GET", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/share", s.handleShareObject).Methods("POST", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/share", s.handleDeleteShare).Methods("DELETE", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/share", s.handleShareObject).Methods("POST", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/share", s.handleDeleteShare).Methods("DELETE", "OPTIONS")
 
 	// Presigned URL endpoints
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/presigned-url", s.handleGeneratePresignedURL).Methods("POST", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/presigned-url", s.handleGeneratePresignedURL).Methods("POST", "OPTIONS")
 
 	// Object versioning endpoints
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/versions", s.handleListObjectVersions).Methods("GET", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/versions", s.handleListObjectVersions).Methods("GET", "OPTIONS")
 
-	// Object extra endpoints (rename, tags, restore) — MUST be before generic {object:.*} GET/PUT/DELETE
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/rename", s.handleRenameObject).Methods("POST", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/restore", s.handleRestoreObjectVersion).Methods("POST", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/tags", s.handleGetObjectTags).Methods("GET", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/tags", s.handleSetObjectTags).Methods("PUT", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/acl", s.handleGetObjectACL).Methods("GET", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/acl", s.handlePutObjectACL).Methods("PUT", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/legal-hold", s.handleGetObjectLegalHold).Methods("GET", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/legal-hold", s.handlePutObjectLegalHold).Methods("PUT", "OPTIONS")
+	// Object extra endpoints (rename, tags, restore) — MUST be before generic {object:(?s:.*)} GET/PUT/DELETE
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/rename", s.handleRenameObject).Methods("POST", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/restore", s.handleRestoreObjectVersion).Methods("POST", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/tags", s.handleGetObjectTags).Methods("GET", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/tags", s.handleSetObjectTags).Methods("PUT", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/acl", s.handleGetObjectACL).Methods("GET", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/acl", s.handlePutObjectACL).Methods("PUT", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/legal-hold", s.handleGetObjectLegalHold).Methods("GET", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/legal-hold", s.handlePutObjectLegalHold).Methods("PUT", "OPTIONS")
 
 	// Object search endpoint (advanced filtering)
 	router.HandleFunc("/buckets/{bucket}/search", s.handleSearchObjects).Methods("GET", "OPTIONS")
 
 	// Object endpoints
 	router.HandleFunc("/buckets/{bucket}/objects", s.handleListObjects).Methods("GET", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}/download-token", s.handleCreateDownloadToken).Methods("POST", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}", s.handleGetObject).
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}/download-token", s.handleCreateDownloadToken).Methods("POST", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}", s.handleGetObject).
 		Methods("GET", "OPTIONS").Name(routeObjectDownload)
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}", s.handleUploadObject).Methods("PUT", "OPTIONS")
-	router.HandleFunc("/buckets/{bucket}/objects/{object:.*}", s.handleDeleteObject).Methods("DELETE", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}", s.handleUploadObject).Methods("PUT", "OPTIONS")
+	router.HandleFunc("/buckets/{bucket}/objects/{object:(?s:.*)}", s.handleDeleteObject).Methods("DELETE", "OPTIONS")
 
 	// User endpoints
 	router.HandleFunc("/users", s.handleListUsers).Methods("GET", "OPTIONS")
@@ -1068,29 +1051,14 @@ func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetBucket(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionListBucket,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionListBucket, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	// Extract user and tenant ID from context
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not authenticated", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-		} else {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-		}
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -1139,11 +1107,7 @@ func (s *Server) handleRecalculateBucketStats(w http.ResponseWriter, r *http.Req
 	tenantID := consoleBucketTenant(r, user)
 
 	if err := s.bucketManager.RecalculateMetrics(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-		} else {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-		}
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -1163,18 +1127,12 @@ func (s *Server) handleRecalculateBucketStats(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleDeleteBucket(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not authenticated", http.StatusUnauthorized)
-		return
-	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionDeleteBucket, "You do not have permission to delete buckets") {
+	bucketName, tenantID, user, ok := s.consoleBucket(w, r, auth.ActionDeleteBucket, "You do not have permission to delete buckets")
+	if !ok {
 		return
 	}
 	force := r.URL.Query().Get("force") == "true"
 	globalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	tenantID := consoleBucketTenant(r, user)
 	logrus.WithFields(logrus.Fields{
 		"bucket":        bucketName,
 		"tenantID":      tenantID,
@@ -1903,16 +1861,7 @@ func (s *Server) addClusterDisk(ctx context.Context, response map[string]interfa
 }
 
 func (s *Server) handleGetS3Metrics(w http.ResponseWriter, r *http.Request) {
-	// Only Global Admins can access S3 metrics
-	currentUser, userExists := auth.GetUserFromContext(r.Context())
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && currentUser.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: Only Global Admins can access S3 metrics", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Forbidden: Only Global Admins can access S3 metrics") == nil {
 		return
 	}
 
@@ -1927,62 +1876,21 @@ func (s *Server) handleGetS3Metrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetHistoricalMetrics(w http.ResponseWriter, r *http.Request) {
-	// Only Global Admins can access historical metrics
-	currentUser, userExists := auth.GetUserFromContext(r.Context())
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	if s.requireGlobalAdmin(w, r, "Forbidden: Only Global Admins can access historical metrics") == nil {
 		return
 	}
 
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && currentUser.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: Only Global Admins can access historical metrics", http.StatusForbidden)
+	query := r.URL.Query()
+	metricType := cmp.Or(query.Get("type"), "system")
+	start, err := metricsTime(query.Get("start"), time.Now().Add(-24*time.Hour))
+	if err != nil {
+		s.writeError(w, fmt.Sprintf("Invalid start time format: %v", err), http.StatusBadRequest)
 		return
 	}
-
-	metricType := r.URL.Query().Get("type")
-	if metricType == "" {
-		metricType = "system"
-	}
-
-	startStr := r.URL.Query().Get("start")
-	endStr := r.URL.Query().Get("end")
-
-	var start, end time.Time
-	var err error
-
-	if startStr != "" {
-		// Try parsing as Unix timestamp first
-		if timestamp, parseErr := strconv.ParseInt(startStr, 10, 64); parseErr == nil {
-			start = time.Unix(timestamp, 0)
-		} else {
-			// Try parsing as RFC3339
-			start, err = time.Parse(time.RFC3339, startStr)
-			if err != nil {
-				s.writeError(w, fmt.Sprintf("Invalid start time format: %v", err), http.StatusBadRequest)
-				return
-			}
-		}
-	} else {
-		// Default: last 24 hours
-		start = time.Now().Add(-24 * time.Hour)
-	}
-
-	if endStr != "" {
-		// Try parsing as Unix timestamp first
-		if timestamp, parseErr := strconv.ParseInt(endStr, 10, 64); parseErr == nil {
-			end = time.Unix(timestamp, 0)
-		} else {
-			// Try parsing as RFC3339
-			end, err = time.Parse(time.RFC3339, endStr)
-			if err != nil {
-				s.writeError(w, fmt.Sprintf("Invalid end time format: %v", err), http.StatusBadRequest)
-				return
-			}
-		}
-	} else {
-		// Default: now
-		end = time.Now()
+	end, err := metricsTime(query.Get("end"), time.Now())
+	if err != nil {
+		s.writeError(w, fmt.Sprintf("Invalid end time format: %v", err), http.StatusBadRequest)
+		return
 	}
 
 	// Get historical metrics from metrics manager
@@ -2004,17 +1912,20 @@ func (s *Server) handleGetHistoricalMetrics(w http.ResponseWriter, r *http.Reque
 	s.writeJSON(w, response)
 }
 
-func (s *Server) handleGetHistoryStats(w http.ResponseWriter, r *http.Request) {
-	// Only Global Admins can access history stats
-	currentUser, userExists := auth.GetUserFromContext(r.Context())
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
+// metricsTime is the time a request names, in Unix seconds or RFC 3339;
+// unset, when it names none.
+func metricsTime(value string, unset time.Time) (time.Time, error) {
+	if value == "" {
+		return unset, nil
 	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return time.Unix(seconds, 0), nil
+	}
+	return time.Parse(time.RFC3339, value)
+}
 
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && currentUser.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: Only Global Admins can access history stats", http.StatusForbidden)
+func (s *Server) handleGetHistoryStats(w http.ResponseWriter, r *http.Request) {
+	if s.requireGlobalAdmin(w, r, "Forbidden: Only Global Admins can access history stats") == nil {
 		return
 	}
 
@@ -2872,16 +2783,8 @@ func (s *Server) handleListTenants(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateTenant(w http.ResponseWriter, r *http.Request) {
-	// Only global admins can create tenants
-	currentUser, userExists := auth.GetUserFromContext(r.Context())
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && currentUser.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Only global administrators can create tenants", http.StatusForbidden)
+	currentUser := s.requireGlobalAdmin(w, r, "Only global administrators can create tenants")
+	if currentUser == nil {
 		return
 	}
 
@@ -2994,16 +2897,8 @@ func (s *Server) handleGetTenant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateTenant(w http.ResponseWriter, r *http.Request) {
-	// Only global admins can update tenants
-	currentUser, userExists := auth.GetUserFromContext(r.Context())
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && currentUser.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Only global administrators can update tenants", http.StatusForbidden)
+	currentUser := s.requireGlobalAdmin(w, r, "Only global administrators can update tenants")
+	if currentUser == nil {
 		return
 	}
 
@@ -3430,7 +3325,7 @@ func (s *Server) handleGrantBucketPermission(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Validate input — exactly one subject required
+	// Exactly one subject required
 	subjects := 0
 	if req.UserID != "" {
 		subjects++
@@ -3473,6 +3368,8 @@ func (s *Server) handleGrantBucketPermission(w http.ResponseWriter, r *http.Requ
 		s.bucketPermissionSyncMgr.TriggerSync(r.Context())
 	}
 
+	s.auditBucketChange(r, bucketTenantID, bucketName, audit.EventTypePermissionsChanged, map[string]interface{}{
+		"granted": req.PermissionLevel, "user_id": req.UserID, "tenant_id": req.TenantID, "group_id": req.GroupID})
 	s.writeJSON(w, map[string]string{"message": "Permission granted successfully"})
 }
 
@@ -3502,126 +3399,108 @@ func (s *Server) handleRevokeBucketPermission(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Look up the permission ID before deleting (needed for tombstone)
-	var permissionID string
-	if groupID != "" {
-		_ = s.db.QueryRowContext(r.Context(), `SELECT id FROM bucket_permissions WHERE bucket_name = ? AND bucket_tenant_id = ? AND group_id = ?`, bucketName, bucketTenantID, groupID).Scan(&permissionID)
-		err := s.revokeScopedGroupBucketAccess(r, bucketName, bucketTenantID, groupID)
-		if err != nil {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-	} else {
-		if userID != "" {
-			_ = s.db.QueryRowContext(r.Context(), `SELECT id FROM bucket_permissions WHERE bucket_name = ? AND bucket_tenant_id = ? AND user_id = ?`, bucketName, bucketTenantID, userID).Scan(&permissionID)
-		} else {
-			_ = s.db.QueryRowContext(r.Context(), `SELECT id FROM bucket_permissions WHERE bucket_name = ? AND bucket_tenant_id = ? AND tenant_id = ?`, bucketName, bucketTenantID, tenantID).Scan(&permissionID)
-		}
-		err := s.revokeScopedBucketAccess(r, bucketName, bucketTenantID, userID, tenantID)
-		if err != nil {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
-
-	if permissionID != "" {
-		s.recordClusterDeletion(r.Context(), cluster.EntityTypeBucketPermission, permissionID, 0, "bucket permission")
+	if err := s.revokeBucketPermission(r, bucketName, bucketTenantID, userID, tenantID, groupID); err != nil {
+		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 
 	if s.bucketPermissionSyncMgr != nil {
 		s.bucketPermissionSyncMgr.TriggerSync(r.Context())
 	}
 
+	s.auditBucketChange(r, bucketTenantID, bucketName, audit.EventTypePermissionsChanged, map[string]interface{}{
+		"revoked": true, "user_id": userID, "tenant_id": tenantID, "group_id": groupID})
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// revokeBucketPermission deletes the permissions on a bucket of a group, or of
+// a user or a tenant, and records it for the other nodes.
+func (s *Server) revokeBucketPermission(r *http.Request, bucketName, bucketTenantID, userID, tenantID, groupID string) error {
+	// Read before they are deleted: each leaves a tombstone.
+	ids, err := s.bucketPermissionIDs(r.Context(), bucketName, bucketTenantID, userID, tenantID, groupID)
+	if err != nil {
+		return err
+	}
+	if groupID != "" {
+		err = s.revokeScopedGroupBucketAccess(r, bucketName, bucketTenantID, groupID)
+	} else {
+		err = s.revokeScopedBucketAccess(r, bucketName, bucketTenantID, userID, tenantID)
+	}
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		s.recordClusterDeletion(r.Context(), cluster.EntityTypeBucketPermission, id, 0, "bucket permission")
+	}
+	return nil
+}
+
+// bucketPermissionIDs are the permissions on a bucket that revoking a group's,
+// or a user's and a tenant's, deletes.
+func (s *Server) bucketPermissionIDs(ctx context.Context, bucketName, bucketTenantID, userID, tenantID, groupID string) ([]string, error) {
+	if groupID != "" {
+		userID, tenantID = "", ""
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM bucket_permissions WHERE bucket_name = ? AND bucket_tenant_id = ?
+		AND (user_id = NULLIF(?, '') OR tenant_id = NULLIF(?, '') OR group_id = NULLIF(?, ''))`,
+		bucketName, bucketTenantID, userID, tenantID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close() //nolint:errcheck
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// handleUpdateBucketOwner gives a bucket to another user of its tenant.
 func (s *Server) handleUpdateBucketOwner(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	// Extract user and tenant ID from context
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not authenticated", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketAcl, "You do not have permission to change this bucket's owner")
+	if !ok {
 		return
 	}
-
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketAcl,
-		"You do not have permission to change this bucket's owner") {
-		return
-	}
-
-	// The bucket's own tenant, not the caller's: looking it up under the
-	// caller's tenant found nothing for a global administrator.
-	tenantID := s.resolveConsoleBucketTenantID(r, bucketName, user)
-
 	var req struct {
 		OwnerID   string `json:"ownerId"`
 		OwnerType string `json:"ownerType"` // "user"
 	}
-
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-
-	if req.OwnerID == "" || req.OwnerType == "" {
-		s.writeError(w, "ownerId and ownerType are required", http.StatusBadRequest)
+	if err := s.mayOwnBucket(r.Context(), tenantID, req.OwnerType, req.OwnerID); err != nil {
+		s.writeRefusal(w, err)
 		return
 	}
 
-	// A tenant is a namespace, not a principal: an owner policy written on one
-	// would hand full access to the bucket to every member of that tenant.
-	if req.OwnerType != "user" {
-		s.writeError(w, "ownerType must be 'user'", http.StatusBadRequest)
-		return
-	}
-
-	// Get bucket info
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-		} else {
-			s.writeError(w, err.Error(), http.StatusInternalServerError)
-		}
+		s.writeRefusal(w, err)
 		return
 	}
-
-	previousOwnerID, previousOwnerType := bucketInfo.OwnerID, bucketInfo.OwnerType
-
-	// Update owner
-	bucketInfo.OwnerID = req.OwnerID
-	bucketInfo.OwnerType = req.OwnerType
-
-	// Save changes
+	previous := ""
+	if bucketInfo.OwnerType != "tenant" {
+		previous = bucketInfo.OwnerID
+	}
+	bucketInfo.OwnerID, bucketInfo.OwnerType = req.OwnerID, req.OwnerType
 	if err := s.bucketManager.UpdateBucket(r.Context(), tenantID, bucketName, bucketInfo); err != nil {
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
-
-	if mover, ok := s.authManager.(interface {
-		GrantBucketOwnerPolicy(bucketName, ownerType, ownerID string) error
-		DeleteIAMInlinePolicy(ctx context.Context, targetType, targetID, name string) error
-	}); ok {
-		if previousOwnerID != "" && previousOwnerType == "user" && previousOwnerID != req.OwnerID {
-			if err := mover.DeleteIAMInlinePolicy(r.Context(), auth.IAMTargetUser,
-				previousOwnerID, "owner-"+bucketName); err != nil {
-				logrus.WithError(err).WithFields(logrus.Fields{
-					"bucket": bucketName, "previousOwner": previousOwnerID,
-				}).Warn("Could not remove the previous owner's policy")
-			}
-		}
-		if err := mover.GrantBucketOwnerPolicy(bucketName, req.OwnerType, req.OwnerID); err != nil {
-			logrus.WithError(err).WithField("bucket", bucketName).
-				Error("Failed to grant the new owner's policy")
-			s.writeError(w, "The owner was changed but the new owner could not be granted access",
-				http.StatusInternalServerError)
-			return
-		}
-		s.afterIAMWrite(r.Context())
+	if err := s.moveBucketOwnerPolicy(r.Context(), bucketName, previous, req.OwnerID); err != nil {
+		logrus.WithError(err).WithField("bucket", bucketName).
+			Error("Failed to grant the new owner's policy")
+		s.writeError(w, "The owner was changed but the new owner could not be granted access",
+			http.StatusInternalServerError)
+		return
 	}
-
+	s.auditBucketChange(r, tenantID, bucketName, audit.EventTypeBucketOwnerChanged,
+		map[string]interface{}{"previous_owner": previous, "owner": req.OwnerID})
 	s.writeJSON(w, map[string]interface{}{
 		"bucketName": bucketName,
 		"ownerId":    req.OwnerID,
@@ -3629,25 +3508,30 @@ func (s *Server) handleUpdateBucketOwner(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+// mayOwnBucket refuses an owner that is not a user of the bucket's tenant. A
+// tenant is a namespace, not a principal: an owner policy written on one
+// would hand the bucket to every member of that tenant.
+func (s *Server) mayOwnBucket(ctx context.Context, tenantID, ownerType, ownerID string) error {
+	if ownerID == "" || ownerType == "" {
+		return refused(http.StatusBadRequest, "ownerId and ownerType are required")
+	}
+	if ownerType != "user" {
+		return refused(http.StatusBadRequest, "ownerType must be 'user'")
+	}
+	if owner, err := s.authManager.GetUser(ctx, ownerID); err != nil || owner.TenantID != tenantID {
+		return refused(http.StatusBadRequest, "The owner user does not exist")
+	}
+	return nil
+}
+
 // handleListBucketShares lists all active shares for a bucket
 func (s *Server) handleListBucketShares(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionListBucket,
-		"You do not have permission to read this bucket") {
-		return
-	}
-
-	// Get user from context to determine tenant ID
-	user, ok := auth.GetUserFromContext(r.Context())
+	bucketName, tenantID, user, ok := s.consoleBucket(w, r, auth.ActionListBucket, "You do not have permission to read this bucket")
 	if !ok {
-		s.writeError(w, "User not authenticated", http.StatusUnauthorized)
 		return
 	}
-
 	// Only global admins can override tenant via query param
 	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	tenantID := consoleBucketTenant(r, user)
 
 	// Get bucket info to determine tenant ID
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
@@ -3770,6 +3654,7 @@ func (s *Server) handleDeleteShare(w http.ResponseWriter, r *http.Request) {
 		"bucket":  bucketName,
 		"object":  objectKey,
 	}).Info("Share deleted successfully")
+	s.auditObjectChange(r, shareTenantID, bucketName, objectKey, audit.EventTypeObjectShareDeleted, map[string]interface{}{"share_id": share.ID})
 
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
@@ -3819,15 +3704,11 @@ func (s *Server) handleGeneratePresignedURL(w http.ResponseWriter, r *http.Reque
 		req.Method = "GET"
 	}
 
-	// Get user's access keys
-	accessKeys, err := s.authManager.ListAccessKeys(r.Context(), user.ID)
-	if err != nil || len(accessKeys) == 0 {
-		s.writeError(w, "No access keys found for user", http.StatusInternalServerError)
+	accessKey, err := s.linkSigningKey(r.Context(), user.ID)
+	if err != nil {
+		s.writeRefusal(w, err)
 		return
 	}
-
-	// Use first active access key
-	accessKey := accessKeys[0]
 
 	tenantID := consoleBucketTenant(r, user)
 
@@ -3883,6 +3764,22 @@ func (s *Server) handleGeneratePresignedURL(w http.ResponseWriter, r *http.Reque
 		"expiresIn": req.ExpiresIn,
 		"expiresAt": expiresAt.Format(time.RFC3339),
 	})
+}
+
+// linkSigningKey is the access key a presigned URL is signed with: an active
+// one of the user who asks for it.
+func (s *Server) linkSigningKey(ctx context.Context, userID string) (*auth.AccessKey, error) {
+	keys, err := s.authManager.ListAccessKeys(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		if key.Status == auth.AccessKeyStatusActive {
+			// The list has the secrets as they are stored, encrypted.
+			return s.authManager.GetAccessKey(ctx, key.AccessKeyID)
+		}
+	}
+	return nil, refused(http.StatusBadRequest, "No active access key found for user. Create an access key first.")
 }
 
 // handleListObjectVersions lists all versions of an object
@@ -3949,20 +3846,10 @@ func (s *Server) handleListObjectVersions(w http.ResponseWriter, r *http.Request
 
 // Lifecycle handlers
 func (s *Server) handleGetBucketLifecycle(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketLifecycle,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketLifecycle, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	lifecycle, err := s.bucketManager.GetLifecycle(r.Context(), tenantID, bucketName)
 	if err != nil {
@@ -3983,122 +3870,58 @@ func (s *Server) handleGetBucketLifecycle(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handlePutBucketLifecycle(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketLifecycle, "You do not have permission to configure this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketLifecycle,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	// Read XML body
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		s.writeError(w, "Failed to read request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	var xmlConfig bucket.LifecycleConfigurationXML
-	if err := xml.Unmarshal(body, &xmlConfig); err != nil {
+	var sent bucket.LifecycleConfigurationXML
+	if err := xml.NewDecoder(r.Body).Decode(&sent); err != nil {
 		s.writeError(w, "Invalid XML: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	lifecycleConfig, err := bucket.LifecycleFromXML(&xmlConfig)
+	lifecycle, err := s.lifecycleWithStoredRules(r.Context(), tenantID, bucketName, &sent)
+	if err == nil {
+		err = s.bucketManager.SetLifecycle(r.Context(), tenantID, bucketName, lifecycle)
+	}
 	if err != nil {
-		s.writeError(w, err.Error(), http.StatusBadRequest)
+		s.writeRefusal(w, err)
 		return
 	}
-	// The console sets the rules it sends, by ID: the stored rules of other
-	// IDs, set through the S3 API, stay.
-	stored, err := s.bucketManager.GetLifecycle(r.Context(), tenantID, bucketName)
-	switch {
-	case errors.Is(err, bucket.ErrLifecycleNotFound):
-		stored = nil
-	case errors.Is(err, bucket.ErrBucketNotFound):
-		s.writeError(w, "Bucket not found", http.StatusNotFound)
-		return
-	case err != nil:
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if lifecycleConfig, err = bucket.WithStoredRules(lifecycleConfig, stored); err != nil {
-		s.writeError(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	// Set lifecycle configuration
-	if err := s.bucketManager.SetLifecycle(r.Context(), tenantID, bucketName, lifecycleConfig); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
 	w.WriteHeader(http.StatusOK)
 }
 
+// lifecycleWithStoredRules is the lifecycle the console leaves a bucket with.
+// It sets the rules it sends, by ID: the stored rules of other IDs, set
+// through the S3 API, stay.
+func (s *Server) lifecycleWithStoredRules(ctx context.Context, tenantID, bucketName string, sent *bucket.LifecycleConfigurationXML) (*bucket.LifecycleConfig, error) {
+	lifecycle, err := bucket.LifecycleFromXML(sent)
+	if err != nil {
+		return nil, refused(http.StatusBadRequest, err.Error())
+	}
+	stored, err := s.bucketManager.GetLifecycle(ctx, tenantID, bucketName)
+	if err != nil && !errors.Is(err, bucket.ErrLifecycleNotFound) {
+		return nil, err
+	}
+	if lifecycle, err = bucket.WithStoredRules(lifecycle, stored); err != nil {
+		return nil, refused(http.StatusBadRequest, err.Error())
+	}
+	return lifecycle, nil
+}
+
 func (s *Server) handleDeleteBucketLifecycle(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketLifecycle,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	if err := s.bucketManager.SetLifecycle(r.Context(), tenantID, bucketName, nil); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	s.deleteBucketSetting(w, r, auth.ActionDeleteBucketLifecycle, "You do not have permission to configure this bucket", s.bucketManager.DeleteLifecycle)
 }
 
 // Bucket Tagging handlers
 func (s *Server) handleGetBucketTagging(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketTagging,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketTagging, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -4138,20 +3961,10 @@ func (s *Server) handleGetBucketTagging(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePutBucketTagging(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketTagging, "You do not have permission to configure this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketTagging,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	// Read request body
 	body, err := io.ReadAll(r.Body)
@@ -4190,11 +4003,7 @@ func (s *Server) handlePutBucketTagging(w http.ResponseWriter, r *http.Request) 
 
 	// Set bucket tags
 	if err := s.bucketManager.SetBucketTags(r.Context(), tenantID, bucketName, tags); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -4202,56 +4011,24 @@ func (s *Server) handlePutBucketTagging(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleDeleteBucketTagging(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketTagging,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	if err := s.bucketManager.SetBucketTags(r.Context(), tenantID, bucketName, nil); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	s.deleteBucketSetting(w, r, auth.ActionDeleteBucketTagging, "You do not have permission to configure this bucket", func(ctx context.Context, tenantID, name string) error {
+		return s.bucketManager.SetBucketTags(ctx, tenantID, name, nil)
+	})
 }
 
 // Bucket CORS handlers
 func (s *Server) handleGetBucketCors(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketCORS,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketCORS, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
 	// A bucket without CORS answers a configuration without rules.
-	corsConfig, err := s.bucketManager.GetCORS(r.Context(), consoleBucketTenant(r, user), bucketName)
+	corsConfig, err := s.bucketManager.GetCORS(r.Context(), tenantID, bucketName)
 	switch {
-	case errors.Is(err, bucket.ErrBucketNotFound):
-		s.writeError(w, "Bucket not found", http.StatusNotFound)
-		return
 	case errors.Is(err, bucket.ErrCORSNotFound):
 		corsConfig = nil
 	case err != nil:
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml")
@@ -4260,17 +4037,10 @@ func (s *Server) handleGetBucketCors(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutBucketCors(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketCORS, "You do not have permission to configure this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketCORS,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
 	var doc bucket.CORSConfigurationXML
 	if err := xml.NewDecoder(r.Body).Decode(&doc); err != nil {
 		s.writeError(w, "Invalid XML format", http.StatusBadRequest)
@@ -4281,69 +4051,27 @@ func (s *Server) handlePutBucketCors(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.bucketManager.SetCORS(r.Context(), consoleBucketTenant(r, user), bucketName, corsConfig); err != nil {
-		if errors.Is(err, bucket.ErrBucketNotFound) {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+	if err := s.bucketManager.SetCORS(r.Context(), tenantID, bucketName, corsConfig); err != nil {
+		s.writeRefusal(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleDeleteBucketCors(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketCORS,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	if err := s.bucketManager.DeleteCORS(r.Context(), tenantID, bucketName); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	s.deleteBucketSetting(w, r, auth.ActionDeleteBucketCORS, "You do not have permission to configure this bucket", s.bucketManager.DeleteCORS)
 }
 
 // Bucket ACL handlers
 func (s *Server) handleGetBucketACL(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketAcl,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketAcl, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	aclData, err := s.bucketManager.GetBucketACL(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -4352,20 +4080,10 @@ func (s *Server) handleGetBucketACL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutBucketACL(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketAcl, "You do not have permission to configure this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketAcl,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	// Check for canned ACL header
 	cannedACL := r.Header.Get("x-amz-acl")
@@ -4402,11 +4120,7 @@ func (s *Server) handlePutBucketACL(w http.ResponseWriter, r *http.Request) {
 
 	// Set bucket ACL
 	if err := s.bucketManager.SetBucketACL(r.Context(), tenantID, bucketName, aclData); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -4559,25 +4273,16 @@ func (s *Server) handlePutObjectACL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.auditObjectChange(r, tenantID, bucketName, objectKey, audit.EventTypeObjectACLChanged, map[string]interface{}{"acl": cannedACL})
 	w.WriteHeader(http.StatusOK)
 }
 
 // Bucket Policy handlers
 func (s *Server) handleGetBucketPolicy(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketPolicy,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketPolicy, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	policy, err := s.bucketManager.GetBucketPolicy(r.Context(), tenantID, bucketName)
 	if err != nil {
@@ -4605,20 +4310,10 @@ func (s *Server) handleGetBucketPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutBucketPolicy(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketPolicy, "You do not have permission to manage this bucket's policy")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketPolicy,
-		"You do not have permission to manage this bucket's policy") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	// Read the policy document from request body
 	body, err := io.ReadAll(r.Body)
@@ -4648,11 +4343,7 @@ func (s *Server) handlePutBucketPolicy(w http.ResponseWriter, r *http.Request) {
 
 	// Set the bucket policy
 	if err := s.bucketManager.SetBucketPolicy(r.Context(), tenantID, bucketName, policyDoc); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -4660,59 +4351,20 @@ func (s *Server) handlePutBucketPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteBucketPolicy(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionDeleteBucketPolicy,
-		"You do not have permission to manage this bucket's policy") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	// Delete the policy by setting it to nil
-	if err := s.bucketManager.SetBucketPolicy(r.Context(), tenantID, bucketName, nil); err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	s.deleteBucketSetting(w, r, auth.ActionDeleteBucketPolicy, "You do not have permission to manage this bucket's policy", s.bucketManager.DeleteBucketPolicy)
 }
 
 // handleGetBucketVersioning handles GET /buckets/{bucket}/versioning
 func (s *Server) handleGetBucketVersioning(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketVersioning,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketVersioning, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	// Get versioning configuration
 	versioningConfig, err := s.bucketManager.GetVersioning(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -4721,20 +4373,10 @@ func (s *Server) handleGetBucketVersioning(w http.ResponseWriter, r *http.Reques
 
 // handlePutBucketVersioning handles PUT /buckets/{bucket}/versioning
 func (s *Server) handlePutBucketVersioning(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketVersioning, "You do not have permission to configure this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketVersioning,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	var req struct {
 		Status string `json:"status"` // "Enabled" or "Suspended"
@@ -4776,11 +4418,7 @@ func (s *Server) handlePutBucketVersioning(w http.ResponseWriter, r *http.Reques
 
 	// Set versioning configuration
 	if err := s.bucketManager.SetVersioning(r.Context(), tenantID, bucketName, versioningConfig); err != nil {
-		if errors.Is(err, bucket.ErrBucketNotFound) {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -4850,10 +4488,12 @@ func (s *Server) handlePutObjectLegalHold(w http.ResponseWriter, r *http.Request
 		s.writeError(w, "Invalid legal hold status. Must be 'ON' or 'OFF'", http.StatusBadRequest)
 		return
 	}
-	if err := s.setLegalHold(r.Context(), consoleBucketTenant(r, user), bucketName, objectKey, req.Status); err != nil {
+	tenantID := consoleBucketTenant(r, user)
+	if err := s.setLegalHold(r.Context(), tenantID, bucketName, objectKey, req.Status); err != nil {
 		s.writeRefusal(w, err)
 		return
 	}
+	s.auditObjectChange(r, tenantID, bucketName, objectKey, audit.EventTypeObjectLegalHoldChanged, map[string]interface{}{"legal_hold": req.Status})
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -5285,17 +4925,7 @@ func (s *Server) handleGetAuditLog(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/settings?category=security
 func (s *Server) handleListSettings(w http.ResponseWriter, r *http.Request) {
 	// Verify user is authenticated
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	// Only global admins can view/edit settings
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: only global admins can access settings", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Forbidden: only global admins can access settings") == nil {
 		return
 	}
 
@@ -5330,17 +4960,7 @@ func (s *Server) handleListSettings(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/settings/categories
 func (s *Server) handleListCategories(w http.ResponseWriter, r *http.Request) {
 	// Verify user is authenticated
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	// Only global admins can view/edit settings
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: only global admins can access settings", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Forbidden: only global admins can access settings") == nil {
 		return
 	}
 
@@ -5360,17 +4980,7 @@ func (s *Server) handleListCategories(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/settings/:key
 func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 	// Verify user is authenticated
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	// Only global admins can view/edit settings
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: only global admins can access settings", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Forbidden: only global admins can access settings") == nil {
 		return
 	}
 
@@ -5393,17 +5003,8 @@ func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 // Body: { "value": "new_value" }
 func (s *Server) handleUpdateSetting(w http.ResponseWriter, r *http.Request) {
 	// Verify user is authenticated
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	// Only global admins can view/edit settings
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: only global admins can modify settings", http.StatusForbidden)
+	user := s.requireGlobalAdmin(w, r, "Forbidden: only global admins can modify settings")
+	if user == nil {
 		return
 	}
 
@@ -5481,17 +5082,8 @@ func (s *Server) applyLoggingSettings(keys ...string) {
 
 func (s *Server) handleBulkUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// Verify user is authenticated
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	// Only global admins can view/edit settings
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: only global admins can modify settings", http.StatusForbidden)
+	user := s.requireGlobalAdmin(w, r, "Forbidden: only global admins can modify settings")
+	if user == nil {
 		return
 	}
 
@@ -5547,15 +5139,8 @@ func (s *Server) handleBulkUpdateSettings(w http.ResponseWriter, r *http.Request
 
 // handleTestEmail sends a test email to the requesting admin to verify SMTP settings
 func (s *Server) handleTestEmail(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: only global admins can test email settings", http.StatusForbidden)
+	user := s.requireGlobalAdmin(w, r, "Forbidden: only global admins can test email settings")
+	if user == nil {
 		return
 	}
 
@@ -5610,17 +5195,10 @@ You received this email because you requested a test from the System Settings pa
 // handleGetBucketNotification gives a bucket's notifications as the console's
 // rules: its own configuration, which S3 reads and sends from.
 func (s *Server) handleGetBucketNotification(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketNotification,
-		"You do not have permission to read this bucket") {
-		return
-	}
-	user, ok := auth.GetUserFromContext(r.Context())
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketNotification, "You do not have permission to read this bucket")
 	if !ok {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	tenantID := consoleBucketTenant(r, user)
 	stored, err := s.bucketManager.GetNotification(r.Context(), tenantID, bucketName)
 	if err != nil {
 		s.writeBucketNotificationError(w, err)
@@ -5640,17 +5218,10 @@ func (s *Server) handleGetBucketNotification(w http.ResponseWriter, r *http.Requ
 // handlePutBucketNotification sets a bucket's notifications from the console's
 // rules; none leaves the bucket without notifications.
 func (s *Server) handlePutBucketNotification(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	user, ok := auth.GetUserFromContext(r.Context())
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketNotification, "You do not have permission to configure this bucket")
 	if !ok {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketNotification,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-	tenantID := consoleBucketTenant(r, user)
 
 	var req notifications.NotificationConfiguration
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -5671,7 +5242,6 @@ func (s *Server) handlePutBucketNotification(w http.ResponseWriter, r *http.Requ
 		s.writeBucketNotificationError(w, err)
 		return
 	}
-	s.auditBucketSetting(r, user, tenantID, bucketName, "bucket_notification_configured", audit.ActionUpdate, nil)
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
 		"message": "Notification configuration saved successfully",
@@ -5691,22 +5261,14 @@ func (s *Server) writeBucketNotificationError(w http.ResponseWriter, err error) 
 
 // handleDeleteBucketNotification leaves a bucket without notifications.
 func (s *Server) handleDeleteBucketNotification(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	user, ok := auth.GetUserFromContext(r.Context())
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketNotification, "You do not have permission to configure this bucket")
 	if !ok {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketNotification,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-	tenantID := consoleBucketTenant(r, user)
 	if err := s.bucketManager.DeleteNotification(r.Context(), tenantID, bucketName); err != nil {
 		s.writeBucketNotificationError(w, err)
 		return
 	}
-	s.auditBucketSetting(r, user, tenantID, bucketName, "bucket_notification_deleted", audit.ActionDelete, nil)
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
 		"message": "Notification configuration deleted successfully",
@@ -5715,28 +5277,14 @@ func (s *Server) handleDeleteBucketNotification(w http.ResponseWriter, r *http.R
 
 // handleGetBucketEncryption returns the SSE configuration of a bucket.
 func (s *Server) handleGetBucketEncryption(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketEncryption,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketEncryption, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -5750,150 +5298,92 @@ func (s *Server) handleGetBucketEncryption(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// bucketEncryptionRequest is the encryption the console sets on a bucket.
+type bucketEncryptionRequest struct {
+	Type     string `json:"type"`               // "AES256" or "aws:kms"
+	KMSKeyID string `json:"kmsKeyId,omitempty"` // only for aws:kms
+	// CustomerKeysAllowed: the bucket takes writes with SSE-C; left out,
+	// it keeps what it had.
+	CustomerKeysAllowed *bool `json:"customerKeysAllowed,omitempty"`
+}
+
+// refusal is why the request is refused; "" when it is not.
+func (req *bucketEncryptionRequest) refusal() string {
+	switch {
+	case req.Type != "" && req.Type != "AES256" && req.Type != "aws:kms":
+		return "Invalid encryption type. Must be 'AES256' or 'aws:kms'"
+	case req.Type == "aws:kms" && req.KMSKeyID == "":
+		return "kmsKeyId is required when type is 'aws:kms'"
+	}
+	return ""
+}
+
+// over is the encryption a bucket that has current is left with. A request
+// that leaves out the type, as the console's SSE-C switch does, keeps it.
+func (req *bucketEncryptionRequest) over(current *bucket.EncryptionConfig) *bucket.EncryptionConfig {
+	next := &bucket.EncryptionConfig{Type: req.Type, KMSKeyID: req.KMSKeyID, CustomerKeysAllowed: current.AllowsCustomerKeys()}
+	if req.Type == "" {
+		next.Type, next.KMSKeyID = "AES256", ""
+		if current != nil && current.Type != "" {
+			next.Type, next.KMSKeyID = current.Type, current.KMSKeyID
+		}
+	}
+	if req.CustomerKeysAllowed != nil {
+		next.CustomerKeysAllowed = *req.CustomerKeysAllowed
+	}
+	return next
+}
+
 // handlePutBucketEncryption sets the SSE configuration for a bucket.
 func (s *Server) handlePutBucketEncryption(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketEncryption, "You do not have permission to configure this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketEncryption,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	var req struct {
-		Type     string `json:"type"`               // "AES256" or "aws:kms"
-		KMSKeyID string `json:"kmsKeyId,omitempty"` // only for aws:kms
-		// CustomerKeysAllowed: the bucket takes writes with SSE-C; left out,
-		// it keeps what it had.
-		CustomerKeysAllowed *bool `json:"customerKeysAllowed,omitempty"`
-	}
+	var req bucketEncryptionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer r.Body.Close()
-
-	if req.Type != "" && req.Type != "AES256" && req.Type != "aws:kms" {
-		s.writeError(w, "Invalid encryption type. Must be 'AES256' or 'aws:kms'", http.StatusBadRequest)
+	if msg := req.refusal(); msg != "" {
+		s.writeError(w, msg, http.StatusBadRequest)
 		return
 	}
-	if req.Type == "aws:kms" && req.KMSKeyID == "" {
-		s.writeError(w, "kmsKeyId is required when type is 'aws:kms'", http.StatusBadRequest)
-		return
-	}
-
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
-
-	// A request that leaves out the type, as the console's SSE-C switch
-	// does, keeps the one the bucket has.
-	if req.Type == "" {
-		req.Type, req.KMSKeyID = "AES256", ""
-		if current := bucketInfo.Encryption; current != nil && current.Type != "" {
-			req.Type, req.KMSKeyID = current.Type, current.KMSKeyID
-		}
-	}
-	customerKeys := bucketInfo.Encryption.AllowsCustomerKeys()
-	if req.CustomerKeysAllowed != nil {
-		customerKeys = *req.CustomerKeysAllowed
-	}
-	bucketInfo.Encryption = &bucket.EncryptionConfig{
-		Type:                req.Type,
-		KMSKeyID:            req.KMSKeyID,
-		CustomerKeysAllowed: customerKeys,
-	}
-
-	if err := s.bucketManager.UpdateBucket(r.Context(), tenantID, bucketName, bucketInfo); err != nil {
-		s.writeError(w, "Failed to update encryption configuration: "+err.Error(), http.StatusInternalServerError)
+	encryption := req.over(bucketInfo.Encryption)
+	if err := s.bucketManager.SetEncryption(r.Context(), tenantID, bucketName, encryption); err != nil {
+		s.writeRefusal(w, fmt.Errorf("Failed to update encryption configuration: %w", err))
 		return
 	}
-
-	s.auditBucketSetting(r, user, tenantID, bucketName, "bucket_encryption_configured", audit.ActionUpdate, nil)
 
 	s.writeJSON(w, map[string]interface{}{
 		"success":    true,
 		"message":    "Encryption configuration updated successfully",
-		"encryption": bucketInfo.Encryption,
+		"encryption": encryption,
 	})
 }
 
 // handleDeleteBucketEncryption removes the per-bucket SSE configuration,
 // returning the bucket to the server-level default behaviour.
 func (s *Server) handleDeleteBucketEncryption(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketEncryption,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
-	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	bucketInfo.Encryption = nil
-
-	if err := s.bucketManager.UpdateBucket(r.Context(), tenantID, bucketName, bucketInfo); err != nil {
-		s.writeError(w, "Failed to remove encryption configuration: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	s.deleteBucketSetting(w, r, auth.ActionPutBucketEncryption, "You do not have permission to configure this bucket", s.bucketManager.DeleteEncryption)
 }
 
 // handleGetObjectLockConfiguration returns the current Object Lock configuration
 // for a bucket (enabled flag + default retention rule).
 func (s *Server) handleGetObjectLockConfiguration(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketObjectLockConfiguration,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketObjectLockConfiguration, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -5910,28 +5400,14 @@ func (s *Server) handleGetObjectLockConfiguration(w http.ResponseWriter, r *http
 
 // handleGetPublicAccessBlock returns the public-access-block configuration.
 func (s *Server) handleGetPublicAccessBlock(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionGetBucketPublicAccess,
-		"You do not have permission to read this bucket") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionGetBucketPublicAccess, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
 	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		s.writeRefusal(w, err)
 		return
 	}
 
@@ -5946,46 +5422,20 @@ func (s *Server) handleGetPublicAccessBlock(w http.ResponseWriter, r *http.Reque
 
 // handlePutPublicAccessBlock sets the public-access-block configuration.
 func (s *Server) handlePutPublicAccessBlock(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketPublicAccess, "You do not have permission to configure this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketPublicAccess,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	var req bucket.PublicAccessBlock
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeError(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer r.Body.Close()
-
-	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
-	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
+	if err := s.bucketManager.SetPublicAccessBlock(r.Context(), tenantID, bucketName, &req); err != nil {
+		s.writeRefusal(w, fmt.Errorf("Failed to update public-access-block configuration: %w", err))
 		return
 	}
-
-	bucketInfo.PublicAccessBlock = &req
-
-	if err := s.bucketManager.UpdateBucket(r.Context(), tenantID, bucketName, bucketInfo); err != nil {
-		s.writeError(w, "Failed to update public-access-block configuration: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	s.auditBucketSetting(r, user, tenantID, bucketName, "bucket_public_access_block_configured", audit.ActionUpdate, nil)
 
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
@@ -5996,39 +5446,7 @@ func (s *Server) handlePutPublicAccessBlock(w http.ResponseWriter, r *http.Reque
 // handleDeletePublicAccessBlock removes the public-access-block configuration,
 // returning the bucket to fully open access (all flags false).
 func (s *Server) handleDeletePublicAccessBlock(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketPublicAccess,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	bucketInfo, err := s.bucketManager.GetBucketInfo(r.Context(), tenantID, bucketName)
-	if err != nil {
-		if err == bucket.ErrBucketNotFound {
-			s.writeError(w, "Bucket not found", http.StatusNotFound)
-			return
-		}
-		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	bucketInfo.PublicAccessBlock = nil
-
-	if err := s.bucketManager.UpdateBucket(r.Context(), tenantID, bucketName, bucketInfo); err != nil {
-		s.writeError(w, "Failed to remove public-access-block configuration: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
+	s.deleteBucketSetting(w, r, auth.ActionPutBucketPublicAccess, "You do not have permission to configure this bucket", s.bucketManager.DeletePublicAccessBlock)
 }
 
 // loggedSettings are settings as an audit entry keeps them: a sensitive one's

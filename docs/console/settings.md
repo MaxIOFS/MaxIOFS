@@ -34,7 +34,7 @@ The same tab holds the encryption key:
 ## Audit
 
 Whether the audit log is on, how many days it keeps entries, and whether it
-records S3 operations and console operations.
+records the operations on objects and everything else.
 
 ## Storage
 

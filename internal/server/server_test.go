@@ -2334,19 +2334,6 @@ func TestHandleUpdateBucketOwner(t *testing.T) {
 	err = server.bucketManager.CreateBucket(testCtx, tenantID, bucketName, "")
 	require.NoError(t, err)
 
-	t.Run("should update bucket owner", func(t *testing.T) {
-		body := `{"ownerId": "new-owner", "ownerType": "user"}`
-		req := createAuthenticatedRequest("PUT", "/api/v1/buckets/"+bucketName+"/owner", strings.NewReader(body), tenantID, "user-1", false)
-		req.Header.Set("Content-Type", "application/json")
-		req = mux.SetURLVars(req, map[string]string{"bucket": bucketName})
-
-		rr := httptest.NewRecorder()
-		server.handleUpdateBucketOwner(rr, req)
-
-		// May succeed or fail depending on bucket existence
-		assert.Contains(t, []int{http.StatusOK, http.StatusNotFound, http.StatusInternalServerError}, rr.Code)
-	})
-
 	t.Run("should reject missing ownerId", func(t *testing.T) {
 		body := `{"ownerType": "user"}`
 		req := createAuthenticatedRequest("PUT", "/api/v1/buckets/"+bucketName+"/owner", strings.NewReader(body), tenantID, "user-1", false)
@@ -3524,8 +3511,7 @@ func TestHandleDeleteBucketInventory(t *testing.T) {
 		rr := httptest.NewRecorder()
 		server.handleDeleteBucketInventory(rr, req)
 
-		// May succeed or fail depending on implementation
-		assert.Contains(t, []int{http.StatusOK, http.StatusInternalServerError}, rr.Code)
+		assert.Equal(t, http.StatusNotFound, rr.Code)
 	})
 }
 
@@ -4838,11 +4824,14 @@ func TestHandleReconfigureLogging(t *testing.T) {
 	server := getSharedServer()
 
 	t.Run("should require global admin", func(t *testing.T) {
-		// Without auth, the handler returns Forbidden because user check fails
-		req := httptest.NewRequest("POST", "/api/v1/admin/logging/reconfigure", nil)
-		rr := httptest.NewRecorder()
-		server.handleReconfigureLogging(rr, req)
-		assert.Equal(t, http.StatusForbidden, rr.Code)
+		for req, status := range map[*http.Request]int{
+			httptest.NewRequest("POST", "/api/v1/admin/logging/reconfigure", nil):                                          http.StatusUnauthorized,
+			createAuthenticatedRequest("POST", "/api/v1/admin/logging/reconfigure", nil, "tenant-1", "tenant-admin", true): http.StatusForbidden,
+		} {
+			rr := httptest.NewRecorder()
+			server.handleReconfigureLogging(rr, req)
+			assert.Equal(t, status, rr.Code)
+		}
 	})
 
 	t.Run("should reconfigure logging for admin", func(t *testing.T) {
@@ -4902,13 +4891,13 @@ func TestHandleGetPerformanceLatencies(t *testing.T) {
 	server := getSharedServer()
 
 	t.Run("is refused without a global administrator", func(t *testing.T) {
-		for _, req := range []*http.Request{
-			httptest.NewRequest("GET", "/api/v1/performance/latencies", nil),
-			createAuthenticatedRequest("GET", "/api/v1/performance/latencies", nil, "tenant-1", "user-1", false),
+		for req, status := range map[*http.Request]int{
+			httptest.NewRequest("GET", "/api/v1/performance/latencies", nil):                                     http.StatusUnauthorized,
+			createAuthenticatedRequest("GET", "/api/v1/performance/latencies", nil, "tenant-1", "user-1", false): http.StatusForbidden,
 		} {
 			rr := httptest.NewRecorder()
 			server.HandleGetPerformanceLatencies(rr, req)
-			assert.Equal(t, http.StatusForbidden, rr.Code)
+			assert.Equal(t, status, rr.Code)
 		}
 	})
 
@@ -4924,13 +4913,13 @@ func TestHandleGetPerformanceThroughput(t *testing.T) {
 	server := getSharedServer()
 
 	t.Run("is refused without a global administrator", func(t *testing.T) {
-		for _, req := range []*http.Request{
-			httptest.NewRequest("GET", "/api/v1/performance/throughput", nil),
-			createAuthenticatedRequest("GET", "/api/v1/performance/throughput", nil, "tenant-1", "user-1", false),
+		for req, status := range map[*http.Request]int{
+			httptest.NewRequest("GET", "/api/v1/performance/throughput", nil):                                     http.StatusUnauthorized,
+			createAuthenticatedRequest("GET", "/api/v1/performance/throughput", nil, "tenant-1", "user-1", false): http.StatusForbidden,
 		} {
 			rr := httptest.NewRecorder()
 			server.HandleGetPerformanceThroughput(rr, req)
-			assert.Equal(t, http.StatusForbidden, rr.Code)
+			assert.Equal(t, status, rr.Code)
 		}
 	})
 
@@ -4946,21 +4935,35 @@ func TestHandleGetPerformanceHistory(t *testing.T) {
 	server := getSharedServer()
 
 	t.Run("is refused without a global administrator", func(t *testing.T) {
-		for _, req := range []*http.Request{
-			httptest.NewRequest("GET", "/api/v1/performance/history", nil),
-			createAuthenticatedRequest("GET", "/api/v1/performance/history", nil, "tenant-1", "user-1", false),
+		for req, status := range map[*http.Request]int{
+			httptest.NewRequest("GET", "/api/v1/performance/history", nil):                                     http.StatusUnauthorized,
+			createAuthenticatedRequest("GET", "/api/v1/performance/history", nil, "tenant-1", "user-1", false): http.StatusForbidden,
 		} {
 			rr := httptest.NewRecorder()
 			server.HandleGetPerformanceHistory(rr, req)
-			assert.Equal(t, http.StatusForbidden, rr.Code)
+			assert.Equal(t, status, rr.Code)
 		}
 	})
 
-	t.Run("should get history for admin", func(t *testing.T) {
-		req := createAuthenticatedRequest("GET", "/api/v1/performance/history?period=1h", nil, "", "admin-1", true)
-		rr := httptest.NewRecorder()
-		server.HandleGetPerformanceHistory(rr, req)
-		assert.Contains(t, []int{http.StatusOK, http.StatusBadRequest}, rr.Code)
+	t.Run("gives the last latencies of an operation", func(t *testing.T) {
+		ask := func(query string) *httptest.ResponseRecorder {
+			rr := httptest.NewRecorder()
+			server.HandleGetPerformanceHistory(rr, createAuthenticatedRequest("GET", "/api/v1/performance/history?"+query, nil, "", "admin-1", true))
+			return rr
+		}
+		assert.Equal(t, http.StatusBadRequest, ask("limit=1").Code, "of no operation")
+		for range 3 {
+			metrics.GetGlobalPerformanceCollector().RecordLatency("HistoryTest", time.Millisecond, true)
+		}
+		for query, want := range map[string][2]int{
+			"": {100, 3}, "&limit=1": {1, 1}, "&limit=2": {2, 2}, "&limit=1000": {1000, 3},
+			"&limit=0": {100, 3}, "&limit=-1": {100, 3}, "&limit=1001": {100, 3}, "&limit=x": {100, 3},
+		} {
+			var got PerformanceHistoryResponse
+			require.NoError(t, json.Unmarshal(ask("operation=HistoryTest"+query).Body.Bytes(), &got))
+			assert.Equal(t, "HistoryTest", got.Operation)
+			assert.Equal(t, want, [2]int{got.Limit, len(got.History)}, query)
+		}
 	})
 }
 
@@ -5720,7 +5723,7 @@ func TestHandleListClusterNodesEdgeCases(t *testing.T) {
 		req := httptest.NewRequest("GET", "/api/v1/cluster/nodes", nil)
 		rr := httptest.NewRecorder()
 		server.handleListClusterNodes(rr, req)
-		assert.Equal(t, http.StatusForbidden, rr.Code)
+		assert.Equal(t, http.StatusUnauthorized, rr.Code)
 	})
 }
 
@@ -5798,11 +5801,11 @@ func TestNotificationHubBroadcast(t *testing.T) {
 	})
 }
 
-// Test metricsResponseWriter
+// Test captureResponseWriter
 func TestMetricsResponseWriter(t *testing.T) {
 	t.Run("should capture status code", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
-		writer := &metricsResponseWriter{
+		writer := &captureResponseWriter{
 			ResponseWriter: recorder,
 			statusCode:     200,
 		}
@@ -5814,7 +5817,7 @@ func TestMetricsResponseWriter(t *testing.T) {
 
 	t.Run("should implement Flush", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
-		writer := &metricsResponseWriter{
+		writer := &captureResponseWriter{
 			ResponseWriter: recorder,
 			statusCode:     200,
 		}
@@ -6478,7 +6481,7 @@ func TestHandleGetClusterNodeEdgeCases(t *testing.T) {
 		req = mux.SetURLVars(req, map[string]string{"nodeId": "some-node"})
 		rr := httptest.NewRecorder()
 		server.handleGetClusterNode(rr, req)
-		assert.Equal(t, http.StatusForbidden, rr.Code)
+		assert.Equal(t, http.StatusUnauthorized, rr.Code)
 	})
 }
 
@@ -6495,18 +6498,18 @@ func TestHandleCheckNodeHealthEdgeCases(t *testing.T) {
 	})
 }
 
-// Test metricsResponseWriter WriteHeader and Flush
+// Test captureResponseWriter WriteHeader and Flush
 func TestMetricsResponseWriterMethods(t *testing.T) {
 	t.Run("should call WriteHeader and set status", func(t *testing.T) {
 		rr := httptest.NewRecorder()
-		mrw := &metricsResponseWriter{ResponseWriter: rr, statusCode: http.StatusOK}
+		mrw := &captureResponseWriter{ResponseWriter: rr, statusCode: http.StatusOK}
 		mrw.WriteHeader(http.StatusCreated)
 		assert.Equal(t, http.StatusCreated, mrw.statusCode)
 	})
 
 	t.Run("should handle Flush for flusher interface", func(t *testing.T) {
 		rr := httptest.NewRecorder()
-		mrw := &metricsResponseWriter{ResponseWriter: rr, statusCode: http.StatusOK}
+		mrw := &captureResponseWriter{ResponseWriter: rr, statusCode: http.StatusOK}
 		// Should not panic
 		mrw.Flush()
 	})

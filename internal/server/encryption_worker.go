@@ -67,23 +67,7 @@ func (s *Server) startEncryptionWorker(ctx context.Context) {
 	s.encWorkerCancel = cancel
 	s.encWorkerMu.Unlock()
 	if !s.goEncryptionWorker("encryption periodic worker", func() {
-		select {
-		case <-workerCtx.Done():
-			return
-		case <-time.After(encWorkerInitialDelay):
-		}
-		s.runEncryptionPass(workerCtx)
-
-		ticker := time.NewTicker(encWorkerRescanEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-workerCtx.Done():
-				return
-			case <-ticker.C:
-				s.runEncryptionPass(workerCtx)
-			}
-		}
+		runEvery(workerCtx, encWorkerInitialDelay, encWorkerRescanEvery, func() { s.runEncryptionPass(workerCtx) })
 	}) {
 		cancel()
 	}
@@ -276,10 +260,8 @@ func (s *Server) waitForLowLoad(ctx context.Context, state *encryptionWorkerStat
 			s.saveEncryptionWorkerState(ctx, state)
 			logrus.Debug("Encryption worker: node busy, backing off")
 		}
-		select {
-		case <-ctx.Done():
+		if !pause(ctx, encWorkerLoadWait) {
 			return false
-		case <-time.After(encWorkerLoadWait):
 		}
 	}
 }

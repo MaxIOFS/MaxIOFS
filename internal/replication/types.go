@@ -92,15 +92,12 @@ type ReplicationStatusRecord struct {
 
 // ReplicationMetrics contains statistics about replication
 type ReplicationMetrics struct {
-	RuleID           string     `json:"rule_id"`
-	TenantID         string     `json:"tenant_id"`
-	TotalObjects     int64      `json:"total_objects"`
-	PendingObjects   int64      `json:"pending_objects"`
-	CompletedObjects int64      `json:"completed_objects"`
-	FailedObjects    int64      `json:"failed_objects"`
-	BytesReplicated  int64      `json:"bytes_replicated"`
-	LastSuccess      *time.Time `json:"last_success,omitempty"`
-	LastFailure      *time.Time `json:"last_failure,omitempty"`
+	RuleID           string `json:"rule_id"`
+	TotalObjects     int64  `json:"total_objects"`
+	PendingObjects   int64  `json:"pending_objects"`
+	CompletedObjects int64  `json:"completed_objects"`
+	FailedObjects    int64  `json:"failed_objects"`
+	BytesReplicated  int64  `json:"bytes_replicated"`
 }
 
 // ReplicationConfig contains configuration for the replication manager

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/metadata"
 	"github.com/maxiofs/maxiofs/internal/object"
@@ -29,17 +28,12 @@ func listingPageOf(q url.Values) listingPage {
 
 // handleListObjects lists a page of a bucket's objects.
 func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not authenticated", http.StatusUnauthorized)
-		return
-	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionListBucket, "You do not have permission to list objects") {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionListBucket, "You do not have permission to list objects")
+	if !ok {
 		return
 	}
 	page := listingPageOf(r.URL.Query())
-	result, err := s.objectManager.ListObjects(r.Context(), buildBucketPath(consoleBucketTenant(r, user), bucketName),
+	result, err := s.objectManager.ListObjects(r.Context(), buildBucketPath(tenantID, bucketName),
 		page.prefix, page.delimiter, page.marker, page.maxKeys)
 	s.writeListing(w, result, err)
 }
@@ -47,14 +41,8 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request) {
 // handleSearchObjects lists a page of a bucket's objects that pass a search's
 // filters.
 func (s *Server) handleSearchObjects(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionListBucket,
-		"You do not have permission to read this bucket") {
-		return
-	}
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not authenticated", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionListBucket, "You do not have permission to read this bucket")
+	if !ok {
 		return
 	}
 	filter, err := searchFilterOf(r.URL.Query())
@@ -63,7 +51,7 @@ func (s *Server) handleSearchObjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := listingPageOf(r.URL.Query())
-	result, err := s.objectManager.SearchObjects(r.Context(), buildBucketPath(consoleBucketTenant(r, user), bucketName),
+	result, err := s.objectManager.SearchObjects(r.Context(), buildBucketPath(tenantID, bucketName),
 		page.prefix, page.delimiter, page.marker, page.maxKeys, filter)
 	s.writeListing(w, result, err)
 }

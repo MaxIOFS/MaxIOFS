@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -140,7 +142,8 @@ func (l *BucketAccessLogger) flushEntries(entries []AccessLogEntry) {
 			if requester == "" {
 				requester = "-"
 			}
-			objectKey := e.ObjectKey
+			// Encoded, as AWS does: a key may hold spaces and line breaks.
+			objectKey := (&url.URL{Path: e.ObjectKey}).EscapedPath()
 			if objectKey == "" {
 				objectKey = "-"
 			}
@@ -169,6 +172,9 @@ func (l *BucketAccessLogger) flushEntries(entries []AccessLogEntry) {
 
 		// The logs go to a bucket of the source bucket's tenant: a target
 		// elsewhere, configured before that was checked, gets nothing.
+		if strings.Contains(cfg.TargetBucket, "/") {
+			continue // The path of a tenant's bucket, not a name
+		}
 		targetBucketPath := cfg.TargetBucket
 		if k.tenantID != "" {
 			targetBucketPath = k.tenantID + "/" + cfg.TargetBucket
@@ -273,67 +279,44 @@ func (s *Server) s3AccessLoggingMiddleware() mux.MiddlewareFunc {
 	}
 }
 
+// s3Operations are the operations a parameter of the query names.
+var s3Operations = []struct {
+	object              bool
+	method, param, name string
+}{
+	{true, http.MethodPut, "uploadId", "REST.PUT.PART"},
+	{true, http.MethodPost, "restore", "REST.POST.OBJECT.RESTORE"},
+	{true, http.MethodPost, "select", "REST.SELECT.OBJECT"},
+	{true, http.MethodPost, "uploads", "REST.INIT.UPLOAD"},
+	{true, http.MethodPost, "uploadId", "REST.COMPLETE.UPLOAD"},
+	{false, http.MethodGet, "uploads", "REST.GET.BUCKET.LISTMULTIPARTUPLOADS"},
+	{false, http.MethodGet, "versions", "REST.GET.BUCKET.VERSIONS"},
+	{false, http.MethodPost, "delete", "REST.POST.BUCKET.DELETE"},
+}
+
 // inferS3Operation maps an HTTP method + query string to an AWS S3 access log
 // operation name (e.g. REST.GET.OBJECT, REST.PUT.BUCKET).
 func inferS3Operation(r *http.Request, isObject bool) string {
-	method := r.Method
-	q := r.URL.RawQuery
-
-	if isObject {
-		switch method {
-		case http.MethodGet:
-			if strings.Contains(q, "select") {
-				return "REST.SELECT.OBJECT"
-			}
-			return "REST.GET.OBJECT"
-		case http.MethodHead:
-			return "REST.HEAD.OBJECT"
-		case http.MethodPut:
-			if strings.Contains(q, "uploadId") {
-				return "REST.PUT.PART"
-			}
-			if r.Header.Get("x-amz-copy-source") != "" {
-				return "REST.COPY.OBJECT"
-			}
-			return "REST.PUT.OBJECT"
-		case http.MethodDelete:
-			return "REST.DELETE.OBJECT"
-		case http.MethodPost:
-			if strings.Contains(q, "restore") {
-				return "REST.POST.OBJECT.RESTORE"
-			}
-			if strings.Contains(q, "uploads") {
-				return "REST.INIT.UPLOAD"
-			}
-			if strings.Contains(q, "uploadId") {
-				return "REST.COMPLETE.UPLOAD"
-			}
-			return "REST.POST.OBJECT"
-		}
-	} else {
-		switch method {
-		case http.MethodGet:
-			if strings.Contains(q, "uploads") {
-				return "REST.GET.BUCKET.LISTMULTIPARTUPLOADS"
-			}
-			if strings.Contains(q, "versions") {
-				return "REST.GET.BUCKET.VERSIONS"
-			}
-			return "REST.GET.BUCKET"
-		case http.MethodHead:
-			return "REST.HEAD.BUCKET"
-		case http.MethodPut:
-			return "REST.PUT.BUCKET"
-		case http.MethodDelete:
-			return "REST.DELETE.BUCKET"
-		case http.MethodPost:
-			if strings.Contains(q, "delete") {
-				return "REST.POST.BUCKET.DELETE"
-			}
-			return "REST.POST.BUCKET"
+	query := r.URL.Query()
+	for _, op := range s3Operations {
+		if op.object == isObject && op.method == r.Method && query.Has(op.param) {
+			return op.name
 		}
 	}
-	return method
+	return methodOperation(r, isObject)
+}
+
+// methodOperation is the operation the method of a request alone names.
+func methodOperation(r *http.Request, isObject bool) string {
+	switch {
+	case !slices.Contains([]string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodPost, http.MethodDelete}, r.Method):
+		return r.Method
+	case !isObject:
+		return "REST." + r.Method + ".BUCKET"
+	case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
+		return "REST.COPY.OBJECT"
+	}
+	return "REST." + r.Method + ".OBJECT"
 }
 
 // bucketTenant is the tenant a bucket is in: bucket names are unique across

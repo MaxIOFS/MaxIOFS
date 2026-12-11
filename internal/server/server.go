@@ -1053,24 +1053,9 @@ func (s *Server) Start(ctx context.Context) error {
 // have diverged due to missed updates, restarts, or other unexpected conditions.
 func (s *Server) startStatsReconciler(ctx context.Context, interval time.Duration) {
 	// Initial delay so the server is fully ready before the first run.
-	select {
-	case <-time.After(2 * time.Minute):
-	case <-ctx.Done():
-		return
-	}
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
+	runEvery(ctx, 2*time.Minute, interval, func() {
 		s.runTask(ctx, "stats_reconciler", func() error { return s.reconcileBucketStats(ctx) })
-
-		select {
-		case <-ticker.C:
-		case <-ctx.Done():
-			return
-		}
-	}
+	})
 }
 
 // reconcileBucketStats iterates all buckets and recalculates their stats, and
@@ -1123,6 +1108,23 @@ func (s *Server) reconcileBucketStats(ctx context.Context) error {
 	s.refreshTenantStorage(ctx)
 	logrus.WithField("buckets", len(buckets)).Info("Stats reconciler: completed pass")
 	return failed
+}
+
+// runEvery runs fn after delay and then every interval, until ctx ends.
+func runEvery(ctx context.Context, delay, interval time.Duration, fn func()) {
+	for wait := delay; pause(ctx, wait); wait = interval {
+		fn()
+	}
+}
+
+// pause waits for d, and reports whether ctx did not end meanwhile.
+func pause(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return ctx.Err() == nil
+	}
 }
 
 // runTask runs fn as one run of task, told to the task observer unless the
@@ -1188,83 +1190,44 @@ func (s *Server) startClusterBackgroundServices(ctx context.Context) {
 		s.clusterManager.StartCertRenewal(ctx)
 		logrus.Info("Cluster certificate renewal checker started")
 
-		if s.tenantSyncMgr != nil {
-			s.tenantSyncMgr.Start(ctx)
-			logrus.Info("Tenant synchronization manager started")
-		}
-		if s.userSyncMgr != nil {
-			s.userSyncMgr.Start(ctx)
-			logrus.Info("User synchronization manager started")
-		}
-		if s.accessKeySyncMgr != nil {
-			s.accessKeySyncMgr.Start(ctx)
-			logrus.Info("Access key synchronization manager started")
-		}
 		// The coordinator election runs before the sync managers: they push
 		// state between nodes, and knowing who arbitrates comes first.
-		if s.leaderMgr != nil {
-			if err := s.leaderMgr.EnsureSchema(); err != nil {
-				logrus.WithError(err).Error("Could not prepare the coordinator lease table")
-			} else {
-				s.leaderMgr.Start(ctx)
+		if err := s.leaderMgr.EnsureSchema(); err != nil {
+			logrus.WithError(err).Error("Could not prepare the coordinator lease table")
+		} else {
+			s.leaderMgr.Start(ctx)
+		}
+		for _, service := range []struct {
+			name  string
+			start func(context.Context)
+		}{
+			{"Tenant synchronization manager", s.tenantSyncMgr.Start},
+			{"User synchronization manager", s.userSyncMgr.Start},
+			{"Access key synchronization manager", s.accessKeySyncMgr.Start},
+			{"", s.iamSyncMgr.Start},
+			{"", s.settingsSyncMgr.Start},
+			{"", s.encSecretSync.Start},
+			{"STS session synchronization manager", s.stsSessionSyncMgr.Start},
+			{"", s.consoleSessionSync.Start},
+			{"Bucket permission synchronization manager", s.bucketPermissionSyncMgr.Start},
+			{"IDP provider synchronization manager", s.idpProviderSyncMgr.Start},
+			{"Group mapping synchronization manager", s.groupMappingSyncMgr.Start},
+			{"Group synchronization manager", s.groupSyncMgr.Start},
+			{"Deletion log synchronization manager", s.deletionLogSyncMgr.Start},
+			{"Global config synchronization manager", s.globalConfigSyncMgr.Start},
+			{"HA sync worker", s.haSyncWorker.Start},
+			{"Anti-entropy scrubber", s.antiEntropyScrubber.Start},
+			{"Dead-node reconciler", s.deadNodeReconciler.Start},
+		} {
+			service.start(ctx)
+			if service.name != "" {
+				logrus.Info(service.name + " started")
 			}
-		}
-		if s.iamSyncMgr != nil {
-			s.iamSyncMgr.Start(ctx)
-		}
-		if s.settingsSyncMgr != nil {
-			s.settingsSyncMgr.Start(ctx)
-		}
-		if s.encSecretSync != nil {
-			s.encSecretSync.Start(ctx)
-		}
-		if s.stsSessionSyncMgr != nil {
-			s.stsSessionSyncMgr.Start(ctx)
-			logrus.Info("STS session synchronization manager started")
-		}
-		if s.consoleSessionSync != nil {
-			s.consoleSessionSync.Start(ctx)
-		}
-		if s.bucketPermissionSyncMgr != nil {
-			s.bucketPermissionSyncMgr.Start(ctx)
-			logrus.Info("Bucket permission synchronization manager started")
-		}
-		if s.idpProviderSyncMgr != nil {
-			s.idpProviderSyncMgr.Start(ctx)
-			logrus.Info("IDP provider synchronization manager started")
-		}
-		if s.groupMappingSyncMgr != nil {
-			s.groupMappingSyncMgr.Start(ctx)
-			logrus.Info("Group mapping synchronization manager started")
-		}
-		if s.groupSyncMgr != nil {
-			s.groupSyncMgr.Start(ctx)
-			logrus.Info("Group synchronization manager started")
-		}
-		if s.deletionLogSyncMgr != nil {
-			s.deletionLogSyncMgr.Start(ctx)
-			logrus.Info("Deletion log synchronization manager started")
-		}
-		if s.globalConfigSyncMgr != nil {
-			s.globalConfigSyncMgr.Start(ctx)
-			logrus.Info("Global config synchronization manager started")
 		}
 		s.goWorker("deletion log cleanup", func() {
 			cluster.RunDeletionLogCleanup(ctx, s.db, 1*time.Hour, 7*24*time.Hour)
 		})
 		logrus.Info("Deletion log cleanup started")
-		if s.haSyncWorker != nil {
-			s.haSyncWorker.Start(ctx)
-			logrus.Info("HA sync worker started")
-		}
-		if s.antiEntropyScrubber != nil {
-			s.antiEntropyScrubber.Start(ctx)
-			logrus.Info("Anti-entropy scrubber started")
-		}
-		if s.deadNodeReconciler != nil {
-			s.deadNodeReconciler.Start(ctx)
-			logrus.Info("Dead-node reconciler started")
-		}
 		s.startClusterNodeAlertMonitor(ctx)
 		logrus.Info("Cluster node alert monitor started")
 	})
@@ -1683,14 +1646,9 @@ func withoutBasePath(basePath string, handler http.Handler) http.Handler {
 	}
 	prefix := strings.TrimSuffix(basePath, "/")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, prefix) {
-			r.URL.Path = strings.TrimPrefix(r.URL.Path, prefix)
-			if r.URL.Path == "" {
-				r.URL.Path = "/"
-			}
-			if r.URL.RawPath != "" {
-				r.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, prefix)
-			}
+		if rest, ok := strings.CutPrefix(r.URL.Path, prefix); ok && (rest == "" || rest[0] == '/') {
+			r.URL.Path = cmp.Or(rest, "/")
+			r.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, prefix)
 		}
 		handler.ServeHTTP(w, r)
 	})
@@ -1762,12 +1720,12 @@ func (s *Server) setupClusterRoutes(router *mux.Router) {
 	hmac.HandleFunc("/encryption-secret", s.handleReceiveEncryptionSecret).Methods("POST")
 	hmac.HandleFunc("/ca-key", s.handleGetCAKey).Methods("GET")
 	hmac.HandleFunc("/audit-logs", s.handleGetLocalAuditLogs).Methods("GET")
-	hmac.HandleFunc("/ha/objects/{key:.*}", s.handleHAGetObject).Methods("GET")
-	hmac.HandleFunc("/ha/objects/{key:.*}", s.handleHAReceivePut).Methods("PUT")
-	hmac.HandleFunc("/ha/objects/{key:.*}", s.handleHAReceiveDelete).Methods("DELETE")
-	hmac.HandleFunc("/ha/shards/{key:.*}", s.handleHAGetShard).Methods("GET")
-	hmac.HandleFunc("/ha/shards/{key:.*}", s.handleHAReceiveShard).Methods("PUT")
-	hmac.HandleFunc("/ha/shards/{key:.*}", s.handleHADeleteShard).Methods("DELETE")
+	hmac.HandleFunc("/ha/objects/{key:(?s:.*)}", s.handleHAGetObject).Methods("GET")
+	hmac.HandleFunc("/ha/objects/{key:(?s:.*)}", s.handleHAReceivePut).Methods("PUT")
+	hmac.HandleFunc("/ha/objects/{key:(?s:.*)}", s.handleHAReceiveDelete).Methods("DELETE")
+	hmac.HandleFunc("/ha/shards/{key:(?s:.*)}", s.handleHAGetShard).Methods("GET")
+	hmac.HandleFunc("/ha/shards/{key:(?s:.*)}", s.handleHAReceiveShard).Methods("PUT")
+	hmac.HandleFunc("/ha/shards/{key:(?s:.*)}", s.handleHADeleteShard).Methods("DELETE")
 	hmac.HandleFunc("/ha/metadata-op", s.handleHAReceiveMetadataOp).Methods("POST")
 	hmac.HandleFunc("/ha/checksum-batch", s.handleHAChecksumBatch).Methods("POST")
 	hmac.HandleFunc("/ha/multipart-uploads", s.handleHAListMultipartUploads).Methods("GET")

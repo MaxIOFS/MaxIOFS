@@ -21,33 +21,25 @@ import (
 // Validation rejects an expired session anyway; the hour keeps it visible in
 // the console.
 func (s *Server) startSTSSessionSweep(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
 	// Sweep once at startup rather than waiting a whole interval: a server that
 	// was down for a while comes back with sessions that expired long ago.
 	if removed, err := s.authManager.SweepExpiredSTSSessions(ctx); err == nil && removed > 0 {
 		logrus.WithField("count", removed).Info("Swept expired STS sessions")
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.runTask(ctx, "sts_session_sweep", func() error {
-				removed, err := s.authManager.SweepExpiredSTSSessions(ctx)
-				if err != nil {
-					logrus.WithError(err).Warn("Failed to sweep expired STS sessions")
-					return err
-				}
-				if removed > 0 {
-					logrus.WithField("count", removed).Debug("Swept expired STS sessions")
-				}
-				return nil
-			})
-		}
-	}
+	runEvery(ctx, interval, interval, func() {
+		s.runTask(ctx, "sts_session_sweep", func() error {
+			removed, err := s.authManager.SweepExpiredSTSSessions(ctx)
+			if err != nil {
+				logrus.WithError(err).Warn("Failed to sweep expired STS sessions")
+				return err
+			}
+			if removed > 0 {
+				logrus.WithField("count", removed).Debug("Swept expired STS sessions")
+			}
+			return nil
+		})
+	})
 }
 
 // handleReceiveSTSSessionSync applies a batch of temporary credentials pushed

@@ -268,7 +268,7 @@ func (s *Server) iamCreateUser(w http.ResponseWriter, r *http.Request, im auth.I
 		return
 	}
 
-	s.auditIAMChange(r, iamChange{event: audit.EventTypeUserCreated, resourceType: audit.ResourceTypeUser, id: user.ID, name: user.Username})
+	s.auditChange(r, adminChange{event: audit.EventTypeUserCreated, resourceType: audit.ResourceTypeUser, id: user.ID, name: user.Username})
 	s.afterIAMWrite(r.Context())
 
 	writeIAMXML(w, r, "CreateUser", &iamUserDoc{
@@ -317,7 +317,7 @@ func (s *Server) iamDeleteUser(w http.ResponseWriter, r *http.Request, im auth.I
 	}
 	s.recordClusterDeletion(r.Context(), cluster.EntityTypeUser, userID, userChanged, "user")
 	s.recordIAMDeletions(r.Context(), held)
-	s.auditIAMChange(r, iamChange{event: audit.EventTypeUserDeleted, resourceType: audit.ResourceTypeUser, id: userID, name: target.Username})
+	s.auditChange(r, adminChange{event: audit.EventTypeUserDeleted, resourceType: audit.ResourceTypeUser, id: userID, name: target.Username})
 
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeleteUser")
@@ -465,7 +465,7 @@ func (s *Server) iamCreatePolicy(w http.ResponseWriter, r *http.Request, im auth
 		writeIAMErrorFor(w, r, err)
 		return
 	}
-	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyCreated, policy.Name, nil))
+	s.auditChange(r, iamPolicyChange(audit.EventTypePolicyCreated, policy.Name, nil))
 	s.afterIAMWrite(r.Context())
 	writeIAMXML(w, r, "CreatePolicy", iamPolicyDocOf(policy, 0))
 }
@@ -513,7 +513,7 @@ func (s *Server) iamDeletePolicy(w http.ResponseWriter, r *http.Request, im auth
 		return
 	}
 	s.recordIAMDeletions(r.Context(), gone)
-	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyDeleted, policy.Name, nil))
+	s.auditChange(r, iamPolicyChange(audit.EventTypePolicyDeleted, policy.Name, nil))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeletePolicy")
 }
@@ -537,7 +537,7 @@ func (s *Server) iamCreatePolicyVersion(w http.ResponseWriter, r *http.Request, 
 		writeIAMErrorFor(w, r, err)
 		return
 	}
-	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
+	s.auditChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
 		map[string]interface{}{"version": version.VersionID, "default": setDefault}))
 	s.afterIAMWrite(r.Context())
 	writeIAMXML(w, r, "CreatePolicyVersion", iamPolicyVersionDocOf(version))
@@ -591,7 +591,7 @@ func (s *Server) iamDeletePolicyVersion(w http.ResponseWriter, r *http.Request, 
 		writeIAMErrorFor(w, r, err)
 		return
 	}
-	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
+	s.auditChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
 		map[string]interface{}{"version": r.PostForm.Get("VersionId")}))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeletePolicyVersion")
@@ -615,7 +615,7 @@ func (s *Server) iamSetDefaultPolicyVersion(w http.ResponseWriter, r *http.Reque
 		writeIAMErrorFor(w, r, err)
 		return
 	}
-	s.auditIAMChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
+	s.auditChange(r, iamPolicyChange(audit.EventTypePolicyUpdated, policy.Name,
 		map[string]interface{}{"version": version.VersionID, "default": true}))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "SetDefaultPolicyVersion")
@@ -637,7 +637,7 @@ func (s *Server) iamPutInlinePolicy(w http.ResponseWriter, r *http.Request, im a
 		writeIAMErrorFor(w, r, err)
 		return
 	}
-	s.auditIAMChange(r, iamPermissionsChange(r, targetType, targetID, r.PostForm.Get("PolicyName")))
+	s.auditChange(r, iamPermissionsChange(r, targetType, targetID, r.PostForm.Get("PolicyName")))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, action)
 }
@@ -685,7 +685,7 @@ func (s *Server) iamDeleteInlinePolicy(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	s.recordIAMDeletions(r.Context(), gone)
-	s.auditIAMChange(r, iamPermissionsChange(r, targetType, targetID, policyName))
+	s.auditChange(r, iamPermissionsChange(r, targetType, targetID, policyName))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, action)
 }
@@ -755,7 +755,7 @@ func (s *Server) iamAttachPolicy(w http.ResponseWriter, r *http.Request, im auth
 	if !attach {
 		s.recordIAMDeletions(r.Context(), gone)
 	}
-	s.auditIAMChange(r, iamPermissionsChange(r, targetType, targetID, policyName))
+	s.auditChange(r, iamPermissionsChange(r, targetType, targetID, policyName))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, action)
 }
@@ -805,7 +805,7 @@ func (s *Server) iamCreateRole(w http.ResponseWriter, r *http.Request, im auth.I
 		return
 	}
 
-	s.auditIAMChange(r, iamRoleChange(audit.EventTypeRoleCreated, role.Name))
+	s.auditChange(r, iamRoleChange(audit.EventTypeRoleCreated, role.Name))
 	s.afterIAMWrite(r.Context())
 	writeIAMXML(w, r, "CreateRole", iamRoleDocOf(role))
 }
@@ -859,7 +859,7 @@ func (s *Server) iamDeleteRole(w http.ResponseWriter, r *http.Request, im auth.I
 		return
 	}
 	s.recordIAMDeletions(r.Context(), role, held)
-	s.auditIAMChange(r, iamRoleChange(audit.EventTypeRoleDeleted, roleName))
+	s.auditChange(r, iamRoleChange(audit.EventTypeRoleDeleted, roleName))
 
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeleteRole")
@@ -875,7 +875,7 @@ func (s *Server) iamUpdateAssumeRolePolicy(w http.ResponseWriter, r *http.Reques
 		writeIAMErrorFor(w, r, err)
 		return
 	}
-	s.auditIAMChange(r, iamRoleChange(audit.EventTypeRoleUpdated, roleName))
+	s.auditChange(r, iamRoleChange(audit.EventTypeRoleUpdated, roleName))
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "UpdateAssumeRolePolicy")
 }

@@ -21,7 +21,7 @@
 | Object Lock (WORM) | ✅ | COMPLIANCE and GOVERNANCE modes |
 | ACLs | ✅ | S3-compatible canned + custom ACLs |
 | PublicAccessBlock | ✅ | Per-bucket flags enforced on every request |
-| Audit logging | ✅ | 20+ event types, SQLite storage |
+| Audit logging | ✅ | 70+ event types, SQLite storage |
 | Real-time notifications | ✅ | SSE push for security events |
 | Multi-tenant isolation | ✅ | Complete data and API isolation |
 | Vulnerability scanning | ✅ | govulncheck, npm audit and gosec on each nightly |
@@ -492,23 +492,29 @@ CA — no manual configuration needed.
 
 ## Audit Logging
 
-SQLite-based immutable audit trail tracking 20+ event types.
+SQLite-based immutable audit trail of 70+ event types.
 
 ### Event Categories
 
 | Category | Events |
 |----------|--------|
-| Authentication | Login success/failure, logout, token issued/expired |
-| 2FA | 2FA enabled/disabled, verification success/failure |
-| User Management | User created/updated/deleted, password changed |
-| Access Keys | Key generated/revoked |
-| IAM | Role created/updated/deleted, managed policy created/updated/deleted, permissions of a user, group or role changed; by the IAM API or the console |
-| Bucket Operations | Created/deleted, versioning/policy/CORS/ACL changed |
-| Object Operations | Uploaded/downloaded/deleted, multipart, lock/retention |
-| Security | Account locked/unlocked, rate limit triggered |
-| System | Config changed, server started, encryption status |
-| IDP | Provider created/updated/deleted, group mapping changed |
-| Cluster | Node added/removed, replication rule changed |
+| Sign-in | Success, failure, sign-out; account locked and unlocked; 2FA enabled and disabled |
+| Users and groups | Created, updated, deleted; password changed; members of a group |
+| Access keys | Created, deleted |
+| IAM | Roles and managed policies created, updated, deleted; permissions of a user, group, role or bucket changed. From the IAM API or the console |
+| STS | Session issued, revoked; federated sign-in accepted, refused |
+| Tenants | Created, updated, deleted |
+| Buckets | Created, deleted; a setting changed: owner, policy, ACL, versioning, Object Lock, encryption, Block Public Access, Object Ownership, lifecycle, CORS, website, quota, tags, access logging, notifications, inventory. From the S3 API or the console |
+| Objects | Uploaded, downloaded, deleted, shared, ACL or legal hold changed, in the console |
+| Identity providers | Providers and group mappings created, updated, deleted |
+| Cluster | Created, left; protection and storage classes; nodes added, updated, removed; replication rules |
+| System | Settings and log targets changed; encryption key rotated; recovery bundle downloaded |
+| Alerts | Disk almost full, node down, integrity scans and the corruption they find |
+
+Each entry holds who, when, from which address and on what.
+
+What S3 clients read and write is not in the audit log: turn on the
+bucket's access logging for that.
 
 ### Access Control
 
@@ -692,7 +698,7 @@ MaxIOFS is not certified against any of these standards. Certification is given 
 | 8.12 Data leakage prevention | Block Public Access on for buckets created in the console | Reviews public buckets |
 | 8.13 Information backup | Bucket replication to another S3 endpoint; KEK recovery bundle and `maxiofs recover` | Keeps the recovery bundle offline; tests restores |
 | 8.14 Redundancy | Cluster replication factor; erasure coding; storage classes | Sizes the cluster |
-| 8.15 Logging | Audit log of 20+ event types, on by default (`audit.enabled`), read-only through the API, kept `audit.retention_days` (90); syslog and HTTP shipping | Keeps it on; ships logs to its SIEM and reviews them |
+| 8.15 Logging | Audit log of 70+ event types, on by default (`audit.enabled`), read-only through the API, kept `audit.retention_days` (90); syslog and HTTP shipping | Keeps it on; ships logs to its SIEM and reviews them |
 | 8.16 Monitoring activities | Prometheus metrics; console alerts (lockouts, disk, quota); email alerts (disk, quota) | Sets alert rules |
 | 8.17 Clock synchronization | Signatures and tokens are checked against the clock | Runs NTP on every node |
 | 8.20 Network security | Inter-node TLS 1.2+ with the cluster's CA; HMAC-signed inter-node requests | Firewalls the ports |
@@ -768,7 +774,8 @@ ISO 9001 certifies the organization that makes the product. The development of M
 ## Reporting Security Issues
 
 **DO NOT** open public GitHub issues for security vulnerabilities.
-Contact the maintainers directly via the security contact in the repository.
+[Report them privately](https://github.com/MaxIOFS/MaxIOFS/security/advisories/new),
+as the [security policy](https://github.com/MaxIOFS/MaxIOFS/blob/main/SECURITY.md) says.
 
 ---
 

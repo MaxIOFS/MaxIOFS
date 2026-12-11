@@ -161,6 +161,9 @@ func (m *MockBucketManager) DeleteNotification(ctx context.Context, tenantID, na
 	return nil
 }
 
+func (m *MockBucketManager) AuditSetting(context.Context, string, string, string, ...map[string]interface{}) {
+}
+
 func (m *MockBucketManager) SetBucketTags(ctx context.Context, tenantID, name string, tags map[string]string) error {
 	args := m.Called(ctx, tenantID, name, tags)
 	return args.Error(0)

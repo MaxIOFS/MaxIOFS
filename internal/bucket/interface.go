@@ -100,6 +100,10 @@ type Manager interface {
 	// Bucket Tagging
 	SetBucketTags(ctx context.Context, tenantID, name string, tags map[string]string) error
 
+	// AuditSetting records that the user of ctx changed a setting of a bucket,
+	// when that is what operation does.
+	AuditSetting(ctx context.Context, operation, tenantID, name string, details ...map[string]interface{})
+
 	// Object Lock
 	GetObjectLockConfig(ctx context.Context, tenantID, name string) (*ObjectLockConfig, error)
 	SetObjectLockConfig(ctx context.Context, tenantID, name string, config *ObjectLockConfig) error

@@ -70,6 +70,10 @@ func TestAnIdentityProviderGivesNoMoreThanTheTenantAdministratorHolds(t *testing
 		`{"externalGroup":"cn=ops","role":"admin","autoSync":true}`), "a mapping keeps the role it had")
 	assert.Equal(t, http.StatusForbidden, callAs(t, s, "limited-admin", s.handleUpdateGroupMapping, ofMapping,
 		`{"externalGroup":"cn=ops","role":"tenant-admin"}`), "a mapping changed to a role beyond")
+	assert.Equal(t, http.StatusForbidden, callAs(t, s, "limited-admin", s.handleUpdateGroupMapping, ofMapping,
+		`{"externalGroup":"cn=staff","role":"admin"}`), "nor the role it had given to another group")
+	assert.Equal(t, http.StatusForbidden, callAs(t, s, "limited-admin", s.handleUpdateGroupMapping, ofMapping,
+		`{"externalGroup":"cn=ops","externalGroupName":"staff","role":"admin"}`), "named by its name too")
 
 	assert.NotEqual(t, http.StatusForbidden, importAs("global-admin", auth.RoleAdmin), "a global administrator")
 

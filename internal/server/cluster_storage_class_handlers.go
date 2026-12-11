@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/gorilla/mux"
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/cluster"
 	"github.com/maxiofs/maxiofs/internal/storageclass"
 	"github.com/sirupsen/logrus"
@@ -107,6 +108,7 @@ func (s *Server) handleSetStorageClass(w http.ResponseWriter, r *http.Request) {
 	logrus.WithFields(logrus.Fields{"storage_class": name, "factor": req.Factor, "parity": req.Parity}).Info("Storage class set")
 	s.protectionChanged(previous, s.clusterManager.PlacementSettings(ctx))
 	s.syncMembershipNow()
+	s.auditClusterChange(r, "storage class set", map[string]interface{}{"storage_class": name, "factor": req.Factor, "parity": req.Parity})
 	s.writeJSON(w, map[string]interface{}{"message": "Storage class set", "name": name})
 }
 
@@ -132,6 +134,7 @@ func (s *Server) handleDeleteStorageClass(w http.ResponseWriter, r *http.Request
 	logrus.WithField("storage_class", name).Info("Storage class deleted")
 	s.protectionChanged(previous, s.clusterManager.PlacementSettings(ctx))
 	s.syncMembershipNow()
+	s.auditClusterChange(r, "storage class deleted", map[string]interface{}{"storage_class": name})
 	s.writeJSON(w, map[string]interface{}{"message": "Storage class deleted", "name": name})
 }
 
@@ -172,13 +175,13 @@ func (s *Server) handleSetNodeStorageClass(w http.ResponseWriter, r *http.Reques
 		s.haSyncWorker.Trigger(s.backgroundContext())
 	}
 	s.syncMembershipNow()
+	s.auditNodeChange(r, audit.EventTypeClusterNodeUpdated, nodeID, s.nodeName(r.Context(), nodeID), map[string]interface{}{"storage_class": req.StorageClass})
 	s.writeJSON(w, map[string]interface{}{"message": "Node storage class set", "node_id": nodeID, "storage_class": req.StorageClass})
 }
 
 // requireClusterAdmin lets a global admin of a cluster through.
 func (s *Server) requireClusterAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
 		return false
 	}
 	if !s.clusterManager.IsClusterEnabled() {

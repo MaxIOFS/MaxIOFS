@@ -47,15 +47,15 @@ func TestInventoryChangesAreReported(t *testing.T) {
 	require.NoError(t, manager.UpdateReport(ctx, r))
 	require.Error(t, manager.UpdateReport(ctx, &InventoryReport{ID: "missing", Status: "failed"}))
 
-	require.NoError(t, manager.DeleteConfigByID(ctx, "c2", "t1"))
-	require.Error(t, manager.DeleteConfigByID(ctx, "c2", "t1"))
+	require.NoError(t, manager.DeleteConfigByID(ctx, "b2", "t1", "c2"))
+	require.Error(t, manager.DeleteConfigByID(ctx, "b2", "t1", "c2"))
 	require.NoError(t, manager.DeleteConfig(ctx, "b1", "t1"))
 	require.Error(t, manager.DeleteConfig(ctx, "b1", "t1"))
 
 	assert.Equal(t, []string{
-		cfg + "c1/false", cfg + "c1/false", cfg + "c1/false", cfg + "c2/false",
+		cfg + "c1/false", cfg + "c1/false", cfg + "c1/false", cfg + "t1/b2/c2/false",
 		rep + "r1/false", rep + "r1/false",
-		cfg + "c2/true", cfg + "c1/true",
+		cfg + "t1/b2/c2/true", cfg + "c1/true",
 	}, *seen)
 }
 
@@ -68,7 +68,7 @@ func TestDeletingABucketsConfigurationsReportsEach(t *testing.T) {
 	ctx := context.Background()
 	for _, c := range []*InventoryConfig{newTestConfig("g1", "global", ""), newTestConfig("g2", "global", ""),
 		newTestConfig("t1", "global", "tenant"), newTestConfig("o1", "other", "")} {
-		require.NoError(t, manager.UpsertConfigByID(ctx, c))
+		require.NoError(t, manager.CreateConfig(ctx, c))
 	}
 	seen := watchChanges(manager)
 

@@ -108,18 +108,6 @@ func (req *ReplicationRuleRequest) applyTo(rule *replication.ReplicationRule) {
 	rule.ReplicateMetadata = req.ReplicateMetadata
 }
 
-// ReplicationMetricsResponse represents the response for replication metrics
-type ReplicationMetricsResponse struct {
-	RuleID           string  `json:"rule_id"`
-	TotalObjects     int64   `json:"total_objects"`
-	PendingObjects   int64   `json:"pending_objects"`
-	CompletedObjects int64   `json:"completed_objects"`
-	FailedObjects    int64   `json:"failed_objects"`
-	BytesReplicated  int64   `json:"bytes_replicated"`
-	LastSuccess      *string `json:"last_success,omitempty"`
-	LastFailure      *string `json:"last_failure,omitempty"`
-}
-
 // writeRuleError answers a rule the manager refused with the reason, and any
 // other failure as the server's.
 func (s *Server) writeRuleError(w http.ResponseWriter, err error, failure string) {
@@ -133,21 +121,10 @@ func (s *Server) writeRuleError(w http.ResponseWriter, err error, failure string
 
 func (s *Server) handleCreateReplicationRule(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	vars := mux.Vars(r)
-	bucketName := vars["bucket"]
-
-	user, userExists := auth.GetUserFromContext(ctx)
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, user, ok := s.consoleBucket(w, r, auth.ActionPutBucketReplication, "You do not have permission to manage replication for this bucket")
+	if !ok {
 		return
 	}
-
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketReplication,
-		"You do not have permission to manage replication for this bucket") {
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
 
 	// Check if bucket exists
 	_, err := s.bucketManager.GetBucketInfo(ctx, tenantID, bucketName)
@@ -235,38 +212,33 @@ func (s *Server) handleListReplicationRules(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (s *Server) handleGetReplicationRule(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	vars := mux.Vars(r)
-	ruleID := vars["ruleId"]
-
-	user, userExists := auth.GetUserFromContext(ctx)
-	if !userExists {
+// consoleReplicationRule is the rule a request names, and the user who asks,
+// when that user may do action on the rule's bucket; nil, answered, otherwise.
+func (s *Server) consoleReplicationRule(w http.ResponseWriter, r *http.Request, action, denied string) (*replication.ReplicationRule, *auth.User) {
+	user, ok := auth.GetUserFromContext(r.Context())
+	if !ok {
 		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
+		return nil, nil
 	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	rule, err := s.replicationManager.GetRule(ctx, ruleID)
-	if err != nil {
+	rule, err := s.replicationManager.GetRule(r.Context(), mux.Vars(r)["ruleId"])
+	switch {
+	case err != nil:
 		logrus.WithError(err).Error("Failed to get replication rule")
 		s.writeError(w, "Failed to get replication rule", http.StatusInternalServerError)
-		return
-	}
-
-	if rule == nil {
+	case rule == nil:
 		s.writeError(w, "Replication rule not found", http.StatusNotFound)
-		return
-	}
-
-	if !s.requireConsoleBucketS3Action(w, r, rule.SourceBucket, auth.ActionGetBucketReplication,
-		"You do not have permission to read replication rules for this bucket") {
-		return
-	}
-
-	if rule.TenantID != tenantID {
+	case !s.requireConsoleBucketS3Action(w, r, rule.SourceBucket, action, denied):
+	case rule.TenantID != consoleBucketTenant(r, user):
 		s.writeError(w, "Access denied", http.StatusForbidden)
+	default:
+		return rule, user
+	}
+	return nil, nil
+}
+
+func (s *Server) handleGetReplicationRule(w http.ResponseWriter, r *http.Request) {
+	rule, _ := s.consoleReplicationRule(w, r, auth.ActionGetBucketReplication, "You do not have permission to read replication rules for this bucket")
+	if rule == nil {
 		return
 	}
 
@@ -277,36 +249,8 @@ func (s *Server) handleGetReplicationRule(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleUpdateReplicationRule(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	vars := mux.Vars(r)
-	ruleID := vars["ruleId"]
-
-	user, userExists := auth.GetUserFromContext(ctx)
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	existingRule, err := s.replicationManager.GetRule(ctx, ruleID)
-	if err != nil {
-		logrus.WithError(err).Error("Failed to get replication rule")
-		s.writeError(w, "Failed to get replication rule", http.StatusInternalServerError)
-		return
-	}
-
+	existingRule, user := s.consoleReplicationRule(w, r, auth.ActionPutBucketReplication, "You do not have permission to manage replication for this bucket")
 	if existingRule == nil {
-		s.writeError(w, "Replication rule not found", http.StatusNotFound)
-		return
-	}
-
-	if !s.requireConsoleBucketS3Action(w, r, existingRule.SourceBucket, auth.ActionPutBucketReplication,
-		"You do not have permission to manage replication for this bucket") {
-		return
-	}
-
-	if existingRule.TenantID != tenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
 		return
 	}
 
@@ -328,17 +272,17 @@ func (s *Server) handleUpdateReplicationRule(w http.ResponseWriter, r *http.Requ
 	}
 
 	s.logAuditEvent(ctx, &audit.AuditEvent{
-		TenantID:     tenantID,
+		TenantID:     existingRule.TenantID,
 		UserID:       user.ID,
 		Username:     user.Username,
 		EventType:    "replication.rule.updated",
 		ResourceType: "replication_rule",
-		ResourceID:   ruleID,
+		ResourceID:   existingRule.ID,
 		ResourceName: existingRule.SourceBucket,
 		Action:       "update",
 		Status:       "success",
 		Details: map[string]interface{}{
-			"rule_id": ruleID,
+			"rule_id": existingRule.ID,
 			"enabled": req.Enabled,
 		},
 	})
@@ -350,57 +294,29 @@ func (s *Server) handleUpdateReplicationRule(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleDeleteReplicationRule(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	vars := mux.Vars(r)
-	ruleID := vars["ruleId"]
-
-	user, userExists := auth.GetUserFromContext(ctx)
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	existingRule, err := s.replicationManager.GetRule(ctx, ruleID)
-	if err != nil {
-		logrus.WithError(err).Error("Failed to get replication rule")
-		s.writeError(w, "Failed to get replication rule", http.StatusInternalServerError)
-		return
-	}
-
+	existingRule, user := s.consoleReplicationRule(w, r, auth.ActionPutBucketReplication, "You do not have permission to manage replication for this bucket")
 	if existingRule == nil {
-		s.writeError(w, "Replication rule not found", http.StatusNotFound)
 		return
 	}
 
-	if !s.requireConsoleBucketS3Action(w, r, existingRule.SourceBucket, auth.ActionPutBucketReplication,
-		"You do not have permission to manage replication for this bucket") {
-		return
-	}
-
-	if existingRule.TenantID != tenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
-	if err := s.replicationManager.DeleteRule(ctx, tenantID, ruleID); err != nil {
+	if err := s.replicationManager.DeleteRule(ctx, existingRule.TenantID, existingRule.ID); err != nil {
 		logrus.WithError(err).Error("Failed to delete replication rule")
 		s.writeError(w, "Failed to delete replication rule", http.StatusInternalServerError)
 		return
 	}
 
 	s.logAuditEvent(ctx, &audit.AuditEvent{
-		TenantID:     tenantID,
+		TenantID:     existingRule.TenantID,
 		UserID:       user.ID,
 		Username:     user.Username,
 		EventType:    "replication.rule.deleted",
 		ResourceType: "replication_rule",
-		ResourceID:   ruleID,
+		ResourceID:   existingRule.ID,
 		ResourceName: existingRule.SourceBucket,
 		Action:       "delete",
 		Status:       "success",
 		Details: map[string]interface{}{
-			"rule_id": ruleID,
+			"rule_id": existingRule.ID,
 		},
 	})
 
@@ -409,107 +325,31 @@ func (s *Server) handleDeleteReplicationRule(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleGetReplicationMetrics(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	vars := mux.Vars(r)
-	ruleID := vars["ruleId"]
-
-	user, userExists := auth.GetUserFromContext(ctx)
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	rule, err := s.replicationManager.GetRule(ctx, ruleID)
-	if err != nil {
-		logrus.WithError(err).Error("Failed to get replication rule")
-		s.writeError(w, "Failed to get replication rule", http.StatusInternalServerError)
-		return
-	}
-
+	rule, _ := s.consoleReplicationRule(w, r, auth.ActionGetBucketReplication, "You do not have permission to read replication rules for this bucket")
 	if rule == nil {
-		s.writeError(w, "Replication rule not found", http.StatusNotFound)
 		return
 	}
 
-	if !s.requireConsoleBucketS3Action(w, r, rule.SourceBucket, auth.ActionGetBucketReplication,
-		"You do not have permission to read replication rules for this bucket") {
-		return
-	}
-
-	if rule.TenantID != tenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
-	}
-
-	metrics, err := s.replicationManager.GetMetrics(ctx, ruleID)
+	metrics, err := s.replicationManager.GetMetrics(ctx, rule.ID)
 	if err != nil {
 		logrus.WithError(err).Error("Failed to get replication metrics")
 		s.writeError(w, "Failed to get replication metrics", http.StatusInternalServerError)
 		return
 	}
 
-	response := ReplicationMetricsResponse{
-		RuleID:           metrics.RuleID,
-		TotalObjects:     metrics.TotalObjects,
-		PendingObjects:   metrics.PendingObjects,
-		CompletedObjects: metrics.CompletedObjects,
-		FailedObjects:    metrics.FailedObjects,
-		BytesReplicated:  metrics.BytesReplicated,
-	}
-
-	if metrics.LastSuccess != nil {
-		lastSuccess := metrics.LastSuccess.Format("2006-01-02T15:04:05Z07:00")
-		response.LastSuccess = &lastSuccess
-	}
-
-	if metrics.LastFailure != nil {
-		lastFailure := metrics.LastFailure.Format("2006-01-02T15:04:05Z07:00")
-		response.LastFailure = &lastFailure
-	}
-
-	s.writeJSON(w, response)
+	s.writeJSON(w, metrics)
 }
 
 // handleTriggerReplicationSync triggers a manual replication sync for a rule
 func (s *Server) handleTriggerReplicationSync(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	vars := mux.Vars(r)
-	ruleID := vars["ruleId"]
-
-	user, userExists := auth.GetUserFromContext(ctx)
-	if !userExists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
-		return
-	}
-
-	tenantID := consoleBucketTenant(r, user)
-
-	// Get rule to verify tenant ownership
-	rule, err := s.replicationManager.GetRule(ctx, ruleID)
-	if err != nil {
-		logrus.WithError(err).Error("Failed to get replication rule")
-		s.writeError(w, "Failed to get replication rule", http.StatusInternalServerError)
-		return
-	}
-
+	rule, _ := s.consoleReplicationRule(w, r, auth.ActionPutBucketReplication, "You do not have permission to manage replication for this bucket")
 	if rule == nil {
-		s.writeError(w, "Replication rule not found", http.StatusNotFound)
-		return
-	}
-
-	if !s.requireConsoleBucketS3Action(w, r, rule.SourceBucket, auth.ActionPutBucketReplication,
-		"You do not have permission to manage replication for this bucket") {
-		return
-	}
-
-	if rule.TenantID != tenantID {
-		s.writeError(w, "Access denied", http.StatusForbidden)
 		return
 	}
 
 	// Trigger manual sync
-	queuedCount, err := s.replicationManager.SyncRule(ctx, ruleID)
+	queuedCount, err := s.replicationManager.SyncRule(ctx, rule.ID)
 	if err != nil {
 		logrus.WithError(err).Error("Failed to trigger replication sync")
 		s.writeError(w, fmt.Sprintf("Failed to trigger sync: %v", err), http.StatusInternalServerError)
@@ -517,8 +357,8 @@ func (s *Server) handleTriggerReplicationSync(w http.ResponseWriter, r *http.Req
 	}
 
 	logrus.WithFields(logrus.Fields{
-		"rule_id":      ruleID,
-		"tenant_id":    tenantID,
+		"rule_id":      rule.ID,
+		"tenant_id":    rule.TenantID,
 		"queued_count": queuedCount,
 	}).Info("Manual replication sync triggered")
 
@@ -526,7 +366,7 @@ func (s *Server) handleTriggerReplicationSync(w http.ResponseWriter, r *http.Req
 		"success":      true,
 		"message":      "Replication sync triggered successfully",
 		"queued_count": queuedCount,
-		"rule_id":      ruleID,
+		"rule_id":      rule.ID,
 	}
 
 	s.writeJSON(w, response)

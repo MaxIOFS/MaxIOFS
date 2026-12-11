@@ -4,25 +4,21 @@ import "context"
 
 // Event Types - Authentication Events
 const (
-	EventTypeLoginSuccess     = "login_success"
-	EventTypeLoginFailed      = "login_failed"
-	EventTypeLogout           = "logout"
-	EventTypeUserBlocked      = "user_blocked"
-	EventTypeUserUnblocked    = "user_unblocked"
-	EventTypePasswordChanged  = "password_changed"
-	EventType2FAEnabled       = "2fa_enabled"
-	EventType2FADisabled      = "2fa_disabled"
-	EventType2FAVerifySuccess = "2fa_verify_success"
-	EventType2FAVerifyFailed  = "2fa_verify_failed"
+	EventTypeLoginSuccess    = "login_success"
+	EventTypeLoginFailed     = "login_failed"
+	EventTypeLogout          = "logout"
+	EventTypeUserBlocked     = "user_blocked"
+	EventTypeUserUnblocked   = "user_unblocked"
+	EventTypePasswordChanged = "password_changed"
+	EventType2FAEnabled      = "2fa_enabled"
+	EventType2FADisabled     = "2fa_disabled"
 )
 
 // Event Types - User Management Events
 const (
-	EventTypeUserCreated       = "user_created"
-	EventTypeUserDeleted       = "user_deleted"
-	EventTypeUserUpdated       = "user_updated"
-	EventTypeUserRoleChanged   = "user_role_changed"
-	EventTypeUserStatusChanged = "user_status_changed"
+	EventTypeUserCreated = "user_created"
+	EventTypeUserDeleted = "user_deleted"
+	EventTypeUserUpdated = "user_updated"
 )
 
 // Event Types - IAM Events. A change to what an identity holds (inline
@@ -39,8 +35,28 @@ const (
 
 // Event Types - Bucket Management Events
 const (
-	EventTypeBucketCreated = "bucket_created"
-	EventTypeBucketDeleted = "bucket_deleted"
+	EventTypeBucketCreated          = "bucket_created"
+	EventTypeBucketDeleted          = "bucket_deleted"
+	EventTypeBucketOwnerChanged     = "bucket_owner_changed"
+	EventTypeBucketInventoryChanged = "bucket_inventory_changed"
+)
+
+// Event Types - Bucket Settings, set or removed, by the console or the S3 API
+const (
+	EventTypeBucketPolicyChanged            = "bucket_policy_changed"
+	EventTypeBucketVersioningChanged        = "bucket_versioning_changed"
+	EventTypeBucketLifecycleChanged         = "bucket_lifecycle_changed"
+	EventTypeBucketCORSChanged              = "bucket_cors_changed"
+	EventTypeBucketACLChanged               = "bucket_acl_changed"
+	EventTypeBucketWebsiteChanged           = "bucket_website_changed"
+	EventTypeBucketQuotaChanged             = "bucket_quota_changed"
+	EventTypeBucketPublicAccessBlockChanged = "bucket_public_access_block_changed"
+	EventTypeBucketOwnershipControlsChanged = "bucket_ownership_controls_changed"
+	EventTypeBucketLoggingChanged           = "bucket_logging_changed"
+	EventTypeBucketEncryptionChanged        = "bucket_encryption_changed"
+	EventTypeBucketNotificationChanged      = "bucket_notification_changed"
+	EventTypeBucketTaggingChanged           = "bucket_tagging_changed"
+	EventTypeBucketObjectLockChanged        = "bucket_object_lock_changed"
 )
 
 // Event Types - Object Operations
@@ -49,13 +65,16 @@ const (
 	EventTypeObjectDeleted    = "object_deleted"
 	EventTypeObjectDownloaded = "object_downloaded"
 	EventTypeObjectShared     = "object_shared"
+
+	EventTypeObjectShareDeleted     = "object_share_deleted"
+	EventTypeObjectACLChanged       = "object_acl_changed"
+	EventTypeObjectLegalHoldChanged = "object_legal_hold_changed"
 )
 
 // Event Types - Access Key Events
 const (
-	EventTypeAccessKeyCreated       = "access_key_created"
-	EventTypeAccessKeyDeleted       = "access_key_deleted"
-	EventTypeAccessKeyStatusChanged = "access_key_status_changed"
+	EventTypeAccessKeyCreated = "access_key_created"
+	EventTypeAccessKeyDeleted = "access_key_deleted"
 )
 
 // Event Types - STS Temporary Credential Events
@@ -77,6 +96,25 @@ const (
 const (
 	EventTypeDiskAlert        = "disk_alert"
 	EventTypeClusterNodeAlert = "cluster_node_alert"
+)
+
+// Event Types - Groups, Identity Providers, Cluster and Encryption Keys
+const (
+	EventTypeGroupCreated             = "group_created"
+	EventTypeGroupUpdated             = "group_updated"
+	EventTypeGroupDeleted             = "group_deleted"
+	EventTypeIdentityProviderCreated  = "identity_provider_created"
+	EventTypeIdentityProviderUpdated  = "identity_provider_updated"
+	EventTypeIdentityProviderDeleted  = "identity_provider_deleted"
+	EventTypeGroupMappingCreated      = "group_mapping_created"
+	EventTypeGroupMappingUpdated      = "group_mapping_updated"
+	EventTypeGroupMappingDeleted      = "group_mapping_deleted"
+	EventTypeClusterChanged           = "cluster_changed"
+	EventTypeClusterNodeAdded         = "cluster_node_added"
+	EventTypeClusterNodeUpdated       = "cluster_node_updated"
+	EventTypeClusterNodeRemoved       = "cluster_node_removed"
+	EventTypeEncryptionKeyRotated     = "encryption_key_rotated"
+	EventTypeRecoveryBundleDownloaded = "recovery_bundle_downloaded"
 )
 
 // Event Types - Tenant Management Events

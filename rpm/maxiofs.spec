@@ -8,7 +8,7 @@
 # Do NOT hardcode version here - it will be overridden during build
 
 %define name maxiofs
-%{!?version: %define version 1.11.0}
+%{!?version: %define version 1.12.0}
 %{!?release: %define release 1}
 %define debug_package %{nil}
 
@@ -200,6 +200,17 @@ fi
 %{_docdir}/%{name}/
 
 %changelog
+* Fri Dec 11 2026 Aluisco Ricardo <aluisco@maxiofs.com> - 1.12.0-1
+- Release v1.12.0 — S3 closer to AWS, a faster S3 request, a fuller audit log,
+  security fixes
+- Before upgrading: set the tenant of each Microsoft identity provider; add a
+  bucket policy rule where a public-read bucket ACL opened its objects; check
+  the webhooks set in the console, which are sent from now on
+- Presigned URLs work for any request; an S3 request takes half the CPU
+- Object Ownership as in AWS: a bucket created after upgrading has its ACLs off
+- Bucket, IAM, identity provider and cluster changes are audited
+- Built with Go 1.27.5
+
 * Sun Nov 22 2026 Aluisco Ricardo <aluisco@maxiofs.com> - 1.11.0-1
 - Release v1.11.0 — S3 Select over Parquet, permissions held to what each user
   holds, security fixes

@@ -61,7 +61,7 @@ func NewManager(store Store) Manager {
 // disables it.
 func NewManagerWithDB(dataDir string, key func() string) (Manager, error) {
 	dbPath := filepath.Join(dataDir, "db", "maxiofs.db")
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)")
+	db, err := sql.Open("sqlite", dbPath+"?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}

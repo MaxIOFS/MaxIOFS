@@ -194,8 +194,8 @@ Runtime-configurable settings via Web Console (`/settings`) or API. Changes take
 |-----|---------|-------------|
 | `audit.enabled` | true | Enable audit logging |
 | `audit.retention_days` | 90 | Log retention period (days) |
-| `audit.log_s3_operations` | true | Log S3 API operations |
-| `audit.log_console_operations` | true | Log Console API operations |
+| `audit.log_s3_operations` | true | Record the operations on objects |
+| `audit.log_console_operations` | true | Record everything else |
 
 ### Storage Settings
 

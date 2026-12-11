@@ -2,6 +2,7 @@ package s3compat
 
 import (
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -113,7 +114,7 @@ func internalToXML(cfg *inventory.InventoryConfig) inventoryConfigXML {
 
 	x := inventoryConfigXML{
 		Xmlns:                  "http://s3.amazonaws.com/doc/2006-03-01/",
-		ID:                     cfg.ID,
+		ID:                     cfg.S3ID(),
 		IsEnabled:              cfg.Enabled,
 		IncludedObjectVersions: includedVersions,
 		Destination: inventoryDestinationXML{
@@ -202,7 +203,7 @@ func (h *Handler) GetBucketInventoryConfiguration(w http.ResponseWriter, r *http
 	}
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 
-	cfg, err := h.inventoryManager.GetConfigByID(r.Context(), id, tenantID)
+	cfg, err := h.inventoryManager.GetConfigByID(r.Context(), bucketName, tenantID, id)
 	if err != nil {
 		h.writeError(w, "NoSuchConfiguration", "The specified inventory configuration does not exist", id, r)
 		return
@@ -253,10 +254,16 @@ func (h *Handler) PutBucketInventoryConfiguration(w http.ResponseWriter, r *http
 		h.writeError(w, "InvalidArgument", "The destination bucket must be a bucket of the same tenant that the caller may write to", bucketName, r)
 		return
 	}
-	if err := h.inventoryManager.UpsertConfigByID(r.Context(), cfg); err != nil {
+	err := h.inventoryManager.UpsertConfigByID(r.Context(), cfg)
+	if errors.Is(err, inventory.ErrTooManyConfigs) {
+		h.writeError(w, "TooManyConfigurations", "The bucket has an inventory configuration already", bucketName, r)
+		return
+	}
+	if err != nil {
 		h.writeError(w, "InternalError", err.Error(), bucketName, r)
 		return
 	}
+	h.bucketManager.AuditSetting(r.Context(), "PutBucketInventoryConfiguration", tenantID, bucketName)
 
 	w.WriteHeader(http.StatusOK)
 }
@@ -298,11 +305,12 @@ func (h *Handler) DeleteBucketInventoryConfiguration(w http.ResponseWriter, r *h
 	}
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 
-	if err := h.inventoryManager.DeleteConfigByID(r.Context(), id, tenantID); err != nil {
+	if err := h.inventoryManager.DeleteConfigByID(r.Context(), bucketName, tenantID, id); err != nil {
 		h.writeError(w, "NoSuchConfiguration", "The specified inventory configuration does not exist", id, r)
 		return
 	}
 
+	h.bucketManager.AuditSetting(r.Context(), "DeleteBucketInventoryConfiguration", tenantID, bucketName)
 	w.WriteHeader(http.StatusNoContent)
 }
 

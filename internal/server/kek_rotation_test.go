@@ -64,6 +64,7 @@ func newIsolatedEncryptionServer(t *testing.T) *Server {
 		metadataStore:  metaStore,
 		objectManager:  om,
 		kekStore:       kekStore,
+		config:         &config.Config{},
 		// systemMetrics nil → no load backoff; encWorkerRunning zero → free;
 		// clusterManager/globalConfigSyncMgr nil → no cluster distribution.
 	}

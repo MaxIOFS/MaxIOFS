@@ -5,12 +5,12 @@
 **Self-hosted S3-compatible object storage — single binary, batteries included**
 
 [![Build](https://github.com/MaxioFS/MaxioFS/actions/workflows/main.yml/badge.svg)](https://github.com/MaxioFS/MaxioFS/actions/workflows/main.yml)
-[![Version](https://img.shields.io/badge/version-1.11.0-blue)](https://github.com/MaxioFS/MaxioFS/releases/tag/v1.11.0)
+[![Version](https://img.shields.io/badge/version-1.12.0-blue)](https://github.com/MaxioFS/MaxioFS/releases/tag/v1.12.0)
+[![Docker Pulls](https://img.shields.io/docker/pulls/maxiofs/maxiofs?logo=docker&logoColor=white)](https://hub.docker.com/r/maxiofs/maxiofs)
 [![Downloads](https://img.shields.io/github/downloads/MaxIOFS/MaxIOFS/total)](https://github.com/MaxIOFS/MaxIOFS/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27+-00ADD8?logo=go)](https://go.dev)
 [![S3 Compatible](https://img.shields.io/badge/S3-100%25%20compatible-orange)](https://docs.maxiofs.com/reference/api/)
-[![Security Audited](https://img.shields.io/badge/security-audited-brightgreen)](https://docs.maxiofs.com/reference/security/)
 
 [Quick Start](#-quick-start) · [Documentation](https://docs.maxiofs.com/) · [Changelog](CHANGELOG.md) · [Website](https://maxiofs.com)
 
@@ -35,7 +35,7 @@ MaxIOFS is a high-performance, S3-compatible object storage server written in Go
 
 ## Why MaxIOFS?
 
-Most S3-compatible servers give you object storage. MaxIOFS gives you object storage **plus** everything a real deployment needs out of the box: user management, multi-tenancy, SSO, audit logs, background integrity verification, and a full web console — all in one 20 MB binary.
+Most S3-compatible servers give you object storage. MaxIOFS gives you object storage **plus** everything a real deployment needs out of the box: user management, multi-tenancy, SSO, audit logs, background integrity verification, and a full web console — all in one binary of about 40 MB.
 
 <table>
   <tr>
@@ -94,9 +94,9 @@ More screens in the [console guide](https://docs.maxiofs.com/console/).
 | **S3 Select** | ✅ SQL on CSV, JSON, Parquet | ✅ | ❌ | ✅ CSV, JSON, Parquet |
 | **Encryption at rest** | ✅ Always on: AES-256-GCM envelope, per-object keys, KEK rotation, recovery bundle; SSE-C | ✅ SSE-S3, SSE-KMS, SSE-C | ⚠️ SSE-C only; disk encryption recommended | ✅ SSE-S3, SSE-KMS, SSE-C |
 | **Background integrity check** | ✅ Scrubber recomputes the MD5 of every version, multipart objects included; corruption raises an alert | ✅ Bitrot detection and healing | ✅ Data scrub | ✅ Deep scrub |
-| **Audit logging** | ✅ 20+ event types, console viewer, CSV export, syslog | ✅ Webhook | — | ✅ Operations log |
+| **Audit logging** | ✅ 70+ event types, console viewer, CSV export, syslog | ✅ Webhook | — | ✅ Operations log |
 | **Metrics** | ✅ Prometheus (bearer token), Grafana dashboard | ✅ Prometheus | ✅ Prometheus | ✅ Prometheus |
-| **Support** | Community | Free: community; Enterprise Lite: basic SUBNET; Enterprise: 24/7, SLA under 4 h | Community | Community; commercial vendors |
+| **Support** | Community; [paid support](#support) from the author | Free: community; Enterprise Lite: basic SUBNET; Enterprise: 24/7, SLA under 4 h | Community | Community; commercial vendors |
 | **Target scale** | Single node to a 10-node cluster | Free: one node; Enterprise Lite: below 400 TiB; Enterprise: unlimited | Small to medium clusters across sites | Large clusters, petabytes and beyond |
 
 **Use MaxIOFS when:** you want one binary with the console, multi-tenancy, SSO,
@@ -126,10 +126,10 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 
 - Core operations: PUT, GET, DELETE, HEAD, LIST (objects and buckets)
 - Multipart uploads with spec-compliant ETag (`hex(MD5(raw_binary_parts))-N`)
-- Presigned URLs — Signature V4 and V2
-- POST presigned URLs — HTML form upload with POST policy validation (expiration, conditions, content-length-range)
+- Presigned URLs for any request — Signature V4 and V2
+- POST presigned URLs — HTML form upload with POST policy validation (expiration, conditions, content-length-range) and `${filename}` in the key
 - Bucket versioning with delete markers
-- Object Lock — COMPLIANCE and GOVERNANCE modes, legal hold, per-version enforcement; retention and legal hold sent with a PUT are stored in the same metadata write as the object
+- Object Lock — COMPLIANCE and GOVERNANCE modes, legal hold, per-version enforcement; turned on for a new bucket or one that exists; retention and legal hold sent with a PUT are stored in the same metadata write as the object
 - Bucket policies — evaluated with the caller's IAM policies, AWS-style; `"*"` grants requests without credentials; conditions on `aws:SourceIp` and `aws:SecureTransport`
 - CORS — stored and enforced on actual requests, OPTIONS preflight handled before auth
 - Lifecycle rules — `Expiration.Days/Date` and `AbortIncompleteMultipartUpload` executed by background worker; `Transition` and `NoncurrentVersionTransition` to storage classes; filters by tags and size
@@ -141,7 +141,7 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - SSE-C — keys sent by the client with each request, over HTTPS; blocked per bucket by default as in AWS, allowed with `PutBucketEncryption` or in the console
 - Server access logging — async delivery to target bucket in AWS S3 access log format (`GetBucketLogging`/`PutBucketLogging`)
 - `PublicAccessBlock` — the four flags enforced as in AWS: public ACLs and public bucket policies refused when set or voided for requests without credentials
-- `OwnershipControls` — `GET/PUT/DELETE ?ownershipControls`; default `BucketOwnerEnforced`; prevents AWS SDK v2 `OwnershipControlsNotFoundError`
+- Object Ownership — `BucketOwnerEnforced`, the default of a new bucket, turns its ACLs off as in AWS; `ObjectWriter` and `BucketOwnerPreferred` keep them
 - `RestoreObject` — `POST ?restore`; accepts `<RestoreRequest>` XML; returns `x-amz-restore` header on HEAD/GET; tools with Glacier lifecycle rules (Veeam, NetBackup) work without errors
 - `SelectObjectContent` — `POST ?select`; run SQL queries (SELECT, WHERE, GROUP BY, ORDER BY, aggregates) on CSV and JSON Lines objects, uncompressed or compressed with GZIP or BZIP2, and on Parquet objects; streams results using the Amazon Event Stream binary protocol
 - `GetObjectAttributes` — lightweight object metadata (ETag, size, storage class, parts) without downloading the object body
@@ -177,7 +177,7 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - Concurrent writes reserve quota room, so two uploads cannot both pass against the same free space; deletes and overwrites that do not grow an object are allowed over the quota
 - Per-tenant bandwidth throttling
 - Global admin cross-tenant visibility without impersonation
-- Per-tenant identity provider routing (by email domain)
+- Identity providers of its own for each tenant
 - Tenant-scoped bucket permissions with user, group, and tenant-level grants
 - User groups — create groups, add members, grant bucket access to an entire group at once
 - Cascading deletes with validation
@@ -208,14 +208,14 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - Always-on envelope encryption at rest — AES-256-GCM in 64 KB chunks with tamper detection, a per-object DEK wrapped by a database KEK
 - KEK rotation without re-encrypting data; encrypted recovery bundle for disaster recovery
 - Multiple internal security audits — all identified vulnerabilities fixed
-- SSRF protection on all outbound HTTP (webhooks, log targets, replication endpoints)
+- SSRF protection on webhooks and replication endpoints
 - Auth cookies: `Secure` + `SameSite=Strict`
 - OAuth2 CSRF state validation
 - CORS allowlist (no wildcard)
 - Replication credentials encrypted at rest
 - Cluster inter-node TLS with auto-generated CA; a node joins with a one-time join code that seals the join package
 - Inter-node requests signed with HMAC and refused on replay or tampering
-- Audit logging — 20+ event types (auth, object ops, admin actions), external syslog forwarding
+- Audit logging — 70+ event types: sign-ins, users, permissions, bucket settings, identity providers, cluster; external syslog forwarding
 - Object Lock enforcement in the console UI — locked objects cannot be deleted or bulk-deleted
 - Every nightly scans the dependencies (govulncheck, npm audit) and the code (gosec)
 - ISO/IEC 27001, 27017, 27018 and ISO 9001 — MaxIOFS is not certified; [the security reference](https://docs.maxiofs.com/reference/security/#standards-isoiec-27001-27017-27018-and-iso-9001) lists what it provides to an operator's certification
@@ -237,7 +237,7 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - Elected coordinator for configuration changes; a surviving node takes over when it fails
 - HMAC-authenticated inter-node replication
 - Every node holds every bucket; each object's copies go to the nodes with the most free space. A factor of 1 keeps one copy (like RAID 0: a node down makes its objects unreadable until it is back)
-- 6-entity sync (users, tenants, access keys, bucket permissions, IDP providers, group mappings)
+- Every node holds the users, groups, tenants, access keys, permissions, IAM policies and roles, identity providers, sessions and settings
 - Tombstone-based deletion sync — prevents entity resurrection in bidirectional sync
 - JWT secret cluster sync — sessions valid across all nodes
 - A bucket is listed once, whichever node answers
@@ -300,8 +300,8 @@ make docker-monitoring  # + Prometheus & Grafana
 ### Binary
 
 ```bash
-# Download the latest release for your platform
-curl -L https://github.com/MaxioFS/MaxioFS/releases/latest/download/maxiofs-linux-amd64 -o maxiofs
+# Linux x86-64; the other platforms are in the releases page
+curl -L https://github.com/MaxIOFS/MaxIOFS/releases/download/v1.12.0/maxiofs-linux-amd64-v1.12.0 -o maxiofs
 chmod +x maxiofs
 ./maxiofs --data-dir ./data
 ```
@@ -329,13 +329,13 @@ aws --profile maxiofs --endpoint-url http://localhost:8080 s3 ls s3://my-bucket/
 
 **Debian / Ubuntu**
 ```bash
-sudo dpkg -i maxiofs_1.9.0_amd64.deb
+sudo dpkg -i maxiofs_v1.12.0_amd64.deb
 sudo systemctl enable --now maxiofs
 ```
 
 **RHEL / Rocky / Alma / Fedora**
 ```bash
-sudo rpm -i maxiofs-1.11.0-1.x86_64.rpm
+sudo rpm -i maxiofs-1.12.0-1.x86_64.rpm
 sudo systemctl enable --now maxiofs
 ```
 
@@ -343,7 +343,7 @@ sudo systemctl enable --now maxiofs
 
 ## Build from Source
 
-Go 1.27.3+ and Node.js 24+ required to build (an older Go downloads 1.27.3 itself). The resulting binary has no runtime dependencies.
+Go 1.27.5+ and Node.js 24+ required to build (an older Go downloads 1.27.5 itself). The resulting binary has no runtime dependencies.
 
 ```bash
 git clone https://github.com/MaxioFS/MaxioFS.git
@@ -385,8 +385,8 @@ Reads are bound by CPU, not the disk: a physical server or faster cores raise th
 ## Testing
 
 ```bash
-go test ./...                          # 4,400+ backend tests (395 files)
-cd web/frontend && npm run test        # 161 frontend tests
+go test ./...                          # 3,200+ backend tests (590+ files)
+cd web/frontend && npm run test        # 188 frontend tests
 ```
 
 ---
@@ -405,11 +405,11 @@ cd web/frontend && npm run test        # 161 frontend tests
 
 ## Release History
 
-**v1.11.0** *(stable, 2026-11-22)*: S3 Select over Parquet and compressed
-objects; a bucket owner holds on its bucket only what its own permissions
-allow, so grant them before upgrading; quotas count uploads in progress;
-presigned URLs, POST policies, STS federation and share links are held to
-their signer's permissions.
+**v1.12.0** *(stable, 2026-12-11)*: S3 requests take half the CPU; presigned
+URLs work for any request; webhooks set in the console are sent; ACLs, public
+reads and Object Ownership as in AWS; bucket, IAM and cluster changes are
+audited. Read the changelog's *Before upgrading*: Microsoft identity providers
+and `public-read` buckets may need a change first.
 
 Every release, and what to do before upgrading, is in the
 [changelog](CHANGELOG.md).
@@ -418,24 +418,29 @@ Every release, and what to do before upgrading, is in the
 
 ## Contributing
 
-Pull requests are welcome. For significant changes, open an issue first to discuss the approach.
-
-```bash
-git clone https://github.com/MaxioFS/MaxioFS.git
-cd MaxioFS
-go test ./...                    # Make sure all tests pass
-cd web/frontend && npm run test  # Frontend tests
-```
-
-Please keep existing tests passing and add tests for new behavior.
+Pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send one. For significant changes, open an issue first. Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ---
 
 ## Security
 
-Found a vulnerability? Please report it privately via [GitHub Security Advisories](https://github.com/MaxioFS/MaxioFS/security/advisories/new) rather than opening a public issue.
+Found a vulnerability? [Report it privately](https://github.com/MaxIOFS/MaxIOFS/security/advisories/new), never in a public issue: [SECURITY.md](SECURITY.md) says how.
 
 Default credentials are `admin`/`admin` — **change them immediately in any non-test deployment.**
+
+---
+
+## Support
+
+MaxIOFS is MIT licensed and every feature is included. Community support is free, in [Discussions](https://github.com/MaxioFS/MaxioFS/discussions) and [Issues](https://github.com/MaxioFS/MaxioFS/issues).
+
+Paid services, from its author:
+
+- **Support contract** — priority answers, with response times agreed in writing
+- **Migration** — from MinIO, AWS S3 or other S3 storage
+- **Deployment** — sizing, clusters, Veeam, single sign-on
+
+Write to [support@maxiofs.com](mailto:support@maxiofs.com).
 
 ---
 

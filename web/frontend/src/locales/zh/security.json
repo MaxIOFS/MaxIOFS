@@ -69,7 +69,7 @@
   "advancedLoggingSystem": "高级日志系统",
   "advancedLoggingSystemDesc": "带批处理和 Syslog 集成的 HTTP 输出（TCP/UDP）",
   "comprehensiveAuditLogging": "全面审计日志",
-  "comprehensiveAuditLoggingDesc": "跟踪 20 多种事件类型，自动保留（{{days}} 天）",
+  "comprehensiveAuditLoggingDesc": "跟踪 70 多种事件类型，自动保留（{{days}} 天）",
   "bucketNotifications": "存储桶通知（Webhooks）",
   "bucketNotificationsDesc": "S3 事件（ObjectCreated、ObjectRemoved）的实时 HTTP webhooks",
   "prometheusMetrics": "Prometheus 指标",

@@ -25,5 +25,6 @@ describe('audit log types', () => {
     expect(localeKey('access_key_created')).toBe('accessKeyCreated');
     expect(localeKey('2fa_enabled')).toBe('2faEnabled');
     expect(localeKey('user')).toBe('user');
+    expect(localeKey('replication.rule.created')).toBe('replicationRuleCreated');
   });
 });

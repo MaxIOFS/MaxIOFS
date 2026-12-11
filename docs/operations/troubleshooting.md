@@ -11,8 +11,8 @@ maxiofs --data-dir ./data                    # foreground
 For more detail, set the level to `debug` in **Settings > Logging**: it
 applies at once, on every node.
 
-The **Audit Logs** page shows refused sign-ins and requests, and the bell in
-the console shows alerts.
+The **Audit Logs** page shows refused sign-ins, and the bell in the console
+shows alerts.
 
 ## The server does not start
 
@@ -55,7 +55,7 @@ emergencies.
 | `SignatureDoesNotMatch` | Wrong secret key, or a proxy rewrote `Host` |
 | `InvalidAccessKeyId` | The key was deleted or belongs to another installation |
 | `RequestTimeTooSkewed` | Client and server clocks differ by more than 15 minutes: run NTP on both |
-| `AccessDenied` | The user's [permissions](../console/iam.md), the bucket policy, Block Public Access, or Object Lock refuse it. The audit log names which. |
+| `AccessDenied` | The user's [permissions](../console/iam.md), the bucket policy, Block Public Access, or Object Lock refuse it. |
 | `QuotaExceeded` | The bucket's or tenant's quota is full |
 | `SlowDown` | The server asks the client to back off for a moment; clients retry by themselves |
 | `507 InsufficientStorage` | The disk is 99.5% full. Reads and deletes still work: delete data, add a lifecycle rule, or grow the volume |

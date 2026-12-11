@@ -3,6 +3,7 @@ package bucket
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/maxiofs/maxiofs/internal/acl"
@@ -106,10 +107,14 @@ func (bm *badgerBucketManager) SetMetricsRecorder(r BucketMetricsRecorder) {
 	bm.recorder = r
 }
 
-// record counts operation on bucket and returns err. A failed operation names
-// no bucket: it may name one that does not exist, and each name would be a new
+// record counts operation on bucket, audits it if it changed one of its
+// settings, and returns err. A failed operation names no bucket in the
+// metrics: it may name one that does not exist, and each name would be a new
 // series.
-func (bm *badgerBucketManager) record(operation, bucket string, err error) error {
+func (bm *badgerBucketManager) record(ctx context.Context, operation, tenantID, bucket string, err error, details ...map[string]interface{}) error {
+	if err == nil {
+		bm.AuditSetting(ctx, operation, tenantID, bucket, details...)
+	}
 	if bm.recorder != nil {
 		if err != nil {
 			bucket = ""
@@ -119,108 +124,183 @@ func (bm *badgerBucketManager) record(operation, bucket string, err error) error
 	return err
 }
 
+// settingEvents are the audit events of the operations that change a
+// setting of a bucket.
+var settingEvents = map[string]string{
+	"PutBucketInventoryConfiguration":    audit.EventTypeBucketInventoryChanged,
+	"DeleteBucketInventoryConfiguration": audit.EventTypeBucketInventoryChanged,
+	"PutBucketPolicy":                    audit.EventTypeBucketPolicyChanged,
+	"DeleteBucketPolicy":                 audit.EventTypeBucketPolicyChanged,
+	"PutBucketVersioning":                audit.EventTypeBucketVersioningChanged,
+	"PutBucketLifecycleConfiguration":    audit.EventTypeBucketLifecycleChanged,
+	"DeleteBucketLifecycle":              audit.EventTypeBucketLifecycleChanged,
+	"PutBucketCors":                      audit.EventTypeBucketCORSChanged,
+	"DeleteBucketCors":                   audit.EventTypeBucketCORSChanged,
+	"PutBucketWebsite":                   audit.EventTypeBucketWebsiteChanged,
+	"DeleteBucketWebsite":                audit.EventTypeBucketWebsiteChanged,
+	"PutBucketQuota":                     audit.EventTypeBucketQuotaChanged,
+	"DeleteBucketQuota":                  audit.EventTypeBucketQuotaChanged,
+	"PutPublicAccessBlock":               audit.EventTypeBucketPublicAccessBlockChanged,
+	"DeletePublicAccessBlock":            audit.EventTypeBucketPublicAccessBlockChanged,
+	"PutBucketOwnershipControls":         audit.EventTypeBucketOwnershipControlsChanged,
+	"DeleteBucketOwnershipControls":      audit.EventTypeBucketOwnershipControlsChanged,
+	"PutBucketLogging":                   audit.EventTypeBucketLoggingChanged,
+	"DeleteBucketLogging":                audit.EventTypeBucketLoggingChanged,
+	"PutBucketEncryption":                audit.EventTypeBucketEncryptionChanged,
+	"DeleteBucketEncryption":             audit.EventTypeBucketEncryptionChanged,
+	"PutBucketNotificationConfiguration": audit.EventTypeBucketNotificationChanged,
+	"DeleteBucketNotification":           audit.EventTypeBucketNotificationChanged,
+	"PutBucketTagging":                   audit.EventTypeBucketTaggingChanged,
+	"DeleteBucketTagging":                audit.EventTypeBucketTaggingChanged,
+	"PutObjectLockConfiguration":         audit.EventTypeBucketObjectLockChanged,
+	"PutBucketAcl":                       audit.EventTypeBucketACLChanged,
+}
+
+type withinCreationKey struct{}
+
+// WithinCreation marks ctx as that of a bucket being created: the settings
+// it is given are part of its creation, and not audited as changes.
+func WithinCreation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withinCreationKey{}, true)
+}
+
+// AuditSetting records that the user of ctx changed a setting of a bucket,
+// when that is what operation does.
+func (bm *badgerBucketManager) AuditSetting(ctx context.Context, operation, tenantID, name string, details ...map[string]interface{}) {
+	event, changes := settingEvents[operation]
+	user, _ := auth.GetUserFromContext(ctx)
+	if !changes || user == nil || ctx.Value(withinCreationKey{}) != nil {
+		return
+	}
+	action := audit.ActionUpdate
+	if strings.HasPrefix(operation, "Delete") {
+		action = audit.ActionDelete
+	}
+	entry := &audit.AuditEvent{
+		TenantID:     tenantID,
+		UserID:       user.ID,
+		Username:     user.Username,
+		EventType:    event,
+		ResourceType: audit.ResourceTypeBucket,
+		ResourceID:   name,
+		ResourceName: name,
+		Action:       action,
+		Status:       audit.StatusSuccess,
+	}
+	if len(details) > 0 {
+		entry.Details = details[0]
+	}
+	bm.logAuditEvent(ctx, entry)
+}
+
 func (bm *badgerBucketManager) CreateBucket(ctx context.Context, tenantID, name string, ownerID string) error {
-	return bm.record("CreateBucket", name, bm.createBucket(ctx, tenantID, name, ownerID))
+	return bm.record(ctx, "CreateBucket", tenantID, name, bm.createBucket(ctx, tenantID, name, ownerID))
 }
 
 func (bm *badgerBucketManager) UpdateBucket(ctx context.Context, tenantID, name string, bucket *Bucket) error {
-	return bm.record("UpdateBucket", name, bm.updateBucket(ctx, tenantID, name, bucket))
+	return bm.record(ctx, "UpdateBucket", tenantID, name, bm.updateBucket(ctx, tenantID, name, bucket))
 }
 
 func (bm *badgerBucketManager) DeleteBucket(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucket", name, bm.deleteBucket(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucket", tenantID, name, bm.deleteBucket(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) ForceDeleteBucket(ctx context.Context, tenantID, name string) error {
-	return bm.record("ForceDeleteBucket", name, bm.forceDeleteBucket(ctx, tenantID, name))
+	return bm.record(ctx, "ForceDeleteBucket", tenantID, name, bm.forceDeleteBucket(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetBucketPolicy(ctx context.Context, tenantID, name string, policy *Policy) error {
-	return bm.record("PutBucketPolicy", name, bm.setBucketPolicy(ctx, tenantID, name, policy))
+	return bm.record(ctx, "PutBucketPolicy", tenantID, name, bm.setBucketPolicy(ctx, tenantID, name, policy))
 }
 
 func (bm *badgerBucketManager) DeleteBucketPolicy(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketPolicy", name, bm.deleteBucketPolicy(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketPolicy", tenantID, name, bm.deleteBucketPolicy(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetVersioning(ctx context.Context, tenantID, name string, config *VersioningConfig) error {
-	return bm.record("PutBucketVersioning", name, bm.setVersioning(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutBucketVersioning", tenantID, name, bm.setVersioning(ctx, tenantID, name, config),
+		map[string]interface{}{"status": config.Status})
 }
 
 func (bm *badgerBucketManager) SetLifecycle(ctx context.Context, tenantID, name string, config *LifecycleConfig) error {
-	return bm.record("PutBucketLifecycleConfiguration", name, bm.setLifecycle(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutBucketLifecycleConfiguration", tenantID, name, bm.setLifecycle(ctx, tenantID, name, config))
 }
 
 func (bm *badgerBucketManager) DeleteLifecycle(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketLifecycle", name, bm.deleteLifecycle(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketLifecycle", tenantID, name, bm.deleteLifecycle(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetCORS(ctx context.Context, tenantID, name string, config *CORSConfig) error {
-	return bm.record("PutBucketCors", name, bm.setCORS(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutBucketCors", tenantID, name, bm.setCORS(ctx, tenantID, name, config))
 }
 
 func (bm *badgerBucketManager) DeleteCORS(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketCors", name, bm.deleteCORS(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketCors", tenantID, name, bm.deleteCORS(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetWebsite(ctx context.Context, tenantID, name string, config *WebsiteConfig) error {
-	return bm.record("PutBucketWebsite", name, bm.setWebsite(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutBucketWebsite", tenantID, name, bm.setWebsite(ctx, tenantID, name, config))
 }
 
 func (bm *badgerBucketManager) DeleteWebsite(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketWebsite", name, bm.deleteWebsite(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketWebsite", tenantID, name, bm.deleteWebsite(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetQuota(ctx context.Context, tenantID, name string, quota *metadata.BucketQuota) error {
-	return bm.record("PutBucketQuota", name, bm.setQuota(ctx, tenantID, name, quota))
+	return bm.record(ctx, "PutBucketQuota", tenantID, name, bm.setQuota(ctx, tenantID, name, quota))
 }
 
 func (bm *badgerBucketManager) DeleteQuota(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketQuota", name, bm.deleteQuota(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketQuota", tenantID, name, bm.deleteQuota(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetPublicAccessBlock(ctx context.Context, tenantID, name string, config *PublicAccessBlock) error {
-	return bm.record("PutPublicAccessBlock", name, bm.setPublicAccessBlock(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutPublicAccessBlock", tenantID, name, bm.setPublicAccessBlock(ctx, tenantID, name, config))
 }
 
 func (bm *badgerBucketManager) DeletePublicAccessBlock(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeletePublicAccessBlock", name, bm.deletePublicAccessBlock(ctx, tenantID, name))
+	return bm.record(ctx, "DeletePublicAccessBlock", tenantID, name, bm.deletePublicAccessBlock(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetOwnershipControls(ctx context.Context, tenantID, name string, config *OwnershipControlsConfig) error {
-	return bm.record("PutBucketOwnershipControls", name, bm.setOwnershipControls(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutBucketOwnershipControls", tenantID, name, bm.setOwnershipControls(ctx, tenantID, name, config),
+		map[string]interface{}{"object_ownership": config.ObjectOwnership})
 }
 
 func (bm *badgerBucketManager) DeleteOwnershipControls(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketOwnershipControls", name, bm.deleteOwnershipControls(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketOwnershipControls", tenantID, name, bm.deleteOwnershipControls(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetLogging(ctx context.Context, tenantID, name string, config *LoggingConfig) error {
-	return bm.record("PutBucketLogging", name, bm.setLogging(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutBucketLogging", tenantID, name, bm.setLogging(ctx, tenantID, name, config))
 }
 
 func (bm *badgerBucketManager) DeleteLogging(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketLogging", name, bm.deleteLogging(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketLogging", tenantID, name, bm.deleteLogging(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetEncryption(ctx context.Context, tenantID, name string, config *EncryptionConfig) error {
-	return bm.record("PutBucketEncryption", name, bm.setEncryption(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutBucketEncryption", tenantID, name, bm.setEncryption(ctx, tenantID, name, config))
 }
 
 func (bm *badgerBucketManager) DeleteEncryption(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketEncryption", name, bm.deleteEncryption(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketEncryption", tenantID, name, bm.deleteEncryption(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetNotification(ctx context.Context, tenantID, name string, config *NotificationConfig) error {
-	return bm.record("PutBucketNotificationConfiguration", name, bm.setNotification(ctx, tenantID, name, config))
+	return bm.record(ctx, "PutBucketNotificationConfiguration", tenantID, name, bm.setNotification(ctx, tenantID, name, config))
 }
 
 func (bm *badgerBucketManager) DeleteNotification(ctx context.Context, tenantID, name string) error {
-	return bm.record("DeleteBucketNotification", name, bm.deleteNotification(ctx, tenantID, name))
+	return bm.record(ctx, "DeleteBucketNotification", tenantID, name, bm.deleteNotification(ctx, tenantID, name))
 }
 
 func (bm *badgerBucketManager) SetBucketTags(ctx context.Context, tenantID, name string, tags map[string]string) error {
-	return bm.record("PutBucketTagging", name, bm.setBucketTags(ctx, tenantID, name, tags))
+	operation := "PutBucketTagging"
+	if len(tags) == 0 {
+		operation = "DeleteBucketTagging"
+	}
+	return bm.record(ctx, operation, tenantID, name, bm.setBucketTags(ctx, tenantID, name, tags))
 }
 
 func (bm *badgerBucketManager) SetObjectLockConfig(ctx context.Context, tenantID, name string, config *ObjectLockConfig) error {
@@ -232,11 +312,31 @@ func (bm *badgerBucketManager) SetObjectLockConfig(ctx context.Context, tenantID
 		}
 		bm.recorder.RecordObjectLockOperation("PutObjectLockConfiguration", bucket, err == nil)
 	}
-	return bm.record("PutObjectLockConfiguration", name, err)
+	return bm.record(ctx, "PutObjectLockConfiguration", tenantID, name, err, lockDetails(config))
+}
+
+// lockDetails are what the audit log keeps of an Object Lock configuration.
+func lockDetails(config *ObjectLockConfig) map[string]interface{} {
+	if config == nil {
+		return nil
+	}
+	details := map[string]interface{}{"enabled": config.ObjectLockEnabled}
+	if config.Rule == nil || config.Rule.DefaultRetention == nil {
+		return details
+	}
+	retention := config.Rule.DefaultRetention
+	details["mode"] = retention.Mode
+	if retention.Days != nil {
+		details["days"] = *retention.Days
+	}
+	if retention.Years != nil {
+		details["years"] = *retention.Years
+	}
+	return details
 }
 
 func (bm *badgerBucketManager) SetBucketACL(ctx context.Context, tenantID, name string, aclInterface interface{}) error {
-	return bm.record("PutBucketAcl", name, bm.setBucketACL(ctx, tenantID, name, aclInterface))
+	return bm.record(ctx, "PutBucketAcl", tenantID, name, bm.setBucketACL(ctx, tenantID, name, aclInterface))
 }
 
 // CreateBucket creates a new bucket
@@ -1035,7 +1135,11 @@ func (bm *badgerBucketManager) AdjustBucketSize(ctx context.Context, tenantID, n
 
 // RecalculateMetrics recalculates the object count and total size for a bucket
 func (bm *badgerBucketManager) RecalculateMetrics(ctx context.Context, tenantID, name string) error {
-	return bm.metadataStore.RecalculateBucketStats(ctx, tenantID, name)
+	err := bm.metadataStore.RecalculateBucketStats(ctx, tenantID, name)
+	if err == metadata.ErrBucketNotFound {
+		return ErrBucketNotFound
+	}
+	return err
 }
 
 // IsReady checks if the bucket manager is ready

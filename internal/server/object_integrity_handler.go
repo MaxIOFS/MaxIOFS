@@ -17,15 +17,8 @@ import (
 
 // handleVerifyBucketIntegrity handles POST /buckets/{bucket}/verify-integrity
 func (s *Server) handleVerifyBucketIntegrity(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: only global admins can run integrity verification", http.StatusForbidden)
+	user := s.requireGlobalAdmin(w, r, "Forbidden: only global admins can run integrity verification")
+	if user == nil {
 		return
 	}
 
@@ -143,15 +136,8 @@ func (s *Server) handleGetIntegrityStatus(w http.ResponseWriter, r *http.Request
 // Accepts the frontend's accumulated manual scan result and persists it as
 // a new history entry.
 func (s *Server) handleSaveIntegrityStatus(w http.ResponseWriter, r *http.Request) {
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !isGlobalAdmin {
-		s.writeError(w, "Forbidden: only global admins can save integrity status", http.StatusForbidden)
+	user := s.requireGlobalAdmin(w, r, "Forbidden: only global admins can save integrity status")
+	if user == nil {
 		return
 	}
 

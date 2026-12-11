@@ -7,27 +7,47 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// A protection is taken when the cluster has the nodes it needs, each with the
-// room for its share of the data and a fifth more; the nodes without it are
-// named.
-func TestAProtectionNeedsItsNodesAndTheirRoom(t *testing.T) {
-	node := func(name string, used, total int64) *cluster.Node {
-		return &cluster.Node{ID: name, Name: name, CapacityUsed: used, CapacityTotal: total}
+// A protection is taken when the cluster has the nodes it needs, and room for
+// its data kept that way and a fifth more.
+func TestAProtectionNeedsItsNodesAndRoomForTheData(t *testing.T) {
+	copies := func(factor int) cluster.Protection { return cluster.Protection{Factor: factor} }
+	parity := cluster.Protection{Parity: true}
+	nodes := func(used ...int64) (nodes []*cluster.Node) {
+		for _, u := range used {
+			nodes = append(nodes, &cluster.Node{CapacityUsed: u, CapacityTotal: 1000})
+		}
+		return nodes
 	}
-	roomy := []*cluster.Node{node("a", 100, 1000), node("b", 100, 1000), node("c", 100, 1000)}
 
-	assert.NoError(t, haNodesSuffice(roomy, 3, false))
-	assert.NoError(t, haNodesSuffice(roomy, 1, false))
-	assert.NoError(t, haNodesSuffice(roomy, 0, true), "parity on three nodes")
-	assert.ErrorContains(t, haNodesSuffice(roomy[:2], 3, false), "factor 3 requires 3 healthy node(s), cluster has 2")
-	assert.ErrorContains(t, haNodesSuffice(roomy[:2], 0, true), "parity requires 3 healthy nodes, cluster has 2")
+	assert.ErrorContains(t, haNodesSuffice(nodes(0, 0), 0, copies(1), copies(3)), "factor 3 requires 3 healthy node(s), cluster has 2")
+	assert.ErrorContains(t, haNodesSuffice(nodes(0, 0), 0, copies(1), parity), "parity requires 3 healthy nodes, cluster has 2")
 
-	// 300 bytes held over factor 1: each node needs 300 × 1.2 = 360 free.
-	tight := []*cluster.Node{node("a", 100, 460), node("b", 100, 459), node("c", 100, 1000)}
-	err := haNodesSuffice(tight, 1, false)
-	assert.ErrorContains(t, err, "Insufficient free space on 1 node(s) (b)")
-	assert.ErrorContains(t, err, "at least 360 bytes free")
-	// Parity on three nodes: 300 × 3/2 over 3 nodes is 150, 180 with the headroom.
-	assert.ErrorContains(t, haNodesSuffice([]*cluster.Node{node("a", 100, 250), node("b", 100, 1000), node("c", 100, 1000)}, 0, true),
-		"(a)")
+	for _, tc := range []struct {
+		name     string
+		nodes    []*cluster.Node
+		data     int64
+		from, to cluster.Protection
+		fits     bool
+	}{
+		{"more copies, with room for them", nodes(250, 250, 250), 750, copies(1), copies(3), true},
+		{"three copies of 900 bytes, on disks of 1000", nodes(300, 300, 300), 900, copies(1), copies(3), false},
+		{"fewer copies free room, however full the disks are", nodes(950, 950, 950), 950, copies(3), copies(2), true},
+		{"and parity, instead of three copies", nodes(950, 950, 950), 950, copies(3), parity, true},
+		{"two copies instead of parity", nodes(600, 600, 600), 1200, parity, copies(2), true},
+		{"not with the disks this full", nodes(900, 900, 900), 1800, parity, copies(2), false},
+		{"a new node takes most of it", nodes(700, 0), 700, copies(1), copies(2), true},
+		{"or cannot", nodes(700, 600), 700, copies(1), copies(2), false},
+		{"disks full of something else hold little data", nodes(900, 900, 900), 10, copies(1), copies(3), true},
+		{"parity, where two copies do not fit", nodes(0, 0, 0), 1300, copies(1), parity, true},
+		{"nor two copies instead of parity, on disks with other data", nodes(700, 700, 700), 1050, parity, copies(2), false},
+		{"no data", nodes(1000, 1000), 0, copies(1), copies(2), true},
+		{"disks not known yet", []*cluster.Node{{}, {}}, 700, copies(1), copies(2), true},
+	} {
+		err := haNodesSuffice(tc.nodes, tc.data, tc.from, tc.to)
+		if tc.fits {
+			assert.NoError(t, err, tc.name)
+		} else {
+			assert.ErrorContains(t, err, "Insufficient free space", tc.name)
+		}
+	}
 }

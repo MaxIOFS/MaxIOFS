@@ -1,33 +1,28 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 
-	"github.com/gorilla/mux"
-	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bucket"
 )
 
-// auditBucketSetting records a change user made to a setting of a bucket.
-func (s *Server) auditBucketSetting(r *http.Request, user *auth.User, tenantID, bucketName, eventType, action string, details map[string]interface{}) {
-	s.logAuditEvent(r.Context(), &audit.AuditEvent{
-		EventType:    eventType,
-		Action:       action,
-		Status:       audit.StatusSuccess,
-		UserID:       user.ID,
-		Username:     user.Username,
-		TenantID:     tenantID,
-		ResourceType: audit.ResourceTypeBucket,
-		ResourceID:   bucketName,
-		ResourceName: bucketName,
-		IPAddress:    getClientIP(r, s.proxyTrust()),
-		UserAgent:    r.UserAgent(),
-		Details:      details,
-	})
+// deleteBucketSetting removes, with remove, a setting of the bucket a request
+// names.
+func (s *Server) deleteBucketSetting(w http.ResponseWriter, r *http.Request, action, denied string, remove func(ctx context.Context, tenantID, name string) error) {
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, action, denied)
+	if !ok {
+		return
+	}
+	if err := remove(r.Context(), tenantID, bucketName); err != nil {
+		s.writeRefusal(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // defaultRetentionRequest is a default retention the console sets.
@@ -48,17 +43,10 @@ func (req *defaultRetentionRequest) days() int {
 // handlePutObjectLockConfiguration sets the default retention of a bucket
 // with Object Lock on. The console keeps its mode, and only lengthens it.
 func (s *Server) handlePutObjectLockConfiguration(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	user, exists := auth.GetUserFromContext(r.Context())
-	if !exists {
-		s.writeError(w, "User not found in context", http.StatusUnauthorized)
+	bucketName, tenantID, _, ok := s.consoleBucket(w, r, auth.ActionPutBucketObjectLockConfiguration, "You do not have permission to configure this bucket")
+	if !ok {
 		return
 	}
-	if !s.requireConsoleBucketS3Action(w, r, bucketName, auth.ActionPutBucketObjectLockConfiguration,
-		"You do not have permission to configure this bucket") {
-		return
-	}
-	tenantID := consoleBucketTenant(r, user)
 
 	var req defaultRetentionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -82,12 +70,10 @@ func (s *Server) handlePutObjectLockConfiguration(w http.ResponseWriter, r *http
 		s.writeRefusal(w, err)
 		return
 	}
-	if err := s.bucketManager.UpdateBucket(r.Context(), tenantID, bucketName, info); err != nil {
+	if err := s.bucketManager.SetObjectLockConfig(r.Context(), tenantID, bucketName, info.ObjectLock); err != nil {
 		s.writeError(w, "Failed to update Object Lock configuration: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.auditBucketSetting(r, user, tenantID, bucketName, "bucket_object_lock_configured", audit.ActionUpdate,
-		map[string]interface{}{"mode": req.Mode, "days": req.Days, "years": req.Years})
 	s.writeJSON(w, map[string]interface{}{
 		"success": true,
 		"message": "Object Lock configuration updated successfully",

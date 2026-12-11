@@ -151,9 +151,8 @@ func (h *Handler) DeleteBucketPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Delete the policy by setting it to nil
 	tenantID := h.resolveBucketTenantID(r, bucketName)
-	if err := h.bucketManager.SetBucketPolicy(r.Context(), tenantID, bucketName, nil); err != nil {
+	if err := h.bucketManager.DeleteBucketPolicy(r.Context(), tenantID, bucketName); err != nil {
 		if err == bucket.ErrBucketNotFound {
 			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
 			return
@@ -254,9 +253,8 @@ func (h *Handler) DeleteBucketLifecycle(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Delete the lifecycle configuration by setting it to nil
 	tenantID := h.resolveBucketTenantID(r, bucketName)
-	if err := h.bucketManager.SetLifecycle(r.Context(), tenantID, bucketName, nil); err != nil {
+	if err := h.bucketManager.DeleteLifecycle(r.Context(), tenantID, bucketName); err != nil {
 		if err == bucket.ErrBucketNotFound {
 			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
 			return
@@ -350,9 +348,8 @@ func (h *Handler) DeleteBucketCORS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Delete the CORS configuration by setting it to nil
 	tenantID := h.resolveBucketTenantID(r, bucketName)
-	if err := h.bucketManager.SetCORS(r.Context(), tenantID, bucketName, nil); err != nil {
+	if err := h.bucketManager.DeleteCORS(r.Context(), tenantID, bucketName); err != nil {
 		if err == bucket.ErrBucketNotFound {
 			h.writeError(w, "NoSuchBucket", "The specified bucket does not exist", bucketName, r)
 			return

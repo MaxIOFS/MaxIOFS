@@ -15,20 +15,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// storedInventories keeps the inventory configurations stored.
-type storedInventories struct{ configs []*inventory.InventoryConfig }
+// storedInventories keeps the inventory configurations stored, unless it
+// refuses them.
+type storedInventories struct {
+	configs []*inventory.InventoryConfig
+	refusal error
+}
 
-func (s *storedInventories) GetConfigByID(ctx context.Context, id, tenantID string) (*inventory.InventoryConfig, error) {
+func (s *storedInventories) GetConfigByID(ctx context.Context, bucketName, tenantID, id string) (*inventory.InventoryConfig, error) {
 	return nil, sql.ErrNoRows
 }
 func (s *storedInventories) ListConfigsByBucket(ctx context.Context, bucketName, tenantID string) ([]*inventory.InventoryConfig, error) {
 	return s.configs, nil
 }
 func (s *storedInventories) UpsertConfigByID(ctx context.Context, config *inventory.InventoryConfig) error {
-	s.configs = append(s.configs, config)
-	return nil
+	if s.refusal == nil {
+		s.configs = append(s.configs, config)
+	}
+	return s.refusal
 }
-func (s *storedInventories) DeleteConfigByID(ctx context.Context, id, tenantID string) error {
+func (s *storedInventories) DeleteConfigByID(ctx context.Context, bucketName, tenantID, id string) error {
 	return nil
 }
 

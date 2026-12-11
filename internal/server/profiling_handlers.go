@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/metrics"
 	"github.com/sirupsen/logrus"
 )
@@ -74,16 +73,7 @@ type PerformanceHistoryResponse struct {
 // HandleGetProfilingStats returns real-time system statistics
 // GET /api/console/profiling/stats
 func (s *Server) HandleGetProfilingStats(w http.ResponseWriter, r *http.Request) {
-	// Check if user is global admin
-	user, ok := r.Context().Value("user").(*auth.User)
-	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !isGlobalAdmin {
-		http.Error(w, "Forbidden: Only global administrators can access profiling", http.StatusForbidden)
+	if s.requireGlobalAdmin(w, r, "Forbidden: Only global administrators can access profiling") == nil {
 		return
 	}
 
@@ -122,157 +112,94 @@ func (s *Server) HandleGetProfilingStats(w http.ResponseWriter, r *http.Request)
 		},
 	}
 
+	writePlainJSON(w, stats)
+}
+
+// writePlainJSON answers with v alone, out of the envelope of the console's
+// other answers.
+func writePlainJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(stats); err != nil {
-		logrus.WithError(err).Error("Failed to encode profiling stats")
-		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
-		return
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		logrus.WithError(err).Error("Failed to encode response")
 	}
+}
+
+// performanceCollector is the collector of the latencies and the throughput,
+// for a global administrator; nil once the request has been refused.
+func (s *Server) performanceCollector(w http.ResponseWriter, r *http.Request) *metrics.PerformanceCollector {
+	if s.requireGlobalAdmin(w, r, "Access denied: global admin required") == nil {
+		return nil
+	}
+	collector := metrics.GetGlobalPerformanceCollector()
+	if collector == nil {
+		http.Error(w, "Performance collector not initialized", http.StatusServiceUnavailable)
+	}
+	return collector
 }
 
 // HandleGetPerformanceLatencies returns latency statistics for all operations
 // GET /api/console/metrics/performance/latencies
 func (s *Server) HandleGetPerformanceLatencies(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
-		return
-	}
-	collector := metrics.GetGlobalPerformanceCollector()
+	collector := s.performanceCollector(w, r)
 	if collector == nil {
-		http.Error(w, "Performance collector not initialized", http.StatusServiceUnavailable)
 		return
 	}
-
-	// Get latency stats for all operations
-	allStats := collector.GetAllLatencyStats()
-
-	// Convert map keys from OperationType to string for JSON
 	latencies := make(map[string]*metrics.LatencyStats)
-	for op, stats := range allStats {
+	for op, stats := range collector.GetAllLatencyStats() {
 		latencies[string(op)] = stats
 	}
-
-	response := LatenciesResponse{
-		Timestamp: time.Now(),
-		Latencies: latencies,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		logrus.WithError(err).Error("Failed to encode latencies response")
-		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
-		return
-	}
+	writePlainJSON(w, LatenciesResponse{Timestamp: time.Now(), Latencies: latencies})
 }
 
 // HandleGetPerformanceThroughput returns current throughput statistics
 // GET /api/console/metrics/performance/throughput
 func (s *Server) HandleGetPerformanceThroughput(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
-		return
-	}
-	collector := metrics.GetGlobalPerformanceCollector()
+	collector := s.performanceCollector(w, r)
 	if collector == nil {
-		http.Error(w, "Performance collector not initialized", http.StatusServiceUnavailable)
 		return
 	}
-
-	// Get current throughput
-	throughput := collector.GetCurrentThroughput()
-
-	response := ThroughputResponse{
-		Current: throughput,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		logrus.WithError(err).Error("Failed to encode throughput response")
-		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
-		return
-	}
+	writePlainJSON(w, ThroughputResponse{Current: collector.GetCurrentThroughput()})
 }
 
 // HandleGetPerformanceHistory returns historical latency data for a specific operation
 // GET /api/console/metrics/performance/history?operation=PutObject&limit=100
 func (s *Server) HandleGetPerformanceHistory(w http.ResponseWriter, r *http.Request) {
-	if currentUser := s.getAuthUser(r); currentUser == nil || !s.isGlobalAdmin(currentUser) {
-		s.writeError(w, "Access denied: global admin required", http.StatusForbidden)
-		return
-	}
-	collector := metrics.GetGlobalPerformanceCollector()
+	collector := s.performanceCollector(w, r)
 	if collector == nil {
-		http.Error(w, "Performance collector not initialized", http.StatusServiceUnavailable)
 		return
 	}
-
-	// Get query parameters
-	operationStr := r.URL.Query().Get("operation")
-	limitStr := r.URL.Query().Get("limit")
-
-	if operationStr == "" {
+	operation := r.URL.Query().Get("operation")
+	if operation == "" {
 		http.Error(w, "Missing 'operation' query parameter", http.StatusBadRequest)
 		return
 	}
-
-	// Parse limit (default 100)
-	limit := 100
-	if limitStr != "" {
-		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 1000 {
-			limit = l
-		}
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || limit < 1 || limit > 1000 {
+		limit = 100
 	}
-
-	// Get history for operation
-	operation := metrics.OperationType(operationStr)
-	history := collector.GetLatencyHistory(operation, limit)
-
-	response := PerformanceHistoryResponse{
-		Operation: operationStr,
-		History:   history,
+	writePlainJSON(w, PerformanceHistoryResponse{
+		Operation: operation,
+		History:   collector.GetLatencyHistory(metrics.OperationType(operation), limit),
 		Limit:     limit,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		logrus.WithError(err).Error("Failed to encode history response")
-		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
-		return
-	}
+	})
 }
 
 // HandleResetPerformanceMetrics resets all performance metrics
 // POST /api/console/metrics/performance/reset
 func (s *Server) HandleResetPerformanceMetrics(w http.ResponseWriter, r *http.Request) {
-	// Check if user is global admin
-	user, ok := r.Context().Value("user").(*auth.User)
-	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
-	if !isGlobalAdmin {
-		http.Error(w, "Forbidden: Only global administrators can reset metrics", http.StatusForbidden)
-		return
-	}
-
-	collector := metrics.GetGlobalPerformanceCollector()
+	collector := s.performanceCollector(w, r)
 	if collector == nil {
-		http.Error(w, "Performance collector not initialized", http.StatusServiceUnavailable)
 		return
 	}
-
-	// Reset all metrics
 	collector.Reset()
+	user := s.getAuthUser(r)
 
 	logrus.WithFields(logrus.Fields{
 		"user_id":  user.ID,
 		"username": user.Username,
 	}).Info("Performance metrics reset")
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
+	writePlainJSON(w, map[string]string{
 		"message": "Performance metrics reset successfully",
 	})
 }
