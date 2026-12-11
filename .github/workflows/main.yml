@@ -80,7 +80,7 @@ jobs:
         if: steps.check_skip.outputs.skip_build != 'true'
         uses: actions/setup-go@v6
         with:
-          go-version: '1.27'
+          go-version-file: go.mod
 
       - name: Set up Node.js
         if: steps.check_skip.outputs.skip_build != 'true'
