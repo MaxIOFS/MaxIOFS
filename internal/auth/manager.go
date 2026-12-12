@@ -76,7 +76,6 @@ type Manager interface {
 	UpdateUser(ctx context.Context, user *User) error
 	FindUserByExternalID(ctx context.Context, externalID, authProvider string) (*User, error)
 	UpdateUserPreferences(ctx context.Context, userID, themePreference, languagePreference string) error
-	SetMustChangePassword(ctx context.Context, userID string, must bool) error
 	DeleteUser(ctx context.Context, userID string) error
 	GetUser(ctx context.Context, accessKey string) (*User, error)
 	// GetUserByUsername is the user a sign-in names; its ID may be another.
@@ -510,47 +509,51 @@ func (am *authManager) ValidateConsoleCredentials(ctx context.Context, username,
 	if err != nil {
 		return nil, ErrInvalidCredentials
 	}
-
 	if !am.AccountActive(ctx, user) {
 		return nil, ErrInvalidCredentials
 	}
-
-	// Reject external users from password-based login
-	if user.AuthProvider != "" && user.AuthProvider != "local" {
-		if strings.HasPrefix(user.AuthProvider, "oauth:") {
-			return nil, fmt.Errorf("this account uses SSO. Please use the SSO login button")
-		}
-		// LDAP users will be authenticated via the IDP manager, not here
-		// But if they somehow reach here, reject them
-		if strings.HasPrefix(user.AuthProvider, "ldap:") {
-			return nil, ErrInvalidCredentials
-		}
+	if err := externalSignInRefusal(user); err != nil {
+		return nil, err
 	}
-
-	// Try bcrypt verification first
-	if !VerifyPassword(password, user.Password) {
-		// If bcrypt fails, try legacy SHA256 hash (for migration)
-		sha256Hash := hashPasswordSHA256(password)
-		if user.Password != sha256Hash {
-			return nil, ErrInvalidCredentials
-		}
-
-		// Password is still SHA256 - migrate to bcrypt
-		newHash, hashErr := HashPassword(password)
-		if hashErr != nil {
-			logrus.WithError(hashErr).Error("Failed to migrate password to bcrypt")
-		} else {
-			// Update user's password to bcrypt hash
-			updateErr := am.store.UpdateUserPassword(user.ID, newHash)
-			if updateErr != nil {
-				logrus.WithError(updateErr).Error("Failed to update password hash in database")
-			} else {
-				logrus.WithField("user_id", user.ID).Info("Successfully migrated user password to bcrypt")
-			}
-		}
+	if !am.passwordMatches(user, password) {
+		return nil, ErrInvalidCredentials
 	}
-
 	return user, nil
+}
+
+// externalSignInRefusal refuses a password to an account of an identity
+// provider: an SSO account is told to use its button; an LDAP one, which the
+// IDP manager signs in, gets nothing more.
+func externalSignInRefusal(user *User) error {
+	switch {
+	case strings.HasPrefix(user.AuthProvider, "oauth:"):
+		return fmt.Errorf("this account uses SSO. Please use the SSO login button")
+	case strings.HasPrefix(user.AuthProvider, "ldap:"):
+		return ErrInvalidCredentials
+	}
+	return nil
+}
+
+// passwordMatches reports whether password is user's. A password still
+// stored as a legacy SHA256 hash is moved to bcrypt once it matches.
+func (am *authManager) passwordMatches(user *User, password string) bool {
+	if VerifyPassword(password, user.Password) {
+		return true
+	}
+	if user.Password != hashPasswordSHA256(password) {
+		return false
+	}
+	newHash, err := HashPassword(password)
+	if err != nil {
+		logrus.WithError(err).Error("Failed to migrate password to bcrypt")
+		return true
+	}
+	if err := am.store.UpdateUserPassword(user.ID, newHash); err != nil {
+		logrus.WithError(err).Error("Failed to update password hash in database")
+		return true
+	}
+	logrus.WithField("user_id", user.ID).Info("Successfully migrated user password to bcrypt")
+	return true
 }
 
 // hashPasswordSHA256 creates a SHA256 hash (legacy - for migration only).
@@ -1159,14 +1162,6 @@ func (am *authManager) UpdateUserPreferences(ctx context.Context, userID, themeP
 		},
 	})
 
-	am.usersChanged()
-	return nil
-}
-
-func (am *authManager) SetMustChangePassword(ctx context.Context, userID string, must bool) error {
-	if err := am.store.SetMustChangePassword(userID, must); err != nil {
-		return err
-	}
 	am.usersChanged()
 	return nil
 }

@@ -336,7 +336,20 @@ func lifecycleFilterFromXML(x *LifecycleRuleXML) (LifecycleFilter, error) {
 	if x.Prefix != nil {
 		return filter, refuse(lifecycleMalformed, "A rule has a Prefix or a Filter, not both")
 	}
-	filter.Form = FilterFormFilter
+	filter, tags, err := filterCondition(f)
+	if err != nil {
+		return filter, err
+	}
+	if filter.Tags, err = filterTags(tags); err != nil {
+		return filter, err
+	}
+	return filter, checkFilterSizes(filter.ObjectSizeGreaterThan, filter.ObjectSizeLessThan)
+}
+
+// filterCondition is the one condition of a Filter, or those its And
+// combines, and the tags it names.
+func filterCondition(f *LifecycleFilterXML) (LifecycleFilter, []LifecycleTagXML, error) {
+	filter := LifecycleFilter{Form: FilterFormFilter}
 	set := 0
 	for _, given := range []bool{f.Prefix != nil, f.Tag != nil, f.ObjectSizeGreaterThan != nil, f.ObjectSizeLessThan != nil, f.And != nil} {
 		if given {
@@ -344,7 +357,7 @@ func lifecycleFilterFromXML(x *LifecycleRuleXML) (LifecycleFilter, error) {
 		}
 	}
 	if set > 1 {
-		return filter, refuse(lifecycleMalformed, "A Filter has one condition; several are combined with And")
+		return filter, nil, refuse(lifecycleMalformed, "A Filter has one condition; several are combined with And")
 	}
 	var tags []LifecycleTagXML
 	switch {
@@ -361,27 +374,37 @@ func lifecycleFilterFromXML(x *LifecycleRuleXML) (LifecycleFilter, error) {
 		tags = f.And.Tags
 		filter.ObjectSizeGreaterThan, filter.ObjectSizeLessThan = f.And.ObjectSizeGreaterThan, f.And.ObjectSizeLessThan
 	}
+	return filter, tags, nil
+}
+
+// filterTags are the tags of a filter, each with a key of its own.
+func filterTags(tags []LifecycleTagXML) ([]Tag, error) {
+	var out []Tag
 	keys := make(map[string]bool, len(tags))
 	for _, tag := range tags {
 		if tag.Key == "" {
-			return filter, refuse(lifecycleInvalid, "A tag of a filter has a key")
+			return out, refuse(lifecycleInvalid, "A tag of a filter has a key")
 		}
 		if keys[tag.Key] {
-			return filter, refuse(lifecycleInvalid, "Duplicate Tag Keys are not allowed")
+			return out, refuse(lifecycleInvalid, "Duplicate Tag Keys are not allowed")
 		}
 		keys[tag.Key] = true
-		filter.Tags = append(filter.Tags, Tag{Key: tag.Key, Value: tag.Value})
+		out = append(out, Tag{Key: tag.Key, Value: tag.Value})
 	}
-	above, below := filter.ObjectSizeGreaterThan, filter.ObjectSizeLessThan
+	return out, nil
+}
+
+// checkFilterSizes refuses object sizes no object can be between.
+func checkFilterSizes(above, below *int64) error {
 	switch {
 	case above != nil && *above < 0:
-		return filter, refuse(lifecycleInvalid, "'ObjectSizeGreaterThan' must be a nonnegative integer")
+		return refuse(lifecycleInvalid, "'ObjectSizeGreaterThan' must be a nonnegative integer")
 	case below != nil && *below <= 0:
-		return filter, refuse(lifecycleInvalid, "'ObjectSizeLessThan' must be a positive integer")
+		return refuse(lifecycleInvalid, "'ObjectSizeLessThan' must be a positive integer")
 	case above != nil && below != nil && *above >= *below:
-		return filter, refuse(lifecycleInvalid, "'ObjectSizeLessThan' must be greater than 'ObjectSizeGreaterThan'")
+		return refuse(lifecycleInvalid, "'ObjectSizeLessThan' must be greater than 'ObjectSizeGreaterThan'")
 	}
-	return filter, nil
+	return nil
 }
 
 // lifecycleExpirationFromXML reads an expiration; one that removes no delete

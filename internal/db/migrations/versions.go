@@ -382,8 +382,9 @@ func migration1_v010_CoreTables() Migration {
 		Version:     1,
 		Description: "v0.1.0 - Create core tables (tenants, users, access_keys)",
 		Up: func(tx *sql.Tx) error {
-			// Tenants table
-			if _, err := tx.Exec(`
+			return execAll(tx,
+				// Tenants table
+				`
 				CREATE TABLE IF NOT EXISTS tenants (
 					id TEXT PRIMARY KEY,
 					name TEXT UNIQUE NOT NULL,
@@ -399,20 +400,12 @@ func migration1_v010_CoreTables() Migration {
 					created_at INTEGER NOT NULL,
 					updated_at INTEGER NOT NULL
 				)
-			`); err != nil {
-				return err
-			}
-
-			// Tenants indexes
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_tenants_name ON tenants(name)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_tenants_status ON tenants(status)`); err != nil {
-				return err
-			}
-
-			// Users table
-			if _, err := tx.Exec(`
+			`,
+				// Tenants indexes
+				`CREATE INDEX IF NOT EXISTS idx_tenants_name ON tenants(name)`,
+				`CREATE INDEX IF NOT EXISTS idx_tenants_status ON tenants(status)`,
+				// Users table
+				`
 				CREATE TABLE IF NOT EXISTS users (
 					id TEXT PRIMARY KEY,
 					username TEXT UNIQUE NOT NULL,
@@ -428,23 +421,13 @@ func migration1_v010_CoreTables() Migration {
 					updated_at INTEGER NOT NULL,
 					FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE SET NULL
 				)
-			`); err != nil {
-				return err
-			}
-
-			// Users indexes
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_users_status ON users(status)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_users_tenant_id ON users(tenant_id)`); err != nil {
-				return err
-			}
-
-			// Access keys table
-			if _, err := tx.Exec(`
+			`,
+				// Users indexes
+				`CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)`,
+				`CREATE INDEX IF NOT EXISTS idx_users_status ON users(status)`,
+				`CREATE INDEX IF NOT EXISTS idx_users_tenant_id ON users(tenant_id)`,
+				// Access keys table
+				`
 				CREATE TABLE IF NOT EXISTS access_keys (
 					access_key_id TEXT PRIMARY KEY,
 					secret_access_key TEXT NOT NULL,
@@ -454,19 +437,11 @@ func migration1_v010_CoreTables() Migration {
 					last_used INTEGER,
 					FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 				)
-			`); err != nil {
-				return err
-			}
-
-			// Access keys indexes
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_access_keys_user_id ON access_keys(user_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_access_keys_status ON access_keys(status)`); err != nil {
-				return err
-			}
-
-			return nil
+			`,
+				// Access keys indexes
+				`CREATE INDEX IF NOT EXISTS idx_access_keys_user_id ON access_keys(user_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_access_keys_status ON access_keys(status)`,
+			)
 		},
 		Down: func(tx *sql.Tx) error {
 			// Down migrations not supported yet

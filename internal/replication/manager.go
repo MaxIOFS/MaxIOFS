@@ -539,51 +539,8 @@ func (m *Manager) loadPendingItems(ctx context.Context) {
 	// on a previous tick and the claim was kept without releasing).
 	m.resetStaleClaimedItems(ctx)
 
-	query := `
-		SELECT id, rule_id, tenant_id, bucket, object_key, version_id,
-			   action, status, attempts, max_retries, last_error,
-			   scheduled_at, bytes_replicated
-		FROM replication_queue
-		WHERE status = 'pending' OR (status = 'failed' AND attempts < max_retries)
-		ORDER BY scheduled_at ASC
-		LIMIT ?
-	`
-
-	rows, err := m.db.QueryContext(ctx, query, m.config.BatchSize)
-	if err != nil {
-		logrus.WithError(err).Error("Failed to query pending items from database")
-		return
-	}
-
-	var items []*QueueItem
-	for rows.Next() {
-		item := &QueueItem{}
-		err := rows.Scan(
-			&item.ID, &item.RuleID, &item.TenantID, &item.Bucket, &item.ObjectKey,
-			&item.VersionID, &item.Action, &item.Status, &item.Attempts,
-			&item.MaxRetries, &item.LastError, &item.ScheduledAt, &item.BytesReplicated,
-		)
-		if err != nil {
-			logrus.WithError(err).Error("Failed to scan queue item")
-			continue
-		}
-
-		items = append(items, item)
-	}
-
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		logrus.WithError(err).Error("Failed while iterating pending replication items")
-		return
-	}
-
-	if err := rows.Close(); err != nil {
-		logrus.WithError(err).Error("Failed to close pending replication item rows")
-		return
-	}
-
 	itemCount := 0
-	for _, item := range items {
+	for _, item := range m.pendingItems(ctx) {
 		claimed, err := m.claimQueueItem(ctx, item.ID)
 		if err != nil {
 			logrus.WithFields(logrus.Fields{
@@ -608,6 +565,55 @@ func (m *Manager) loadPendingItems(ctx context.Context) {
 	if itemCount > 0 {
 		logrus.WithField("count", itemCount).Debug("Loaded pending replication items")
 	}
+}
+
+// pendingItems are the queue items due, pending or failed with retries
+// left, oldest first and a batch at most. A failure to read them is logged
+// and gives none.
+func (m *Manager) pendingItems(ctx context.Context) []*QueueItem {
+	query := `
+		SELECT id, rule_id, tenant_id, bucket, object_key, version_id,
+			   action, status, attempts, max_retries, last_error,
+			   scheduled_at, bytes_replicated
+		FROM replication_queue
+		WHERE status = 'pending' OR (status = 'failed' AND attempts < max_retries)
+		ORDER BY scheduled_at ASC
+		LIMIT ?
+	`
+
+	rows, err := m.db.QueryContext(ctx, query, m.config.BatchSize)
+	if err != nil {
+		logrus.WithError(err).Error("Failed to query pending items from database")
+		return nil
+	}
+
+	var items []*QueueItem
+	for rows.Next() {
+		item := &QueueItem{}
+		err := rows.Scan(
+			&item.ID, &item.RuleID, &item.TenantID, &item.Bucket, &item.ObjectKey,
+			&item.VersionID, &item.Action, &item.Status, &item.Attempts,
+			&item.MaxRetries, &item.LastError, &item.ScheduledAt, &item.BytesReplicated,
+		)
+		if err != nil {
+			logrus.WithError(err).Error("Failed to scan queue item")
+			continue
+		}
+
+		items = append(items, item)
+	}
+
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		logrus.WithError(err).Error("Failed while iterating pending replication items")
+		return nil
+	}
+
+	if err := rows.Close(); err != nil {
+		logrus.WithError(err).Error("Failed to close pending replication item rows")
+		return nil
+	}
+	return items
 }
 
 func (m *Manager) claimQueueItem(ctx context.Context, itemID int64) (bool, error) {

@@ -1017,55 +1017,47 @@ func (s *AntiEntropyScrubber) applyAction(
 	peerEntry *ChecksumEntry,
 	action reconcileAction,
 ) bool {
+	fields := logrus.Fields{"peer": peer.ID, "bucket": bucketPath, "key": key}
+	var run func() error
+	var failed, done string
 	switch action {
 	case actPushToPeer:
-		if _, err := sendCopy(ctx, client, s.objMgr, peer, localID, bucketPath, key, object.ObjectVersion{Object: *local}, peerEntry); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{
-				"peer": peer.ID, "bucket": bucketPath, "key": key,
-			}).Warn("AntiEntropyScrubber: push failed")
-			return false
+		run = func() error {
+			_, err := sendCopy(ctx, client, s.objMgr, peer, localID, bucketPath, key, object.ObjectVersion{Object: *local}, peerEntry)
+			return err
 		}
-		logrus.WithFields(logrus.Fields{
-			"peer": peer.ID, "bucket": bucketPath, "key": key,
-		}).Info("AntiEntropyScrubber: pushed local copy to peer")
-		return true
-
+		failed, done = "AntiEntropyScrubber: push failed", "AntiEntropyScrubber: pushed local copy to peer"
 	case actPullFromPeer:
 		pull := s.pullObjectFromPeer
-		if peerEntry != nil && len(peerEntry.Locations) > 0 && (peerEntry.Sharded || !slices.Contains(peerEntry.Locations, localID)) {
+		if pullsEntryOnly(peerEntry, localID) {
 			pull = s.pullEntryFromPeer
 		}
-		if err := pull(ctx, client, peer, localID, bucketPath, key); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{
-				"peer": peer.ID, "bucket": bucketPath, "key": key,
-			}).Warn("AntiEntropyScrubber: pull failed")
-			return false
-		}
-		logrus.WithFields(logrus.Fields{
-			"peer": peer.ID, "bucket": bucketPath, "key": key,
-		}).Info("AntiEntropyScrubber: pulled newer copy from peer")
-		return true
-
+		run = func() error { return pull(ctx, client, peer, localID, bucketPath, key) }
+		failed, done = "AntiEntropyScrubber: pull failed", "AntiEntropyScrubber: pulled newer copy from peer"
 	case actDeleteLocal:
-		if _, err := s.objMgr.DeleteObject(ctx, bucketPath, key, false); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{
-				"peer": peer.ID, "bucket": bucketPath, "key": key,
-			}).Warn("AntiEntropyScrubber: local delete failed")
-			return false
+		run = func() error {
+			_, err := s.objMgr.DeleteObject(ctx, bucketPath, key, false)
+			return err
 		}
-		logrus.WithFields(logrus.Fields{
-			"peer": peer.ID, "bucket": bucketPath, "key": key,
-		}).Info("AntiEntropyScrubber: removed a local copy the cluster had deleted")
-		return true
-
+		failed, done = "AntiEntropyScrubber: local delete failed", "AntiEntropyScrubber: removed a local copy the cluster had deleted"
 	default:
 		// actNone — should not occur in practice (all divergence kinds resolve to an action).
-		logrus.WithFields(logrus.Fields{
-			"peer": peer.ID, "bucket": bucketPath, "key": key,
-			"local_etag": local.ETag, "local_mtime": local.LastModified.Unix(),
-		}).Warn("AntiEntropyScrubber: divergence with no reconcile action (programming error)")
+		fields["local_etag"], fields["local_mtime"] = local.ETag, local.LastModified.Unix()
+		logrus.WithFields(fields).Warn("AntiEntropyScrubber: divergence with no reconcile action (programming error)")
 		return false
 	}
+	if err := run(); err != nil {
+		logrus.WithError(err).WithFields(fields).Warn(failed)
+		return false
+	}
+	logrus.WithFields(fields).Info(done)
+	return true
+}
+
+// pullsEntryOnly reports whether a pull takes the peer's entry alone: one
+// that names holders, of data cut in shards or not held here.
+func pullsEntryOnly(peerEntry *ChecksumEntry, localID string) bool {
+	return peerEntry != nil && len(peerEntry.Locations) > 0 && (peerEntry.Sharded || !slices.Contains(peerEntry.Locations, localID))
 }
 
 // fetchPeerChecksums calls POST /api/internal/cluster/ha/checksum-batch on the

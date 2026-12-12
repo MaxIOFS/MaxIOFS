@@ -494,27 +494,6 @@ func (s *SQLiteStore) UpdateUserPassword(userID, passwordHash string) error {
 	return tx.Commit()
 }
 
-// SetMustChangePassword records (or lifts) the obligation to replace the
-// password before the account can be used again.
-func (s *SQLiteStore) SetMustChangePassword(userID string, must bool) error {
-	res, err := s.db.Exec(`
-		UPDATE users
-		SET must_change_password = ?, updated_at = MAX(?, updated_at + 1)
-		WHERE id = ? AND status != 'deleted'
-	`, must, time.Now().Unix(), userID)
-	if err != nil {
-		return fmt.Errorf("failed to set must_change_password: %w", err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return ErrUserNotFound
-	}
-	return nil
-}
-
 // UpdateUserPreferences updates only the theme and language preferences for a user
 func (s *SQLiteStore) UpdateUserPreferences(userID, themePreference, languagePreference string) error {
 	tx, err := s.db.Begin()

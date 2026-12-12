@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -333,13 +334,10 @@ func (s *PebbleStore) ListObjectsDelimited(ctx context.Context, bucket, prefix, 
 	}
 	maxKeys = pageSize(maxKeys)
 
-	var lower []byte
+	lower := objectListPrefix(bucket)
 	if prefix != "" {
 		lower = objectPrefixKey(bucket, prefix)
-	} else {
-		lower = objectListPrefix(bucket)
 	}
-
 	iter, err := s.pebbleIter(lower)
 	if err != nil {
 		return nil, err
@@ -347,134 +345,95 @@ func (s *PebbleStore) ListObjectsDelimited(ctx context.Context, bucket, prefix, 
 	defer iter.Close() //nolint:errcheck
 
 	result := &DelimitedListResult{}
-	seenPrefixes := make(map[string]bool)
 	count := 0 // objects + common prefixes counted together
-
-	// lastItem tracks the last object key or common prefix RETURNED in this
+	// lastItem is the last object key or common prefix returned in this page.
 	var lastItem string
-
-	var valid bool
-	started := marker == ""
-	if marker != "" {
-		if isCommonPrefix(marker, prefix, delimiter) {
-			// The marker is a common prefix returned by a previous page:
-			// resume after the entire prefix group.
-			skipTarget := prefixEnd(objectPrefixKey(bucket, marker))
-			if skipTarget != nil {
-				valid = iter.SeekGE(skipTarget)
-			}
-			started = true
-		} else {
-			valid = iter.SeekGE(objectKey(bucket, marker))
+	full := func() bool {
+		if count < maxKeys {
+			return false
 		}
-	} else {
-		valid = iter.First()
+		result.IsTruncated = true
+		result.NextMarker = lastItem
+		return true
 	}
 
-	for ; valid; valid = iter.Next() {
+	valid, started := seekMarker(iter, bucket, prefix, delimiter, marker)
+	for valid {
 		objKeyStr := extractObjectKeyFromKey(string(iter.Key()))
-
 		if !started {
-			if objKeyStr == marker {
-				started = true
-				continue
-			}
 			started = true
-		}
-
-		// Check if this key forms a common prefix (is inside a "folder")
-		if delimiter != "" && len(objKeyStr) > len(prefix) {
-			remaining := objKeyStr[len(prefix):]
-			delimIdx := strings.Index(remaining, delimiter)
-			if delimIdx >= 0 {
-				// Found delimiter — this is inside a folder.
-				commonPrefix := prefix + remaining[:delimIdx+len(delimiter)]
-				if !seenPrefixes[commonPrefix] {
-					if count >= maxKeys {
-						result.IsTruncated = true
-						result.NextMarker = lastItem
-						break
-					}
-					seenPrefixes[commonPrefix] = true
-					result.CommonPrefixes = append(result.CommonPrefixes, commonPrefix)
-					lastItem = commonPrefix
-					count++
-				}
-				// Skip past all keys under this common prefix using SeekGE.
-				// Build the key that comes immediately after all keys with this prefix.
-				skipTo := objectPrefixKey(bucket, commonPrefix)
-				skipTarget := prefixEnd(skipTo)
-				if skipTarget != nil {
-					valid = iter.SeekGE(skipTarget)
-					if !valid {
-						break
-					}
-					// iter.Next() will be called by the loop, but SeekGE already
-					// positioned us at the right key, so re-process this key.
-					goto processKey
-				}
+			if objKeyStr == marker {
+				valid = iter.Next()
 				continue
 			}
 		}
 
-	processKey:
-		// Re-extract key after potential SeekGE
-		objKeyStr = extractObjectKeyFromKey(string(iter.Key()))
-
-		// Re-check delimiter after SeekGE repositioned us
-		if delimiter != "" && len(objKeyStr) > len(prefix) {
-			remaining := objKeyStr[len(prefix):]
-			delimIdx := strings.Index(remaining, delimiter)
-			if delimIdx >= 0 {
-				commonPrefix := prefix + remaining[:delimIdx+len(delimiter)]
-				if !seenPrefixes[commonPrefix] {
-					if count >= maxKeys {
-						result.IsTruncated = true
-						result.NextMarker = lastItem
-						break
-					}
-					seenPrefixes[commonPrefix] = true
-					result.CommonPrefixes = append(result.CommonPrefixes, commonPrefix)
-					lastItem = commonPrefix
-					count++
-				}
-				skipTo := objectPrefixKey(bucket, commonPrefix)
-				skipTarget := prefixEnd(skipTo)
-				if skipTarget != nil {
-					valid = iter.SeekGE(skipTarget)
-					if !valid {
-						break
-					}
-					goto processKey
-				}
-				continue
+		// A key inside a "folder" counts as its common prefix; the keys under
+		// it are skipped with SeekGE, so the prefix comes once.
+		if commonPrefix, ok := commonPrefixOf(objKeyStr, prefix, delimiter); ok {
+			if full() {
+				break
 			}
-		}
-
-		if count >= maxKeys {
-			result.IsTruncated = true
-			result.NextMarker = lastItem
-			break
-		}
-
-		val := iter.Value()
-		valCopy := make([]byte, len(val))
-		copy(valCopy, val)
-
-		var obj ObjectMetadata
-		if err := json.Unmarshal(valCopy, &obj); err != nil {
-			s.logger.WithError(err).Warn("Failed to unmarshal object metadata")
+			result.CommonPrefixes = append(result.CommonPrefixes, commonPrefix)
+			lastItem = commonPrefix
+			count++
+			if skipTarget := prefixEnd(objectPrefixKey(bucket, commonPrefix)); skipTarget != nil {
+				valid = iter.SeekGE(skipTarget)
+			} else {
+				valid = iter.Next()
+			}
 			continue
 		}
-		result.Objects = append(result.Objects, &obj)
-		lastItem = objKeyStr
-		count++
+
+		if full() {
+			break
+		}
+		var obj ObjectMetadata
+		if err := json.Unmarshal(iter.Value(), &obj); err != nil {
+			s.logger.WithError(err).Warn("Failed to unmarshal object metadata")
+		} else {
+			result.Objects = append(result.Objects, &obj)
+			lastItem = objKeyStr
+			count++
+		}
+		valid = iter.Next()
 	}
 
 	if err := iter.Error(); err != nil {
 		return nil, fmt.Errorf("failed during delimited object list: %w", err)
 	}
 	return result, nil
+}
+
+// seekMarker places iter on the first key a page after marker can list, and
+// reports whether there is one and whether the marker is passed already.
+func seekMarker(iter *pebble.Iterator, bucket, prefix, delimiter, marker string) (valid, started bool) {
+	switch {
+	case marker == "":
+		return iter.First(), true
+	case isCommonPrefix(marker, prefix, delimiter):
+		// The marker is a common prefix returned by a previous page:
+		// resume after the entire prefix group.
+		if skipTarget := prefixEnd(objectPrefixKey(bucket, marker)); skipTarget != nil {
+			return iter.SeekGE(skipTarget), true
+		}
+		return false, true
+	}
+	return iter.SeekGE(objectKey(bucket, marker)), false
+}
+
+// commonPrefixOf is the common prefix key rolls up to: prefix and the rest
+// of key up to and with the first delimiter.
+func commonPrefixOf(key, prefix, delimiter string) (string, bool) {
+	if delimiter == "" || len(key) <= len(prefix) {
+		return "", false
+	}
+	rest := key[len(prefix):]
+	i := strings.Index(rest, delimiter)
+	if i < 0 {
+		return "", false
+	}
+	return prefix + rest[:i+len(delimiter)], true
 }
 
 // ObjectExists checks if an object exists in the store.
@@ -518,60 +477,8 @@ func (s *PebbleStore) PutObjectVersion(ctx context.Context, obj *ObjectMetadata,
 	defer batch.Close() //nolint:errcheck
 
 	if version.IsLatest {
-		if currentData, err := s.pebbleGet(objectKey(obj.Bucket, obj.Key)); err == nil {
-			var current ObjectMetadata
-			if err := json.Unmarshal(currentData, &current); err == nil {
-				if err := replaceCurrent(batch, obj.Bucket, obj.Key, version.VersionID, &current); err != nil {
-					return err
-				}
-			}
-		} else if err != pebble.ErrNotFound {
-			return fmt.Errorf("failed to get the current object: %w", err)
-		}
-		// Read existing versions and mark them as not-latest
-		prefix := []byte(fmt.Sprintf("version:%s:%s:", obj.Bucket, obj.Key))
-		iter, err := s.pebbleIter(prefix)
-		if err != nil {
+		if err := s.demoteCurrent(batch, obj.Bucket, obj.Key, version.VersionID); err != nil {
 			return err
-		}
-
-		type versionUpdate struct {
-			key  []byte
-			data []byte
-		}
-		var updates []versionUpdate
-
-		for iter.First(); iter.Valid(); iter.Next() {
-			// Version entries are stored as ObjectMetadata (may be legacy ObjectVersion
-			// for older data — both formats share is_latest so unmarshal works for both).
-			var existing ObjectMetadata
-			if err := json.Unmarshal(iter.Value(), &existing); err != nil {
-				continue
-			}
-			if existing.Key != obj.Key {
-				continue
-			}
-			if existing.IsLatest {
-				existing.IsLatest = false
-				updatedData, err := json.Marshal(&existing)
-				if err != nil {
-					continue
-				}
-				keyCopy := make([]byte, len(iter.Key()))
-				copy(keyCopy, iter.Key())
-				updates = append(updates, versionUpdate{key: keyCopy, data: updatedData})
-			}
-		}
-		iterErr := iter.Error()
-		_ = iter.Close()
-		if iterErr != nil {
-			return fmt.Errorf("failed iterating versions: %w", iterErr)
-		}
-
-		for _, u := range updates {
-			if err := batch.Set(u.key, u.data, nil); err != nil {
-				s.logger.WithError(err).Warn("Failed to update existing version in batch")
-			}
 		}
 	}
 
@@ -595,6 +502,66 @@ func (s *PebbleStore) PutObjectVersion(ctx context.Context, obj *ObjectMetadata,
 	}
 
 	return s.commitNoSync(batch)
+}
+
+// demoteCurrent readies, in batch, the write of version versionID of key as
+// its latest: the current entry gives way and no version stays the latest.
+func (s *PebbleStore) demoteCurrent(batch *pebble.Batch, bucket, key, versionID string) error {
+	if currentData, err := s.pebbleGet(objectKey(bucket, key)); err == nil {
+		var current ObjectMetadata
+		if err := json.Unmarshal(currentData, &current); err == nil {
+			if err := replaceCurrent(batch, bucket, key, versionID, &current); err != nil {
+				return err
+			}
+		}
+	} else if err != pebble.ErrNotFound {
+		return fmt.Errorf("failed to get the current object: %w", err)
+	}
+	updates, err := s.latestVersionsOff(bucket, key)
+	if err != nil {
+		return err
+	}
+	for _, u := range updates {
+		if err := batch.Set(u.key, u.data, nil); err != nil {
+			s.logger.WithError(err).Warn("Failed to update existing version in batch")
+		}
+	}
+	return nil
+}
+
+type versionUpdate struct {
+	key  []byte
+	data []byte
+}
+
+// latestVersionsOff are the versions of key marked latest, rewritten not to
+// be.
+func (s *PebbleStore) latestVersionsOff(bucket, key string) ([]versionUpdate, error) {
+	iter, err := s.pebbleIter([]byte(fmt.Sprintf("version:%s:%s:", bucket, key)))
+	if err != nil {
+		return nil, err
+	}
+	var updates []versionUpdate
+	for iter.First(); iter.Valid(); iter.Next() {
+		// Version entries are stored as ObjectMetadata (may be legacy ObjectVersion
+		// for older data — both formats share is_latest so unmarshal works for both).
+		var existing ObjectMetadata
+		if err := json.Unmarshal(iter.Value(), &existing); err != nil || existing.Key != key || !existing.IsLatest {
+			continue
+		}
+		existing.IsLatest = false
+		updatedData, err := json.Marshal(&existing)
+		if err != nil {
+			continue
+		}
+		updates = append(updates, versionUpdate{key: slices.Clone(iter.Key()), data: updatedData})
+	}
+	iterErr := iter.Error()
+	_ = iter.Close()
+	if iterErr != nil {
+		return nil, fmt.Errorf("failed iterating versions: %w", iterErr)
+	}
+	return updates, nil
 }
 
 // GetObjectVersions retrieves all versions of an object sorted newest-first.
@@ -852,67 +819,34 @@ func behindNullObjects(versions []*ObjectVersion) {
 // has COMPLIANCE-mode retention that has not yet expired, or has a legal hold applied.
 func (s *PebbleStore) HasActiveComplianceRetention(ctx context.Context, bucket string) (bool, error) {
 	now := time.Now()
+	// Versions are stored under "version:{bucket}:..." and the current entries
+	// of unversioned objects under "obj:{bucket}:...", both as ObjectMetadata.
+	found, err := s.anyLocked(fmt.Sprintf("version:%s:", bucket), "versions", now)
+	if err != nil || found {
+		return found, err
+	}
+	return s.anyLocked(fmt.Sprintf("obj:%s:", bucket), "objects", now)
+}
 
-	// Check versioned objects (stored under "version:{bucket}:..." keys, full ObjectMetadata JSON)
-	versionPrefix := []byte(fmt.Sprintf("version:%s:", bucket))
-	vIter, err := s.pebbleIter(versionPrefix)
+// anyLocked reports whether an entry under prefix is under legal hold or
+// under compliance retention at now.
+func (s *PebbleStore) anyLocked(prefix, what string, now time.Time) (bool, error) {
+	iter, err := s.pebbleIter([]byte(prefix))
 	if err != nil {
 		return false, err
 	}
 	found := false
-	for vIter.First(); vIter.Valid(); vIter.Next() {
-		val := vIter.Value()
-		valCopy := make([]byte, len(val))
-		copy(valCopy, val)
+	for iter.First(); iter.Valid() && !found; iter.Next() {
 		var obj ObjectMetadata
-		if jsonErr := json.Unmarshal(valCopy, &obj); jsonErr != nil {
+		if json.Unmarshal(iter.Value(), &obj) != nil {
 			continue
 		}
-		if obj.LegalHold {
-			found = true
-			break
-		}
-		if obj.Retention != nil && obj.Retention.Mode == "COMPLIANCE" && obj.Retention.RetainUntilDate.After(now) {
-			found = true
-			break
-		}
+		found = obj.LegalHold || (obj.Retention != nil && obj.Retention.Mode == "COMPLIANCE" && obj.Retention.RetainUntilDate.After(now))
 	}
-	vIterErr := vIter.Error()
-	_ = vIter.Close()
-	if vIterErr != nil {
-		return false, fmt.Errorf("failed iterating versions: %w", vIterErr)
-	}
-	if found {
-		return true, nil
-	}
-
-	// Check current-version (non-versioned) objects (stored under "obj:{bucket}:..." keys)
-	objectPrefix := []byte(fmt.Sprintf("obj:%s:", bucket))
-	oIter, err := s.pebbleIter(objectPrefix)
-	if err != nil {
-		return false, err
-	}
-	for oIter.First(); oIter.Valid(); oIter.Next() {
-		val := oIter.Value()
-		valCopy := make([]byte, len(val))
-		copy(valCopy, val)
-		var obj ObjectMetadata
-		if jsonErr := json.Unmarshal(valCopy, &obj); jsonErr != nil {
-			continue
-		}
-		if obj.LegalHold {
-			found = true
-			break
-		}
-		if obj.Retention != nil && obj.Retention.Mode == "COMPLIANCE" && obj.Retention.RetainUntilDate.After(now) {
-			found = true
-			break
-		}
-	}
-	oIterErr := oIter.Error()
-	_ = oIter.Close()
-	if oIterErr != nil {
-		return false, fmt.Errorf("failed iterating objects: %w", oIterErr)
+	iterErr := iter.Error()
+	_ = iter.Close()
+	if iterErr != nil {
+		return false, fmt.Errorf("failed iterating %s: %w", what, iterErr)
 	}
 	return found, nil
 }
@@ -934,21 +868,16 @@ func (s *PebbleStore) DeleteObjectVersion(ctx context.Context, bucket, key, vers
 	}()
 
 	versionKey := objectVersionKey(bucket, key, versionID)
-	objKey := objectKey(bucket, key)
-	mainData, mainErr := s.pebbleGet(objKey)
-	if mainErr != nil && mainErr != pebble.ErrNotFound {
-		return fmt.Errorf("failed to read the main object entry: %w", mainErr)
+	main, mainFound, err := s.mainEntry(bucket, key)
+	if err != nil {
+		return err
 	}
-	var main ObjectMetadata
-	mainFound := mainErr == nil && json.Unmarshal(mainData, &main) == nil
 	// The null version while it is current is the main entry alone.
 	nullCurrent := versionID == NullVersionID && mainFound && main.VersionID == ""
 
 	if !nullCurrent {
-		if _, err := s.pebbleGet(versionKey); err == pebble.ErrNotFound {
-			return ErrVersionNotFound
-		} else if err != nil {
-			return fmt.Errorf("failed to get version: %w", err)
+		if err := s.requireVersion(versionKey); err != nil {
+			return err
 		}
 	}
 
@@ -958,46 +887,81 @@ func (s *PebbleStore) DeleteObjectVersion(ctx context.Context, bucket, key, vers
 	if err := batch.Delete(versionKey, nil); err != nil {
 		return fmt.Errorf("failed to delete version in batch: %w", err)
 	}
-	if nullCurrent {
-		for tagKey, tagValue := range main.Tags {
-			if err := batch.Delete(tagIndexKey(bucket, tagKey, tagValue, key), nil); err != nil {
-				return fmt.Errorf("failed to delete tag index: %w", err)
-			}
-		}
-	}
 
 	// Does the main entry describe the version being removed? If it describes a
 	// different one, it is already correct and must not be touched.
-	mainPointsAtDeleted := nullCurrent || (mainFound && main.VersionID == versionID)
-
-	if mainPointsAtDeleted {
-		next, err := s.newestRemainingVersion(bucket, key, versionID)
-		if err != nil {
+	if nullCurrent || (mainFound && main.VersionID == versionID) {
+		if err := s.promoteNext(batch, bucket, key, versionID, main.Tags); err != nil {
 			return err
 		}
-		if next == nil {
-			// Nothing left to describe.
-			if err := batch.Delete(objKey, nil); err != nil {
-				return fmt.Errorf("failed to delete the main object entry: %w", err)
-			}
-		} else {
-			next.IsLatest = true
-			promoted, err := json.Marshal(next)
-			if err != nil {
-				return fmt.Errorf("failed to marshal the promoted version: %w", err)
-			}
-			if err := batch.Set(objKey, promoted, nil); err != nil {
-				return fmt.Errorf("failed to promote the next version: %w", err)
-			}
-			// The version's own record has to agree that it is now the latest,
-			// or the two copies disagree the moment anything reads the list.
-			if err := batch.Set(objectVersionKey(bucket, key, next.VersionID), promoted, nil); err != nil {
-				return fmt.Errorf("failed to mark the promoted version as latest: %w", err)
-			}
-		}
 	}
-
 	return s.commitNoSync(batch)
+}
+
+// requireVersion is ErrVersionNotFound when no version is stored at
+// versionKey.
+func (s *PebbleStore) requireVersion(versionKey []byte) error {
+	_, err := s.pebbleGet(versionKey)
+	if err == pebble.ErrNotFound {
+		return ErrVersionNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get version: %w", err)
+	}
+	return nil
+}
+
+// mainEntry is key's main entry, and whether there is one that reads.
+func (s *PebbleStore) mainEntry(bucket, key string) (ObjectMetadata, bool, error) {
+	var main ObjectMetadata
+	data, err := s.pebbleGet(objectKey(bucket, key))
+	if err == pebble.ErrNotFound {
+		return main, false, nil
+	}
+	if err != nil {
+		return main, false, fmt.Errorf("failed to read the main object entry: %w", err)
+	}
+	return main, json.Unmarshal(data, &main) == nil, nil
+}
+
+// promoteNext makes, in batch, the newest version of key left without
+// versionID its main entry, or drops the main entry when none is left. The
+// tag index goes from replacedTags, those of the main entry, to the tags of
+// the version promoted.
+func (s *PebbleStore) promoteNext(batch *pebble.Batch, bucket, key, versionID string, replacedTags map[string]string) error {
+	objKey := objectKey(bucket, key)
+	next, err := s.newestRemainingVersion(bucket, key, versionID)
+	if err != nil {
+		return err
+	}
+	var nextTags map[string]string
+	if next != nil {
+		nextTags = next.Tags
+	}
+	if err := reindexTags(batch, bucket, key, replacedTags, nextTags); err != nil {
+		return err
+	}
+	if next == nil {
+		// Nothing left to describe.
+		if err := batch.Delete(objKey, nil); err != nil {
+			return fmt.Errorf("failed to delete the main object entry: %w", err)
+		}
+		return nil
+	}
+	next.IsLatest = true
+	promoted, err := json.Marshal(next)
+	if err != nil {
+		return fmt.Errorf("failed to marshal the promoted version: %w", err)
+	}
+	if err := batch.Set(objKey, promoted, nil); err != nil {
+		return fmt.Errorf("failed to promote the next version: %w", err)
+	}
+	// The version's own record has to agree that it is now the latest,
+	// or the two copies disagree the moment anything reads the list.
+	if err := batch.Set(objectVersionKey(bucket, key, next.VersionID), promoted, nil); err != nil {
+		return fmt.Errorf("failed to mark the promoted version as latest: %w", err)
+	}
+	return nil
 }
 
 // versionStamp is what orders the versions of a key, as writes are ordered:

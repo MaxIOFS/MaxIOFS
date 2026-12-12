@@ -81,6 +81,14 @@ func TestRecovery_ObjectLockSurvives(t *testing.T) {
 	require.NoError(t, objMgr.SetObjectLegalHold(ctx, "locked", "released",
 		&object.LegalHoldConfig{Status: object.LegalHoldStatusOff}, released.VersionID))
 	require.NoError(t, metaStore.CreateBucket(ctx, &metadata.BucketMetadata{
+		Name: "held", OwnerID: "admin",
+		Versioning: &metadata.VersioningMetadata{Status: "Enabled"},
+		ObjectLock: &metadata.ObjectLockMetadata{Enabled: true},
+	}))
+	require.NoError(t, backend.CreateBucket(ctx, "held"))
+	_, err = objMgr.PutObject(ctx, "held", "only-held", bytes.NewReader([]byte("held")), held)
+	require.NoError(t, err)
+	require.NoError(t, metaStore.CreateBucket(ctx, &metadata.BucketMetadata{
 		Name: "plain", OwnerID: "admin", Versioning: &metadata.VersioningMetadata{Status: "Enabled"},
 	}))
 	require.NoError(t, backend.CreateBucket(ctx, "plain"))
@@ -121,6 +129,10 @@ func TestRecovery_ObjectLockSurvives(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, locked.ObjectLock)
 	assert.True(t, locked.ObjectLock.Enabled)
+	heldBucket, err := store.GetBucket(ctx, "", "held")
+	require.NoError(t, err)
+	require.NotNil(t, heldBucket.ObjectLock, "a legal hold alone locks a version too")
+	assert.True(t, heldBucket.ObjectLock.Enabled)
 	plainBucket, err := store.GetBucket(ctx, "", "plain")
 	require.NoError(t, err)
 	assert.Nil(t, plainBucket.ObjectLock, "no version of it is locked")

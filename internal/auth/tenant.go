@@ -259,66 +259,24 @@ func (s *SQLiteStore) DeleteTenant(tenantID string) error {
 	}
 	defer tx.Rollback()
 
-	// Get all users in this tenant
-	rows, err := tx.Query(`SELECT id FROM users WHERE tenant_id = ?`, tenantID)
-	if err != nil {
-		return fmt.Errorf("failed to get tenant users: %w", err)
-	}
-
-	var userIDs []string
-	for rows.Next() {
-		var userID string
-		if err := rows.Scan(&userID); err != nil {
-			rows.Close()
-			return fmt.Errorf("failed to scan user ID: %w", err)
-		}
-		userIDs = append(userIDs, userID)
-	}
-	rows.Close()
-
-	// Delete all access keys for each user in the tenant
-	for _, userID := range userIDs {
-		_, err = tx.Exec(`DELETE FROM access_keys WHERE user_id = ?`, userID)
-		if err != nil {
-			return fmt.Errorf("failed to delete access keys for user %s: %w", userID, err)
+	// What the users hold goes before them: it is found through them.
+	users := `SELECT id FROM users WHERE tenant_id = ?`
+	for _, step := range []struct {
+		what, query string
+		args        []any
+	}{
+		{"access keys of its users", `DELETE FROM access_keys WHERE user_id IN (` + users + `)`, []any{tenantID}},
+		{"policies of its users", `DELETE FROM iam_inline_policies WHERE target_type = ? AND target_id IN (` + users + `)`, []any{IAMTargetUser, tenantID}},
+		{"policy attachments of its users", `DELETE FROM iam_policy_attachments WHERE target_type = ? AND target_id IN (` + users + `)`, []any{IAMTargetUser, tenantID}},
+		{"users", `DELETE FROM users WHERE tenant_id = ?`, []any{tenantID}},
+		{"tenant policies", `DELETE FROM iam_inline_policies WHERE target_type = ? AND target_id = ?`, []any{IAMTargetTenant, tenantID}},
+		{"tenant policy attachments", `DELETE FROM iam_policy_attachments WHERE target_type = ? AND target_id = ?`, []any{IAMTargetTenant, tenantID}},
+		{"tenant", `DELETE FROM tenants WHERE id = ?`, []any{tenantID}},
+	} {
+		if _, err := tx.Exec(step.query, step.args...); err != nil {
+			return fmt.Errorf("failed to delete the %s: %w", step.what, err)
 		}
 	}
-
-	// Delete all users in the tenant
-	_, err = tx.Exec(`DELETE FROM users WHERE tenant_id = ?`, tenantID)
-	if err != nil {
-		return fmt.Errorf("failed to delete tenant users: %w", err)
-	}
-
-	for _, userID := range userIDs {
-		if _, err = tx.Exec(
-			`DELETE FROM iam_inline_policies WHERE target_type = ? AND target_id = ?`,
-			IAMTargetUser, userID); err != nil {
-			return fmt.Errorf("failed to delete policies for user %s: %w", userID, err)
-		}
-		if _, err = tx.Exec(
-			`DELETE FROM iam_policy_attachments WHERE target_type = ? AND target_id = ?`,
-			IAMTargetUser, userID); err != nil {
-			return fmt.Errorf("failed to detach policies for user %s: %w", userID, err)
-		}
-	}
-	if _, err = tx.Exec(
-		`DELETE FROM iam_inline_policies WHERE target_type = ? AND target_id = ?`,
-		IAMTargetTenant, tenantID); err != nil {
-		return fmt.Errorf("failed to delete tenant policies: %w", err)
-	}
-	if _, err = tx.Exec(
-		`DELETE FROM iam_policy_attachments WHERE target_type = ? AND target_id = ?`,
-		IAMTargetTenant, tenantID); err != nil {
-		return fmt.Errorf("failed to detach tenant policies: %w", err)
-	}
-
-	// Delete tenant
-	_, err = tx.Exec(`DELETE FROM tenants WHERE id = ?`, tenantID)
-	if err != nil {
-		return fmt.Errorf("failed to delete tenant: %w", err)
-	}
-
 	return tx.Commit()
 }
 

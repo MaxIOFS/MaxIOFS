@@ -418,3 +418,13 @@ func TestClassifyDivergence_PeerMissingAfterAWriteInTheSecondOfTheDeleteKeepsIt(
 	assert.Equal(t, divPeerMissing, div)
 	assert.Equal(t, actPushToPeer, act, "a write in the second of the delete is kept")
 }
+
+// A pull takes the peer's entry alone when the entry names holders and the
+// data is cut in shards or not held here.
+func TestAPullTakesTheEntryAloneWhenTheDataIsNotWholeHere(t *testing.T) {
+	assert.False(t, pullsEntryOnly(nil, "a"))
+	assert.False(t, pullsEntryOnly(&ChecksumEntry{}, "a"))
+	assert.False(t, pullsEntryOnly(&ChecksumEntry{Locations: []string{"a", "b"}}, "a"))
+	assert.True(t, pullsEntryOnly(&ChecksumEntry{Locations: []string{"a", "b"}, Sharded: true}, "a"))
+	assert.True(t, pullsEntryOnly(&ChecksumEntry{Locations: []string{"b"}}, "a"))
+}

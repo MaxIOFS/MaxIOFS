@@ -107,43 +107,12 @@ func (w *HASyncWorker) SetBucketStates(b *BucketStates) {
 // them and sends the other nodes its buckets and entries (see PlaceWrites).
 // Must be called once at startup, before serving requests.
 func (w *HASyncWorker) Start(ctx context.Context) {
-	if w.mgr.IsClusterEnabled() {
-		factor, err := w.mgr.GetReplicationFactor(ctx)
-		placed, perr := w.mgr.writesPlaced(ctx)
-		if err == nil && perr == nil && factor <= 1 && !placed {
-			w.Spawn(func() {
-				if err := w.PlaceWrites(ctx); err != nil {
-					logrus.WithError(err).Warn("HASyncWorker: the writes held here are not placed; the anti-entropy places them")
-					return
-				}
-				w.Trigger(ctx)
-			})
-		}
-	}
-	rows, err := w.mgr.db.QueryContext(ctx,
-		`SELECT id, target_node_id, last_checkpoint_bucket, last_checkpoint_key
-		 FROM ha_sync_jobs WHERE status = ?`, SyncJobRunning)
+	w.placeFirstWrites(ctx)
+	jobs, err := w.runningJobs(ctx)
 	if err != nil {
 		logrus.WithError(err).Warn("HASyncWorker: failed to query in-progress jobs")
 		return
 	}
-	defer rows.Close()
-
-	type pending struct {
-		id     int64
-		nodeID string
-		bucket string
-		key    string
-	}
-	var jobs []pending
-	for rows.Next() {
-		var j pending
-		if err := rows.Scan(&j.id, &j.nodeID, &j.bucket, &j.key); err == nil {
-			jobs = append(jobs, j)
-		}
-	}
-	rows.Close()
-
 	for _, j := range jobs {
 		node, err := w.mgr.GetNode(ctx, j.nodeID)
 		if err != nil {
@@ -155,6 +124,52 @@ func (w *HASyncWorker) Start(ctx context.Context) {
 		}).Info("HASyncWorker: resuming sync job")
 		w.startJob(ctx, j.id, node, j.bucket, j.key)
 	}
+}
+
+// placeFirstWrites places, once, the writes held in a cluster that keeps one
+// copy and never placed them.
+func (w *HASyncWorker) placeFirstWrites(ctx context.Context) {
+	if !w.mgr.IsClusterEnabled() {
+		return
+	}
+	factor, err := w.mgr.GetReplicationFactor(ctx)
+	placed, perr := w.mgr.writesPlaced(ctx)
+	if err != nil || perr != nil || factor > 1 || placed {
+		return
+	}
+	w.Spawn(func() {
+		if err := w.PlaceWrites(ctx); err != nil {
+			logrus.WithError(err).Warn("HASyncWorker: the writes held here are not placed; the anti-entropy places them")
+			return
+		}
+		w.Trigger(ctx)
+	})
+}
+
+type runningJob struct {
+	id     int64
+	nodeID string
+	bucket string
+	key    string
+}
+
+// runningJobs are the sync jobs a stop left running, with their checkpoints.
+func (w *HASyncWorker) runningJobs(ctx context.Context) ([]runningJob, error) {
+	rows, err := w.mgr.db.QueryContext(ctx,
+		`SELECT id, target_node_id, last_checkpoint_bucket, last_checkpoint_key
+		 FROM ha_sync_jobs WHERE status = ?`, SyncJobRunning)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []runningJob
+	for rows.Next() {
+		var j runningJob
+		if err := rows.Scan(&j.id, &j.nodeID, &j.bucket, &j.key); err == nil {
+			jobs = append(jobs, j)
+		}
+	}
+	return jobs, nil
 }
 
 // Trigger starts a sync job for every healthy node that has not had one

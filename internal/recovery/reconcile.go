@@ -101,23 +101,11 @@ func ReconcileRoot(ctx context.Context, objectsRoot string, store metadata.Store
 // entry and never touches a file.
 func repairEntryAgainstSidecar(ctx context.Context, store metadata.Store, entry *metadata.ObjectMetadata,
 	bucketPath, key, versionID string, sidecar map[string]string, report *ReconcileReport, logger *logrus.Logger) bool {
-	if entry == nil || sidecar == nil || versionID != "" || entry.VersionID != "" {
-		// A version is written to its own path and never overwritten in place;
-		// without a sidecar there is nothing trustworthy to compare against.
-		return false
-	}
-	if entry.Size == 0 && entry.ETag == "" {
-		return false // delete marker: no bytes of its own to describe
-	}
-	sizeKey := "size"
-	if sidecar["encrypted"] == "true" {
-		sizeKey = "original-size"
-	}
-	if _, ok := sidecar[sizeKey]; !ok {
-		return false // sidecar predates stored sizes — nothing to compare
-	}
-	if size, err := strconv.ParseInt(sidecar[sizeKey], 10, 64); err != nil || size < 0 {
+	comparable, err := sidecarComparable(entry, versionID, sidecar)
+	if err != nil {
 		report.Failures = append(report.Failures, fmt.Sprintf("invalid stored size for %s/%s", bucketPath, key))
+	}
+	if !comparable {
 		return false
 	}
 
@@ -158,6 +146,32 @@ func repairEntryAgainstSidecar(ctx context.Context, store metadata.Store, entry 
 		"entry_etag": entry.ETag, "stored_etag": etag,
 	}).Warn("Reconcile: entry did not describe the stored object — corrected from the sidecar")
 	return true
+}
+
+// sidecarComparable reports whether an entry can be checked against its
+// sidecar: an unversioned object, not a delete marker, whose sidecar stores
+// its size. A stored size that does not read is an error.
+func sidecarComparable(entry *metadata.ObjectMetadata, versionID string, sidecar map[string]string) (bool, error) {
+	if entry == nil || sidecar == nil || versionID != "" || entry.VersionID != "" {
+		// A version is written to its own path and never overwritten in place;
+		// without a sidecar there is nothing trustworthy to compare against.
+		return false, nil
+	}
+	if entry.Size == 0 && entry.ETag == "" {
+		return false, nil // delete marker: no bytes of its own to describe
+	}
+	sizeKey := "size"
+	if sidecar["encrypted"] == "true" {
+		sizeKey = "original-size"
+	}
+	stored, ok := sidecar[sizeKey]
+	if !ok {
+		return false, nil // sidecar predates stored sizes — nothing to compare
+	}
+	if size, err := strconv.ParseInt(stored, 10, 64); err != nil || size < 0 {
+		return false, fmt.Errorf("invalid stored size %q", stored)
+	}
+	return true, nil
 }
 
 // etagsDisagree reports a real disagreement between two ETags. A multipart ETag

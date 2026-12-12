@@ -931,3 +931,19 @@ func TestAStoppedSyncKeepsItsCheckpoint(t *testing.T) {
 	assert.Equal(t, "many", bucket)
 	assert.Equal(t, fmt.Sprintf("k%04d", syncCheckpointEvery-1), key)
 }
+
+// A node started with a factor of 1 places its first writes and syncs them to
+// its peers; one started with a factor of 2 does not sync everything again.
+func TestOnlyAFactorOfOneSyncsOnStart(t *testing.T) {
+	for factor, wantJobs := range map[int]int{1: 1, 2: 0} {
+		local := newLocalNode(t)
+		hits := 0
+		mgr, db, _ := newClusterWithPeers(t, factor, failingPeer(t, &hits))
+		w := NewHASyncWorker(local.objects, local.buckets, mgr, local.store)
+		w.Start(context.Background())
+		w.Stop()
+		var jobs int
+		require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM ha_sync_jobs`).Scan(&jobs))
+		assert.Equal(t, wantJobs, jobs, "factor %d", factor)
+	}
+}

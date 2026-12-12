@@ -202,6 +202,9 @@ func TestADrainedNodeKeepsAShardNoNodeCouldTake(t *testing.T) {
 	assert.Equal(t, before.Locations, after.Locations)
 	assert.Equal(t, before.LocationsGen, after.LocationsGen, "nothing moved, nothing recorded")
 	assert.False(t, drained.clusterManager.LocalDrainDone(ctx))
+	progress := drained.haSyncWorker.DrainProgress()
+	require.NotNil(t, progress)
+	assert.Equal(t, progress.TotalObjects, progress.RemainingObjects, "the progress counts nothing moved")
 
 	spare.down.Store(false)
 	require.NoError(t, drained.haSyncWorker.RepairPlacement(ctx))

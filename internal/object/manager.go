@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -1197,53 +1198,50 @@ func (om *objectManager) deleteObject(ctx context.Context, bucket, key string, b
 	if err := om.validateObjectName(key); err != nil {
 		return "", err
 	}
-
 	bucketMeta, err := om.loadBucketMetadata(ctx, bucket)
 	if err != nil {
 		return "", err
 	}
-	versioningEnabled := bucketMeta.Versioning != nil && bucketMeta.Versioning.Status == "Enabled"
-	suspended := bucketMeta.Versioning != nil && bucketMeta.Versioning.Status == "Suspended"
-
-	// Determine if we're deleting a specific version or creating a delete marker
-	var specificVersionID string
 	if len(versionID) > 0 && versionID[0] != "" {
-		specificVersionID = versionID[0]
+		// DELETE with versionId → Permanent deletion of specific version
+		return "", om.deleteSpecificVersion(ctx, bucket, key, versionID[0], bypassGovernance)
 	}
-
+	status := ""
+	if bucketMeta.Versioning != nil {
+		status = bucketMeta.Versioning.Status
+	}
 	// A copy of a delete marker stays a delete marker in a bucket whose
 	// versioning has been suspended since.
 	_, markerCopy := replicatedVersionIDFromContext(ctx)
-
-	if specificVersionID != "" {
-		// DELETE with versionId → Permanent deletion of specific version
-		return "", om.deleteSpecificVersion(ctx, bucket, key, specificVersionID, bypassGovernance)
-	} else if versioningEnabled || suspended || markerCopy {
-		// DELETE without versionId + versioning enabled → Create delete marker
-		if suspended {
-			if err := om.removeCurrentWithoutVersion(ctx, bucket, key, bypassGovernance); err != nil {
-				return "", err
-			}
-		}
-		copiedID, _ := replicatedVersionIDFromContext(ctx)
-		if (suspended && !markerCopy) || copiedID == metadata.NullVersionID {
-			// The null delete marker replaces the null version wherever it
-			// is; a copy does not replace a null version written after it.
-			if null, err := om.metadataStore.GetObject(ctx, bucket, key, metadata.NullVersionID); err == nil && !isMetadataDeleteMarker(null) {
-				if markedAt, ok := replicatedLastModifiedFromContext(ctx); ok && markedAt.Unix() <= null.LastModified.Unix() {
-					return metadata.NullVersionID, nil
-				}
-				if err := om.deleteSpecificVersion(ctx, bucket, key, metadata.NullVersionID, bypassGovernance); err != nil && !errors.Is(err, ErrObjectNotFound) {
-					return "", err
-				}
-			}
-			return om.createDeleteMarker(ctx, bucket, key, metadata.NullVersionID)
-		}
-		return om.createDeleteMarker(ctx, bucket, key, "")
-	} else {
+	if status != "Enabled" && status != "Suspended" && !markerCopy {
 		// DELETE without versioning → Legacy behavior (permanent delete)
 		return "", om.deletePermanently(ctx, bucket, key, bypassGovernance)
 	}
+	return om.markDeleted(ctx, bucket, key, bypassGovernance, status == "Suspended", markerCopy)
+}
+
+// markDeleted puts a delete marker on key: the null one in a bucket whose
+// versioning is suspended, or for a copy of one, in place of the null version
+// wherever it is; a copy does not replace a null version written after it.
+func (om *objectManager) markDeleted(ctx context.Context, bucket, key string, bypassGovernance, suspended, markerCopy bool) (string, error) {
+	if suspended {
+		if err := om.removeCurrentWithoutVersion(ctx, bucket, key, bypassGovernance); err != nil {
+			return "", err
+		}
+	}
+	copiedID, _ := replicatedVersionIDFromContext(ctx)
+	if (!suspended || markerCopy) && copiedID != metadata.NullVersionID {
+		return om.createDeleteMarker(ctx, bucket, key, "")
+	}
+	if null, err := om.metadataStore.GetObject(ctx, bucket, key, metadata.NullVersionID); err == nil && !isMetadataDeleteMarker(null) {
+		if markedAt, ok := replicatedLastModifiedFromContext(ctx); ok && markedAt.Unix() <= null.LastModified.Unix() {
+			return metadata.NullVersionID, nil
+		}
+		if err := om.deleteSpecificVersion(ctx, bucket, key, metadata.NullVersionID, bypassGovernance); err != nil && !errors.Is(err, ErrObjectNotFound) {
+			return "", err
+		}
+	}
+	return om.createDeleteMarker(ctx, bucket, key, metadata.NullVersionID)
 }
 
 // removeCurrentWithoutVersion is the first half of a delete in a bucket whose
@@ -1841,65 +1839,59 @@ func (om *objectManager) GetObjectMetadata(ctx context.Context, bucket, key stri
 	if err := om.validateObjectName(key); err != nil {
 		return nil, err
 	}
-
-	objectRef := om.objectRef(bucket, key)
 	if len(versionID) > 0 && versionID[0] != "" {
-		metaObj, err := om.metadataStore.GetObject(ctx, bucket, key, versionID[0])
-		if errors.Is(err, metadata.ErrObjectNotFound) || errors.Is(err, metadata.ErrVersionNotFound) {
-			return nil, ErrObjectNotFound
-		}
-		if err != nil {
-			return nil, err
-		}
-		if isMetadataDeleteMarker(metaObj) {
-			return nil, ErrObjectNotFound
-		}
-		if len(metaObj.Locations) == 0 {
-			exists, err := om.storage.Exists(ctx, om.versionRef(bucket, key, versionID[0]))
-			if err != nil {
-				return nil, fmt.Errorf("failed to check object existence: %w", err)
-			}
-			if !exists {
-				return nil, ErrObjectNotFound
-			}
-		}
-		return fromMetadataObject(metaObj), nil
+		return om.versionMetadata(ctx, bucket, key, versionID[0])
 	}
 
 	// Try to load metadata from store first — covers versioned objects where
 	// the physical file is at the versioned path, not the plain path.
 	metaObj, metaErr := om.metadataStore.GetObject(ctx, bucket, key)
-	if metaErr == nil && metaObj != nil && len(metaObj.Locations) > 0 && !isMetadataDeleteMarker(metaObj) {
+	if metaErr != nil || metaObj == nil {
+		return om.storedObjectInfo(ctx, bucket, key)
+	}
+	if len(metaObj.Locations) > 0 && !isMetadataDeleteMarker(metaObj) {
 		// The entry of a cluster object answers for it: its data may be on
 		// other nodes.
 		return fromMetadataObject(metaObj), nil
 	}
-	if metaErr == nil && metaObj != nil {
-		// Verify the physical file exists at the correct path (versioned or plain)
-		checkRef := objectRef
-		if metaObj.VersionID != "" {
-			checkRef = om.versionRef(bucket, key, metaObj.VersionID)
-		}
-		exists, err := om.storage.Exists(ctx, checkRef)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check object existence: %w", err)
-		}
-		if !exists {
-			return nil, ErrObjectNotFound
-		}
-		return fromMetadataObject(metaObj), nil
+	// Verify the physical file exists at the correct path (versioned or plain)
+	checkRef := om.objectRef(bucket, key)
+	if metaObj.VersionID != "" {
+		checkRef = om.versionRef(bucket, key, metaObj.VersionID)
 	}
+	if err := om.requireStored(ctx, checkRef); err != nil {
+		return nil, err
+	}
+	return fromMetadataObject(metaObj), nil
+}
 
-	// Check if non-versioned file exists in storage (legacy / non-versioned objects)
-	exists, err := om.storage.Exists(ctx, objectRef)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check object existence: %w", err)
-	}
-	if !exists {
+// versionMetadata describes version versionID of key.
+func (om *objectManager) versionMetadata(ctx context.Context, bucket, key, versionID string) (*Object, error) {
+	metaObj, err := om.metadataStore.GetObject(ctx, bucket, key, versionID)
+	if errors.Is(err, metadata.ErrObjectNotFound) || errors.Is(err, metadata.ErrVersionNotFound) {
 		return nil, ErrObjectNotFound
 	}
+	if err != nil {
+		return nil, err
+	}
+	if isMetadataDeleteMarker(metaObj) {
+		return nil, ErrObjectNotFound
+	}
+	if len(metaObj.Locations) == 0 {
+		if err := om.requireStored(ctx, om.versionRef(bucket, key, versionID)); err != nil {
+			return nil, err
+		}
+	}
+	return fromMetadataObject(metaObj), nil
+}
 
-	// Fallback: create basic object info from storage metadata
+// storedObjectInfo describes, from its stored file, an object no entry names:
+// a legacy, unversioned one.
+func (om *objectManager) storedObjectInfo(ctx context.Context, bucket, key string) (*Object, error) {
+	objectRef := om.objectRef(bucket, key)
+	if err := om.requireStored(ctx, objectRef); err != nil {
+		return nil, err
+	}
 	storageMetadata, err := om.storage.GetMetadata(ctx, objectRef)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get storage metadata: %w", err)
@@ -1907,8 +1899,7 @@ func (om *objectManager) GetObjectMetadata(ctx context.Context, bucket, key stri
 
 	size, _ := strconv.ParseInt(storageMetadata["size"], 10, 64)
 	lastModified, _ := strconv.ParseInt(storageMetadata["last_modified"], 10, 64)
-
-	object := &Object{
+	return &Object{
 		Key:          key,
 		Bucket:       bucket,
 		Size:         size,
@@ -1917,9 +1908,19 @@ func (om *objectManager) GetObjectMetadata(ctx context.Context, bucket, key stri
 		ContentType:  storageMetadata["content-type"],
 		Metadata:     storageMetadata,
 		StorageClass: StorageClassStandard,
-	}
+	}, nil
+}
 
-	return object, nil
+// requireStored is ErrObjectNotFound when no file is stored at ref.
+func (om *objectManager) requireStored(ctx context.Context, ref storage.ObjectRef) error {
+	exists, err := om.storage.Exists(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("failed to check object existence: %w", err)
+	}
+	if !exists {
+		return ErrObjectNotFound
+	}
+	return nil
 }
 
 // UpdateObjectMetadata updates object metadata
@@ -1928,38 +1929,14 @@ func (om *objectManager) UpdateObjectMetadata(ctx context.Context, bucket, key s
 	if err := om.validateObjectName(key); err != nil {
 		return err
 	}
-
-	metaObj, metaErr := om.metadataStore.GetObject(ctx, bucket, key)
-
-	objectRef := om.objectRef(bucket, key)
-	if metaErr == nil && metaObj != nil && metaObj.VersionID != "" {
-		objectRef = om.versionRef(bucket, key, metaObj.VersionID)
-	}
-
-	// Check if object exists at the resolved path
-	exists, err := om.storage.Exists(ctx, objectRef)
+	objectRef, exists, metaObj, err := om.currentData(ctx, bucket, key)
 	if err != nil {
-		return fmt.Errorf("failed to check object existence: %w", err)
+		return err
 	}
-	clusterEntry := metaErr == nil && metaObj != nil && len(metaObj.Locations) > 0
-	if !exists && !clusterEntry {
-		return ErrObjectNotFound
-	}
-
 	// The file's metadata changes where this node holds the data.
 	if exists && om.holdsData(metaObj) {
-		existingMeta, err := om.storage.GetMetadata(ctx, objectRef)
-		if err != nil {
-			return fmt.Errorf("failed to read existing storage metadata: %w", err)
-		}
-		for k, v := range metadata {
-			if isProtectedStorageMetadataKey(k) {
-				continue
-			}
-			existingMeta[k] = v
-		}
-		if err := om.storage.SetMetadata(ctx, objectRef, existingMeta); err != nil {
-			return fmt.Errorf("failed to update storage metadata: %w", err)
+		if err := om.mergeStoredMetadata(ctx, objectRef, metadata); err != nil {
+			return err
 		}
 	}
 
@@ -1968,21 +1945,54 @@ func (om *objectManager) UpdateObjectMetadata(ctx context.Context, bucket, key s
 	if err != nil {
 		return fmt.Errorf("failed to get object metadata: %w", err)
 	}
-
-	// Update object metadata
 	if object.Metadata == nil {
 		object.Metadata = make(map[string]string)
 	}
-	for k, v := range metadata {
-		object.Metadata[k] = v
-	}
-
+	maps.Copy(object.Metadata, metadata)
 	if contentType, exists := metadata["content-type"]; exists {
 		object.ContentType = contentType
 	}
+	return om.metadataStore.PutObject(ctx, toMetadataObject(object))
+}
 
-	metaObj = toMetadataObject(object)
-	return om.metadataStore.PutObject(ctx, metaObj)
+// currentData is where the data of key's current entry is stored, whether a
+// file is there, and the entry, nil when there is none; ErrObjectNotFound when
+// neither a file nor a cluster entry names the object.
+func (om *objectManager) currentData(ctx context.Context, bucket, key string) (storage.ObjectRef, bool, *metadata.ObjectMetadata, error) {
+	metaObj, err := om.metadataStore.GetObject(ctx, bucket, key)
+	if err != nil {
+		metaObj = nil
+	}
+	objectRef := om.objectRef(bucket, key)
+	if metaObj != nil && metaObj.VersionID != "" {
+		objectRef = om.versionRef(bucket, key, metaObj.VersionID)
+	}
+	exists, err := om.storage.Exists(ctx, objectRef)
+	if err != nil {
+		return objectRef, false, nil, fmt.Errorf("failed to check object existence: %w", err)
+	}
+	if !exists && (metaObj == nil || len(metaObj.Locations) == 0) {
+		return objectRef, false, nil, ErrObjectNotFound
+	}
+	return objectRef, exists, metaObj, nil
+}
+
+// mergeStoredMetadata writes metadata into the stored file's, but for the keys
+// the storage keeps for itself.
+func (om *objectManager) mergeStoredMetadata(ctx context.Context, ref storage.ObjectRef, metadata map[string]string) error {
+	existingMeta, err := om.storage.GetMetadata(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("failed to read existing storage metadata: %w", err)
+	}
+	for k, v := range metadata {
+		if !isProtectedStorageMetadataKey(k) {
+			existingMeta[k] = v
+		}
+	}
+	if err := om.storage.SetMetadata(ctx, ref, existingMeta); err != nil {
+		return fmt.Errorf("failed to update storage metadata: %w", err)
+	}
+	return nil
 }
 
 func (om *objectManager) GetObjectRetention(ctx context.Context, bucket, key string, versionID ...string) (*RetentionConfig, error) {
@@ -2331,23 +2341,9 @@ func (om *objectManager) UploadPart(ctx context.Context, uploadID string, partNu
 	// Replacing a part in between would assemble bytes the ETag never described.
 	defer om.lockUploadPart(uploadID, partNumber)()
 
-	stored, err := om.metadataStore.GetMultipartUpload(ctx, uploadID)
+	upload, partKey, err := om.partUpload(ctx, uploadID)
 	if err != nil {
-		if err == metadata.ErrUploadNotFound {
-			return nil, ErrUploadNotFound
-		}
 		return nil, err
-	}
-	upload := fromMetadataMultipartUpload(stored)
-	if err := checkUploadKey(upload, writeKeyFrom(ctx)); err != nil {
-		return nil, err
-	}
-	if err := om.admitPart(ctx, uploadID, stored.Bucket, stored.Key); err != nil {
-		return nil, err
-	}
-	partKey, err := om.uploadKey(upload)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open the upload's key: %w", err)
 	}
 
 	// Store part data
@@ -2367,47 +2363,19 @@ func (om *objectManager) UploadPart(ctx context.Context, uploadID string, partNu
 		data = encrypted
 	}
 
-	// Replacing a part that was already acknowledged: the write lands on the
-	// same path, so the stored bytes have to stay recoverable until the new row
-	// is committed. Without this, a failed commit leaves ListParts advertising
-	// an ETag whose bytes are gone.
-	var restorePreviousPart func() error
-	priorPart, err := om.metadataStore.GetPart(ctx, uploadID, partNumber)
-	if err != nil && err != metadata.ErrPartNotFound {
-		return nil, fmt.Errorf("failed to check part %d before replacing it: %w", partNumber, err)
+	undo, cleanup, err := om.retainPriorPart(ctx, uploadID, partNumber)
+	if err != nil {
+		return nil, err
 	}
-	if priorPart != nil {
-		restore, cleanupBackup, backupErr := om.backupStoragePart(ctx, uploadID, partNumber, priorPart)
-		switch {
-		case backupErr == nil:
-			defer cleanupBackup()
-			restorePreviousPart = restore
-		case errors.Is(backupErr, storage.ErrObjectNotFound):
-			// The row outlived its file (an earlier interruption). Nothing to
-			// preserve — the replacement can only improve on that.
-			logrus.WithFields(logrus.Fields{"uploadID": uploadID, "part": partNumber}).
-				Warn("Part metadata without stored bytes — replacing without a backup")
-		default:
-			return nil, fmt.Errorf("failed to back up part %d before replacing it: %w", partNumber, backupErr)
-		}
-	}
-
+	defer cleanup()
 	if err := om.storage.PutPart(ctx, uploadID, partNumber, data, partMetadata); err != nil {
-		if restorePreviousPart != nil {
-			// A half-written replacement is worse than the part it replaced.
-			err = errors.Join(err, restorePreviousPart())
-		}
-		return nil, fmt.Errorf("failed to store part: %w", err)
+		// A half-written replacement is worse than the part it replaced.
+		return nil, fmt.Errorf("failed to store part: %w", errors.Join(err, undo()))
 	}
-
-	// Get part metadata to get size and etag
 	storageMetadata, err := om.storage.PartMetadata(ctx, uploadID, partNumber)
 	if err != nil {
 		// The replacement is already on disk and nothing describes it yet.
-		if restorePreviousPart != nil {
-			err = errors.Join(err, restorePreviousPart())
-		}
-		return nil, fmt.Errorf("failed to get part metadata: %w", err)
+		return nil, fmt.Errorf("failed to get part metadata: %w", errors.Join(err, undo()))
 	}
 
 	size, _ := strconv.ParseInt(storageMetadata["size"], 10, 64)
@@ -2419,43 +2387,88 @@ func (om *objectManager) UploadPart(ctx context.Context, uploadID string, partNu
 			partETag = hex.EncodeToString(plain.hash.Sum(nil))
 		}
 	}
-
-	partMeta := &metadata.PartMetadata{
+	row := &metadata.PartMetadata{
 		UploadID:     uploadID,
 		PartNumber:   partNumber,
 		ETag:         partETag,
 		Size:         size,
 		LastModified: time.Unix(lastModified, 0),
 	}
-
-	// Store part metadata in the metadata store.
-	if err := om.metadataStore.PutPart(ctx, partMeta); err != nil {
-		// The upload itself is gone: nothing to preserve, and a restored file
-		// would outlive every row that points at it.
-		uploadGone := errors.Is(err, metadata.ErrUploadNotFound)
-		if restorePreviousPart != nil && !uploadGone {
-			// The committed row still describes the bytes that were just
-			// overwritten — put them back rather than delete the part.
-			err = errors.Join(err, restorePreviousPart())
-		} else {
-			_ = om.storage.DeletePart(ctx, uploadID, partNumber)
-		}
-		if uploadGone {
-			return nil, ErrUploadNotFound
-		}
-		return nil, fmt.Errorf("failed to save part metadata: %w", err)
+	if err := om.commitPart(ctx, row, undo); err != nil {
+		return nil, err
 	}
-
 	om.partStored(uploadID, partNumber, size)
+	return &Part{PartNumber: partNumber, ETag: partETag, Size: size, LastModified: row.LastModified}, nil
+}
 
-	part := &Part{
-		PartNumber:   partNumber,
-		ETag:         partETag,
-		Size:         size,
-		LastModified: time.Unix(lastModified, 0),
+// partUpload is the upload a part is written to, once the part's key is the
+// upload's and the upload may take it, and the key its parts are encrypted
+// with.
+func (om *objectManager) partUpload(ctx context.Context, uploadID string) (*MultipartUpload, []byte, error) {
+	stored, err := om.metadataStore.GetMultipartUpload(ctx, uploadID)
+	if err == metadata.ErrUploadNotFound {
+		return nil, nil, ErrUploadNotFound
 	}
+	if err != nil {
+		return nil, nil, err
+	}
+	upload := fromMetadataMultipartUpload(stored)
+	if err := checkUploadKey(upload, writeKeyFrom(ctx)); err != nil {
+		return nil, nil, err
+	}
+	if err := om.admitPart(ctx, uploadID, stored.Bucket, stored.Key); err != nil {
+		return nil, nil, err
+	}
+	partKey, err := om.uploadKey(upload)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open the upload's key: %w", err)
+	}
+	return upload, partKey, nil
+}
 
-	return part, nil
+// retainPriorPart keeps the stored bytes of the part a write replaces until
+// its new row is committed: without them a failed commit leaves ListParts
+// advertising an ETag whose bytes are gone. undo puts them back, or deletes
+// the new part when there were none; cleanup drops them.
+func (om *objectManager) retainPriorPart(ctx context.Context, uploadID string, partNumber int) (undo func() error, cleanup func(), err error) {
+	drop := func() error {
+		_ = om.storage.DeletePart(ctx, uploadID, partNumber)
+		return nil
+	}
+	prior, err := om.metadataStore.GetPart(ctx, uploadID, partNumber)
+	if err != nil && err != metadata.ErrPartNotFound {
+		return nil, nil, fmt.Errorf("failed to check part %d before replacing it: %w", partNumber, err)
+	}
+	if prior == nil {
+		return drop, func() {}, nil
+	}
+	undo, cleanup, err = om.backupStoragePart(ctx, uploadID, partNumber, prior)
+	switch {
+	case err == nil:
+		return undo, cleanup, nil
+	case errors.Is(err, storage.ErrObjectNotFound):
+		// The row outlived its file (an earlier interruption). Nothing to
+		// preserve — the replacement can only improve on that.
+		logrus.WithFields(logrus.Fields{"uploadID": uploadID, "part": partNumber}).
+			Warn("Part metadata without stored bytes — replacing without a backup")
+		return drop, func() {}, nil
+	}
+	return nil, nil, fmt.Errorf("failed to back up part %d before replacing it: %w", partNumber, err)
+}
+
+// commitPart stores the row of a part just written, and undoes the write when
+// that fails. The part of an upload gone is deleted: a restored file would
+// outlive every row that points at it.
+func (om *objectManager) commitPart(ctx context.Context, row *metadata.PartMetadata, undo func() error) error {
+	err := om.metadataStore.PutPart(ctx, row)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, metadata.ErrUploadNotFound) {
+		_ = om.storage.DeletePart(ctx, row.UploadID, row.PartNumber)
+		return ErrUploadNotFound
+	}
+	return fmt.Errorf("failed to save part metadata: %w", errors.Join(err, undo()))
 }
 
 func (om *objectManager) ListParts(ctx context.Context, uploadID string) ([]Part, error) {
@@ -2879,10 +2892,6 @@ func (om *objectManager) retainBackup(
 	return restore, cleanup, nil
 }
 
-func (om *objectManager) AbortMultipartUpload(ctx context.Context, uploadID string) error {
-	return om.abortMultipartUpload(ctx, uploadID, true)
-}
-
 func (om *objectManager) ListMultipartUploads(ctx context.Context, bucket string) ([]MultipartUpload, error) {
 	// List multipart uploads from the metadata store with prefix matching on bucket.
 	metaUploads, err := om.metadataStore.ListMultipartUploads(ctx, bucket, "", 1000)
@@ -3064,55 +3073,42 @@ func UploadOwner(uploadID string) string {
 	return owner
 }
 
-// abortMultipartUpload cleans up a multipart upload
-func (om *objectManager) abortMultipartUpload(ctx context.Context, uploadID string, returnError bool) error {
+// AbortMultipartUpload deletes an upload's parts and then its record; an
+// upload finished already is aborted again, as in AWS, with nothing to do.
+func (om *objectManager) AbortMultipartUpload(ctx context.Context, uploadID string) error {
 	defer om.lockUpload(uploadID)()
 
 	upload, err := om.metadataStore.GetMultipartUpload(ctx, uploadID)
-	if err != nil {
-		if err == metadata.ErrUploadNotFound {
-			// An upload finished already is aborted again, as in AWS, with
-			// nothing left to do.
-			if _, finishedErr := om.metadataStore.GetFinishedUpload(ctx, uploadID); finishedErr == nil {
-				return nil
-			}
-			if returnError {
-				return ErrUploadNotFound
-			}
+	if err == metadata.ErrUploadNotFound {
+		if _, finishedErr := om.metadataStore.GetFinishedUpload(ctx, uploadID); finishedErr == nil {
 			return nil
 		}
-		if returnError {
-			return err
-		}
-		return nil
+		return ErrUploadNotFound
+	}
+	if err != nil {
+		return err
 	}
 
 	// Get parts list from the metadata store before deleting.
 	metaParts, err := om.metadataStore.ListParts(ctx, uploadID)
-	if err != nil {
-		if returnError && err != metadata.ErrUploadNotFound {
-			return err
-		}
+	if err == metadata.ErrUploadNotFound {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 
 	// The upload record is the only way back to these files, so it outlives any
 	// part that could not be removed.
 	if failed := om.deletePartFiles(ctx, uploadID, partNumbersOfMeta(metaParts)); failed > 0 {
-		if returnError {
-			return fmt.Errorf("%d part file(s) could not be deleted; the upload is kept so the cleanup can be retried", failed)
-		}
-		return nil
+		return fmt.Errorf("%d part file(s) could not be deleted; the upload is kept so the cleanup can be retried", failed)
 	}
 
 	err = om.metadataStore.FinishMultipartUpload(ctx, uploadID, &metadata.FinishedUpload{
 		Bucket: upload.Bucket, Key: upload.Key, Aborted: true,
 	})
 	if err != nil && err != metadata.ErrUploadNotFound {
-		if returnError {
-			return fmt.Errorf("failed to delete multipart upload metadata: %w", err)
-		}
-		return nil
+		return fmt.Errorf("failed to delete multipart upload metadata: %w", err)
 	}
 	om.uploadEnded(uploadID)
 

@@ -51,72 +51,32 @@ func Undo(ctx context.Context, root string, backend storage.Backend, store metad
 	if err != nil {
 		return nil, fmt.Errorf("failed to list retained object copies: %w", err)
 	}
-	settled := make(map[string]bool, len(objectManifests))
-	blocked := make(map[string]bool)
-	for _, manifestPath := range objectManifests {
-		if err := ctx.Err(); err != nil {
-			return report, err
-		}
+	err = settle(ctx, objectManifests, &report.ObjectsRestored, report, logger, func(manifestPath string) (string, func() bool, error) {
 		manifest, err := ReadObjectManifest(manifestPath)
 		if err != nil {
-			report.fail("retained copy %s: %v (left in place)", manifestPath, err)
-			continue
+			return "", nil, err
 		}
 		dest := strings.Join([]string{manifest.Ref.Bucket, manifest.Ref.Key, manifest.Ref.VersionID}, "\x00")
-		if blocked[dest] {
-			report.Retained++
-			continue
-		}
-		if settled[dest] {
-			// An older copy already decided this object: this one was taken
-			// from bytes no client was ever told about.
-			report.Discarded++
-			discard(manifestPath, DataPath(manifestPath), report, logger)
-			continue
-		}
-		restored := report.ObjectsRestored
-		failures := len(report.Failures)
-		if undoObject(ctx, manifestPath, manifest, backend, store, report, logger) && report.ObjectsRestored > restored {
-			settled[dest] = true
-		}
-		if len(report.Failures) > failures {
-			blocked[dest] = true
-		}
+		return dest, func() bool { return undoObject(ctx, manifestPath, manifest, backend, store, report, logger) }, nil
+	})
+	if err != nil {
+		return report, err
 	}
 
 	partManifests, err := Manifests(root, PartPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list retained part copies: %w", err)
 	}
-	settledParts := make(map[string]bool, len(partManifests))
-	blockedParts := make(map[string]bool)
-	for _, manifestPath := range partManifests {
-		if err := ctx.Err(); err != nil {
-			return report, err
-		}
+	err = settle(ctx, partManifests, &report.PartsRestored, report, logger, func(manifestPath string) (string, func() bool, error) {
 		manifest, err := ReadPartManifest(manifestPath)
 		if err != nil {
-			report.fail("retained copy %s: %v (left in place)", manifestPath, err)
-			continue
+			return "", nil, err
 		}
 		dest := fmt.Sprintf("%s\x00%d", manifest.UploadID, manifest.PartNumber)
-		if blockedParts[dest] {
-			report.Retained++
-			continue
-		}
-		if settledParts[dest] {
-			report.Discarded++
-			discard(manifestPath, DataPath(manifestPath), report, logger)
-			continue
-		}
-		restored := report.PartsRestored
-		failures := len(report.Failures)
-		if undoPart(ctx, manifestPath, manifest, backend, store, report, logger) && report.PartsRestored > restored {
-			settledParts[dest] = true
-		}
-		if len(report.Failures) > failures {
-			blockedParts[dest] = true
-		}
+		return dest, func() bool { return undoPart(ctx, manifestPath, manifest, backend, store, report, logger) }, nil
+	})
+	if err != nil {
+		return report, err
 	}
 
 	// A copy whose manifest never made it to disk names nothing and restores
@@ -128,19 +88,51 @@ func Undo(ctx context.Context, root string, backend storage.Backend, store metad
 	return report, nil
 }
 
+// settle undoes the copies the manifests name, in their order. The first copy
+// restored decides its destination: a later one was taken from bytes no client
+// was ever told about and is discarded. Once one fails, the later ones of its
+// destination are left in place. open reads a manifest and gives the
+// destination of its copy and how to undo it, which reports whether the
+// destination was decided; restored counts the copies put back.
+func settle(ctx context.Context, manifests []string, restored *int, report *Report, logger *logrus.Logger,
+	open func(manifestPath string) (dest string, undo func() bool, err error)) error {
+	settled := make(map[string]bool, len(manifests))
+	blocked := make(map[string]bool)
+	for _, manifestPath := range manifests {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dest, undo, err := open(manifestPath)
+		if err != nil {
+			report.fail("retained copy %s: %v (left in place)", manifestPath, err)
+			continue
+		}
+		switch {
+		case blocked[dest]:
+			report.Retained++
+			continue
+		case settled[dest]:
+			report.Discarded++
+			discard(manifestPath, DataPath(manifestPath), report, logger)
+			continue
+		}
+		before, failures := *restored, len(report.Failures)
+		if undo() && *restored > before {
+			settled[dest] = true
+		}
+		if len(report.Failures) > failures {
+			blocked[dest] = true
+		}
+	}
+	return nil
+}
+
 // undoObject settles one retained object copy. It reports whether the
 // destination was decided — false leaves both files on disk for an operator.
 func undoObject(ctx context.Context, manifestPath string, manifest *ObjectManifest,
 	backend storage.Backend, store metadata.Store, report *Report, logger *logrus.Logger) bool {
 	dataPath := DataPath(manifestPath)
-	if _, err := os.Stat(dataPath); err != nil {
-		if !os.IsNotExist(err) {
-			report.fail("retained copy %s: %v", dataPath, err)
-			return false
-		}
-		// Manifest without its copy: the restore already ran, or the copy was
-		// never completed. Either way there is nothing left to put back.
-		discard(manifestPath, "", report, logger)
+	if !copyPresent(manifestPath, dataPath, report, logger) {
 		return false
 	}
 
@@ -189,12 +181,7 @@ func undoObject(ctx context.Context, manifestPath string, manifest *ObjectManife
 func undoPart(ctx context.Context, manifestPath string, manifest *PartManifest,
 	backend storage.Backend, store metadata.Store, report *Report, logger *logrus.Logger) bool {
 	dataPath := DataPath(manifestPath)
-	if _, err := os.Stat(dataPath); err != nil {
-		if !os.IsNotExist(err) {
-			report.fail("retained copy %s: %v", dataPath, err)
-			return false
-		}
-		discard(manifestPath, "", report, logger)
+	if !copyPresent(manifestPath, dataPath, report, logger) {
 		return false
 	}
 
@@ -246,6 +233,22 @@ func undoPart(ctx context.Context, manifestPath string, manifest *PartManifest,
 	}).Warn("Rollback: undid a part replacement that was interrupted before it was committed")
 	discard(manifestPath, dataPath, report, logger)
 	return true
+}
+
+// copyPresent reports whether the copy a manifest names is on disk. A
+// manifest without its copy is discarded: the restore already ran, or the
+// copy was never completed. Either way there is nothing left to put back.
+func copyPresent(manifestPath, dataPath string, report *Report, logger *logrus.Logger) bool {
+	_, err := os.Stat(dataPath)
+	switch {
+	case err == nil:
+		return true
+	case os.IsNotExist(err):
+		discard(manifestPath, "", report, logger)
+	default:
+		report.fail("retained copy %s: %v", dataPath, err)
+	}
+	return false
 }
 
 // matchesCommitted reports whether the index still holds what it held when the

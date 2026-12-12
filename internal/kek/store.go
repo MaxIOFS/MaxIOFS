@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -200,71 +201,11 @@ func (s *Store) AdoptClusterKeys(records []KeyRecord) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	// Validate everything before touching the DB.
-	type parsedRecord struct {
-		version int
-		key     []byte
-		current bool
-	}
-	parsed := make([]parsedRecord, 0, len(records))
-	currentVersion := 0
-	s.mu.RLock()
-	for _, r := range records {
-		key, err := s.checkClusterKey(r)
-		if err != nil {
-			s.mu.RUnlock()
-			return err
-		}
-		if r.IsCurrent {
-			currentVersion = r.Version
-		}
-		parsed = append(parsed, parsedRecord{version: r.Version, key: key, current: r.IsCurrent})
-	}
-	// The cluster's current key replaces a key of this node's own, or an
-	// older one of the cluster's: keys sent by a node that missed a rotation
-	// do not take it back.
-	if currentVersion != 0 && s.clusterShared[s.current] && currentVersion < s.current {
-		currentVersion = s.current
-	}
-	held := currentVersion == s.current
-	for _, p := range parsed {
-		if _, exists := s.keys[p.version]; !exists || !s.clusterShared[p.version] {
-			held = false
-		}
-	}
-	s.mu.RUnlock()
-	if currentVersion == 0 {
-		return fmt.Errorf("cluster key set has no current version")
-	}
-	if held {
-		return nil
-	}
-
-	// Apply the whole set atomically: upserts + current marker in one
-	// transaction, so a mid-way failure can never leave a partial adoption.
-	tx, err := s.db.Begin()
-	if err != nil {
+	parsed, currentVersion, held, err := s.checkClusterKeys(records)
+	if err != nil || held {
 		return err
 	}
-	for _, p := range parsed {
-		if _, err := tx.Exec(`
-			INSERT INTO encryption_keys (version, key_hex, is_current, created_at, cluster_shared)
-			VALUES (?, ?, 0, ?, 1)
-			ON CONFLICT(version) DO UPDATE SET cluster_shared = 1
-		`, p.version, hex.EncodeToString(p.key), time.Now().Unix()); err != nil {
-			tx.Rollback() //nolint:errcheck
-			return fmt.Errorf("failed to store cluster key v%d: %w", p.version, err)
-		}
-	}
-	if _, err := tx.Exec(`UPDATE encryption_keys SET is_current = 0`); err != nil {
-		tx.Rollback() //nolint:errcheck
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE encryption_keys SET is_current = 1 WHERE version = ?`, currentVersion); err != nil {
-		tx.Rollback() //nolint:errcheck
-		return err
-	}
-	if err := tx.Commit(); err != nil {
+	if err := s.storeClusterKeys(parsed, currentVersion); err != nil {
 		return err
 	}
 
@@ -279,6 +220,71 @@ func (s *Store) AdoptClusterKeys(records []KeyRecord) error {
 
 	logrus.WithField("kek_version", currentVersion).Info("✅ Cluster encryption KEKs adopted")
 	return nil
+}
+
+type clusterKey struct {
+	version int
+	key     []byte
+}
+
+// checkClusterKeys validates the cluster's key set before anything is
+// written, and gives its keys, the version current once adopted, and whether
+// this node holds the set already.
+func (s *Store) checkClusterKeys(records []KeyRecord) ([]clusterKey, int, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	parsed := make([]clusterKey, 0, len(records))
+	currentVersion := 0
+	for _, r := range records {
+		key, err := s.checkClusterKey(r)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if r.IsCurrent {
+			currentVersion = r.Version
+		}
+		parsed = append(parsed, clusterKey{version: r.Version, key: key})
+	}
+	if currentVersion == 0 {
+		return nil, 0, false, fmt.Errorf("cluster key set has no current version")
+	}
+	// The cluster's current key replaces a key of this node's own, or an
+	// older one of the cluster's: keys sent by a node that missed a rotation
+	// do not take it back.
+	if s.clusterShared[s.current] {
+		currentVersion = max(currentVersion, s.current)
+	}
+	held := currentVersion == s.current && !slices.ContainsFunc(parsed, func(p clusterKey) bool {
+		_, exists := s.keys[p.version]
+		return !exists || !s.clusterShared[p.version]
+	})
+	return parsed, currentVersion, held, nil
+}
+
+// storeClusterKeys stores the keys and the current marker in one
+// transaction, so a failure midway never leaves a partial adoption.
+func (s *Store) storeClusterKeys(parsed []clusterKey, currentVersion int) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	for _, p := range parsed {
+		if _, err := tx.Exec(`
+			INSERT INTO encryption_keys (version, key_hex, is_current, created_at, cluster_shared)
+			VALUES (?, ?, 0, ?, 1)
+			ON CONFLICT(version) DO UPDATE SET cluster_shared = 1
+		`, p.version, hex.EncodeToString(p.key), time.Now().Unix()); err != nil {
+			return fmt.Errorf("failed to store cluster key v%d: %w", p.version, err)
+		}
+	}
+	if _, err := tx.Exec(`UPDATE encryption_keys SET is_current = 0`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE encryption_keys SET is_current = 1 WHERE version = ?`, currentVersion); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Rotate creates a fresh KEK as the next free version and makes it current.

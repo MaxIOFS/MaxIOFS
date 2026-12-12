@@ -89,3 +89,18 @@ func TestReconcileReportsAHashedFileWithoutIdentity(t *testing.T) {
 	assert.Contains(t, report.Failures[0], "aa0912: missing sidecar identity")
 	assert.False(t, report.Changed())
 }
+
+// The sidecar of an encrypted object is compared by its original size; a
+// stored size that is negative does not read.
+func TestASidecarIsComparedByThePlainSize(t *testing.T) {
+	entry := &metadata.ObjectMetadata{Key: "k", Size: 4, ETag: "e"}
+	ok, err := sidecarComparable(entry, "", map[string]string{"encrypted": "true", "size": "32", "original-size": "4"})
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = sidecarComparable(entry, "", map[string]string{"encrypted": "true", "size": "32"})
+	require.NoError(t, err)
+	assert.False(t, ok, "no plain size to compare")
+	ok, err = sidecarComparable(entry, "", map[string]string{"size": "-1"})
+	require.Error(t, err)
+	assert.False(t, ok)
+}

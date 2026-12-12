@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -393,48 +394,56 @@ func (h *Handler) fallbackConsoleURLFromRequest(r *http.Request) string {
 
 // isS3Client detects whether the request is from an S3 client (CLI, SDK, GUI) vs browser/curl.
 func (h *Handler) isS3Client(r *http.Request) bool {
+	return signedLikeS3(r) || browserS3Request(r) || s3UserAgent(r.Header.Get("User-Agent"))
+}
+
+// signedLikeS3 reports whether a request carries an S3 signature or header.
+func signedLikeS3(r *http.Request) bool {
 	q := r.URL.Query()
 	if q.Has("X-Amz-Algorithm") || q.Has("AWSAccessKeyId") {
 		return true
 	}
-
 	auth := r.Header.Get("Authorization")
 	if strings.HasPrefix(auth, "AWS4-HMAC-SHA256") ||
 		strings.HasPrefix(auth, "AWS ") ||
 		strings.HasPrefix(auth, "AWS4 ") {
 		return true
 	}
-
 	for key := range r.Header {
 		if strings.HasPrefix(strings.ToLower(key), "x-amz-") {
 			return true
 		}
 	}
+	return false
+}
 
+// browserS3Request reports whether a browser's request is one for S3.
+func browserS3Request(r *http.Request) bool {
 	// A script's cross-origin request, answered by the bucket's CORS rules: a
 	// browser sends Origin there, never when the address is typed.
 	if r.Header.Get("Origin") != "" {
 		return true
 	}
-
 	// Allow GET/HEAD to /{bucket}/{object} so shared/public objects work in browsers.
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && isObjectPath(r.URL.Path) {
 		return true
 	}
-
-	if r.Method == http.MethodPost && (r.URL.Path == "/" || r.URL.Path == "") &&
+	if r.Method != http.MethodPost {
+		return false
+	}
+	if (r.URL.Path == "/" || r.URL.Path == "") &&
 		strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
 		return true
 	}
-
 	// A browser's form upload to a bucket (a POST policy): its signature is in
 	// the form, and a browser sends nothing else an S3 client does.
-	if r.Method == http.MethodPost && !isObjectPath(r.URL.Path) &&
-		strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
-		return true
-	}
+	return !isObjectPath(r.URL.Path) &&
+		strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data")
+}
 
-	ua := strings.ToLower(r.Header.Get("User-Agent"))
+// s3UserAgent reports whether a User-Agent names an S3 client.
+func s3UserAgent(userAgent string) bool {
+	ua := strings.ToLower(userAgent)
 	clients := []string{
 		"aws-cli", "aws-sdk", "boto", "boto3", "s3cmd", "s5cmd", "mc", "rclone",
 		"cyberduck", "mountainduck", "s3 browser", "s3browser",
@@ -442,13 +451,7 @@ func (h *Handler) isS3Client(r *http.Request) bool {
 		"aws-sdk-java", "aws-sdk-go", "aws-sdk-php", "aws-sdk-ruby", "aws-sdk-net", "awssdk",
 		"minio", "aws", "s3",
 	}
-	for _, c := range clients {
-		if strings.Contains(ua, c) {
-			return true
-		}
-	}
-
-	return false
+	return slices.ContainsFunc(clients, func(c string) bool { return strings.Contains(ua, c) })
 }
 
 // isObjectPath returns true if path is /{bucket}/{object...} (at least two segments).

@@ -80,54 +80,11 @@ type bucketEntry struct {
 // Run executes the recovery. A recovery that stopped is continued by running
 // it again with the same options.
 func Run(opts Options) (*Report, error) {
-	objectsRoot := opts.ObjectsRoot
-	if objectsRoot == "" {
-		objectsRoot = filepath.Join(opts.DataDir, "objects")
-	}
-	if info, err := os.Stat(objectsRoot); err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("objects directory not found at %s — is --data-dir or --storage-root correct?", objectsRoot)
-	}
-
-	if opts.OutDB == "" {
-		opts.OutDB = filepath.Join(opts.DataDir, "metadata-recovered")
-	}
-	layoutVersion, _, err := storage.ReadLayoutVersion(objectsRoot)
+	r, buckets, bundle, err := newRebuild(&opts)
 	if err != nil {
 		return nil, err
 	}
-
-	keys, bundle, err := openBundle(opts.BundlePath, opts.Passphrase)
-	if err != nil {
-		return nil, err
-	}
-
-	buckets, err := discoverBuckets(objectsRoot)
-	if err != nil {
-		return nil, err
-	}
-
-	r := &rebuild{
-		objectsRoot: objectsRoot,
-		hashedKeys:  layoutVersion > 1,
-		outDB:       opts.OutDB,
-		encryptor:   encryption.NewAESGCMEncryptor(encryption.DefaultEncryptionConfig()),
-		keys:        keys,
-		verbose:     opts.Verbose,
-		dryRun:      opts.DryRun,
-		started:     time.Now(),
-	}
-	r.told = r.started
-	r.total.Store(-1)
-	counting, stopCounting := context.WithCancel(context.Background())
-	counted := make(chan struct{})
-	go func() {
-		defer close(counted)
-		countObjects(counting, buckets, &r.total)
-	}()
-	defer func() {
-		stopCounting()
-		<-counted
-	}()
+	defer r.countInBackground(buckets)()
 
 	if opts.DryRun {
 		r.p = &progress{}
@@ -145,26 +102,7 @@ func Run(opts Options) (*Report, error) {
 	r.workBefore = p.Done + p.Marked
 
 	if p.Stage == stageBuckets {
-		inner := filepath.Join(opts.OutDB, "metadata")
-		if _, err := os.Stat(inner); p.BucketPath != "" && err != nil {
-			return nil, fmt.Errorf("the store being rebuilt is gone from %s; remove %s to start over", inner, p.path)
-		}
-		// NewPebbleStore creates the store under <DataDir>/metadata — it is
-		// built there and hoisted afterwards so outDB matches the server's layout.
-		store, err := metadata.NewPebbleStore(metadata.PebbleOptions{
-			DataDir:   opts.OutDB,
-			Logger:    logrus.StandardLogger(),
-			DeferSync: true, // made durable at each checkpoint
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to create fresh metadata store at %s: %w", opts.OutDB, err)
-		}
-		r.store = store
-		err = r.buckets(context.Background(), buckets)
-		if closeErr := store.Close(); err == nil && closeErr != nil {
-			err = fmt.Errorf("failed to close rebuilt store: %w", closeErr)
-		}
-		if err != nil {
+		if err := r.storeBuckets(opts.OutDB, buckets); err != nil {
 			return nil, err
 		}
 		p.Stage = stageKeys
@@ -172,23 +110,8 @@ func Run(opts Options) (*Report, error) {
 			return nil, err
 		}
 	}
-
-	// Restore the encryption keys into the auth SQLite so the recovered
-	// server can decrypt (bootstrap will load them instead of generating).
 	if p.Stage == stageKeys {
-		if len(keys) > 0 {
-			restored, err := restoreKEKs(filepath.Join(opts.DataDir, "db", "maxiofs.db"), opts.BundlePath, opts.Passphrase)
-			if err != nil {
-				p.Report.Failures = append(p.Report.Failures, fmt.Sprintf("KEK restore: %v", err))
-			} else {
-				p.Report.KEKsRestored = restored
-			}
-		}
-		if err := stopping("keys"); err != nil {
-			return nil, err
-		}
-		p.Stage = stageHoist
-		if err := p.save(); err != nil {
+		if err := r.restoreKeys(opts); err != nil {
 			return nil, err
 		}
 	}
@@ -202,6 +125,110 @@ func Run(opts Options) (*Report, error) {
 		return nil, fmt.Errorf("failed to remove the recovery progress: %w", err)
 	}
 	return r.report(buckets), nil
+}
+
+// newRebuild readies a rebuild of the metadata from the objects directory:
+// the layout of its files, the keys of the bundle, and its buckets.
+func newRebuild(opts *Options) (*rebuild, []*bucketEntry, string, error) {
+	objectsRoot := opts.ObjectsRoot
+	if objectsRoot == "" {
+		objectsRoot = filepath.Join(opts.DataDir, "objects")
+	}
+	if info, err := os.Stat(objectsRoot); err != nil || !info.IsDir() {
+		return nil, nil, "", fmt.Errorf("objects directory not found at %s — is --data-dir or --storage-root correct?", objectsRoot)
+	}
+
+	if opts.OutDB == "" {
+		opts.OutDB = filepath.Join(opts.DataDir, "metadata-recovered")
+	}
+	layoutVersion, _, err := storage.ReadLayoutVersion(objectsRoot)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	keys, bundle, err := openBundle(opts.BundlePath, opts.Passphrase)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	buckets, err := discoverBuckets(objectsRoot)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	r := &rebuild{
+		objectsRoot: objectsRoot,
+		hashedKeys:  layoutVersion > 1,
+		outDB:       opts.OutDB,
+		encryptor:   encryption.NewAESGCMEncryptor(encryption.DefaultEncryptionConfig()),
+		keys:        keys,
+		verbose:     opts.Verbose,
+		dryRun:      opts.DryRun,
+		started:     time.Now(),
+	}
+	r.told = r.started
+	return r, buckets, bundle, nil
+}
+
+// countInBackground counts the objects of buckets for the progress, until
+// the function it returns is called.
+func (r *rebuild) countInBackground(buckets []*bucketEntry) func() {
+	r.total.Store(-1)
+	counting, stopCounting := context.WithCancel(context.Background())
+	counted := make(chan struct{})
+	go func() {
+		defer close(counted)
+		countObjects(counting, buckets, &r.total)
+	}()
+	return func() {
+		stopCounting()
+		<-counted
+	}
+}
+
+// storeBuckets writes the entries of the objects of buckets into a fresh
+// store at outDB, or into the one a stopped run left there.
+func (r *rebuild) storeBuckets(outDB string, buckets []*bucketEntry) error {
+	inner := filepath.Join(outDB, "metadata")
+	if _, err := os.Stat(inner); r.p.BucketPath != "" && err != nil {
+		return fmt.Errorf("the store being rebuilt is gone from %s; remove %s to start over", inner, r.p.path)
+	}
+	// NewPebbleStore creates the store under <DataDir>/metadata — it is
+	// built there and hoisted afterwards so outDB matches the server's layout.
+	store, err := metadata.NewPebbleStore(metadata.PebbleOptions{
+		DataDir:   outDB,
+		Logger:    logrus.StandardLogger(),
+		DeferSync: true, // made durable at each checkpoint
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create fresh metadata store at %s: %w", outDB, err)
+	}
+	r.store = store
+	err = r.buckets(context.Background(), buckets)
+	if closeErr := store.Close(); err == nil && closeErr != nil {
+		err = fmt.Errorf("failed to close rebuilt store: %w", closeErr)
+	}
+	return err
+}
+
+// restoreKeys puts the encryption keys of the bundle back into the auth
+// SQLite so the recovered server can decrypt: bootstrap loads them instead of
+// generating new ones.
+func (r *rebuild) restoreKeys(opts Options) error {
+	p := r.p
+	if len(r.keys) > 0 {
+		restored, err := restoreKEKs(filepath.Join(opts.DataDir, "db", "maxiofs.db"), opts.BundlePath, opts.Passphrase)
+		if err != nil {
+			p.Report.Failures = append(p.Report.Failures, fmt.Sprintf("KEK restore: %v", err))
+		} else {
+			p.Report.KEKsRestored = restored
+		}
+	}
+	if err := stopping("keys"); err != nil {
+		return err
+	}
+	p.Stage = stageHoist
+	return p.save()
 }
 
 // openBundle opens the recovery bundle at path, when there is one: its keys by
@@ -708,7 +735,6 @@ func fromMarkerSidecar(bkt *bucketEntry, markerPath string) {
 // file reads one file of a bucket into the report and, unless this is a dry
 // run, into the store: a version as one that is not the latest yet.
 func (r *rebuild) file(bkt *bucketEntry, path string) {
-	ctx := context.Background()
 	report := &r.p.Report
 	// Markers, sidecars and staging leftovers.
 	if isInternalObjectName(filepath.Base(path)) {
@@ -726,9 +752,8 @@ func (r *rebuild) file(bkt *bucketEntry, path string) {
 		report.Skipped++
 		return
 	}
-	if versionID != "" {
-		r.p.Versioned = true
-	}
+
+	r.p.Versioned = r.p.Versioned || versionID != ""
 
 	obj, class, oErr := objectFromSidecar(path, bucketPath, key, versionID, sidecar, r.encryptor, r.keys)
 	if oErr != nil {
@@ -737,37 +762,45 @@ func (r *rebuild) file(bkt *bucketEntry, path string) {
 			return
 		}
 	}
-
-	if obj.Retention != nil || obj.LegalHold {
-		r.p.Locked = true
-	}
-
-	switch class {
-	case classEncryptedVerified:
-		report.EncryptedVerified++
-	case classEncryptedUnverified:
-		report.EncryptedUnverified++
-	case classLegacyEncrypted:
-		report.LegacyEncrypted++
-	case classCustomerKey:
-		report.CustomerKey++
-	default:
-		report.Plaintext++
-	}
-	if versionID != "" {
-		report.Versions++
-	} else {
-		report.Objects++
-	}
+	r.p.Locked = r.p.Locked || obj.Retention != nil || obj.LegalHold
+	report.tally(class, versionID != "")
 
 	if r.verbose {
 		logrus.WithFields(logrus.Fields{
 			"bucket": bkt.bucketPath, "key": key, "version": versionID, "size": obj.Size,
 		}).Info("Recovered object entry")
 	}
-	if r.store == nil {
-		return
+	if r.store != nil {
+		r.storeEntry(bkt, obj, versionID)
 	}
+}
+
+// tally counts a recovered entry by how its data is kept, and as a version
+// or an object.
+func (rep *Report) tally(class objectClass, version bool) {
+	switch class {
+	case classEncryptedVerified:
+		rep.EncryptedVerified++
+	case classEncryptedUnverified:
+		rep.EncryptedUnverified++
+	case classLegacyEncrypted:
+		rep.LegacyEncrypted++
+	case classCustomerKey:
+		rep.CustomerKey++
+	default:
+		rep.Plaintext++
+	}
+	if version {
+		rep.Versions++
+	} else {
+		rep.Objects++
+	}
+}
+
+// storeEntry writes a recovered entry into the store being rebuilt.
+func (r *rebuild) storeEntry(bkt *bucketEntry, obj *metadata.ObjectMetadata, versionID string) {
+	ctx := context.Background()
+	report := &r.p.Report
 	if versionID == "" {
 		if err := r.store.PutObject(ctx, obj); err != nil {
 			report.Failures = append(report.Failures, fmt.Sprintf("put %s/%s: %v", bkt.bucketPath, obj.Key, err))
@@ -775,7 +808,7 @@ func (r *rebuild) file(bkt *bucketEntry, path string) {
 		return
 	}
 	if err := r.store.PutObjectVersion(ctx, obj, versionOf(obj, false)); err != nil {
-		report.Failures = append(report.Failures, fmt.Sprintf("put version %s/%s@%s: %v", bkt.bucketPath, key, versionID, err))
+		report.Failures = append(report.Failures, fmt.Sprintf("put version %s/%s@%s: %v", bkt.bucketPath, obj.Key, versionID, err))
 	}
 }
 

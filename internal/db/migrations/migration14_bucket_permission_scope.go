@@ -8,13 +8,11 @@ func migration14_v141_BucketPermissionScope() Migration {
 		Version:     14,
 		Description: "v1.4.1 - Scope bucket permissions by bucket tenant",
 		Up: func(tx *sql.Tx) error {
-			if _, err := tx.Exec(`
+			return execAll(tx,
+				`
 				ALTER TABLE bucket_permissions RENAME TO bucket_permissions_old
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`
+			`,
+				`
 				CREATE TABLE bucket_permissions (
 					id TEXT PRIMARY KEY,
 					bucket_name TEXT NOT NULL,
@@ -29,11 +27,8 @@ func migration14_v141_BucketPermissionScope() Migration {
 					FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
 					FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
 				)
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`
+			`,
+				`
 				INSERT INTO bucket_permissions (
 					id, bucket_name, bucket_tenant_id, user_id, tenant_id, group_id,
 					permission_level, granted_by, granted_at, expires_at
@@ -42,37 +37,16 @@ func migration14_v141_BucketPermissionScope() Migration {
 					id, bucket_name, '', user_id, tenant_id, group_id,
 					permission_level, granted_by, granted_at, expires_at
 				FROM bucket_permissions_old
-			`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`DROP TABLE bucket_permissions_old`); err != nil {
-				return err
-			}
-
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_bucket_scope ON bucket_permissions(bucket_name, bucket_tenant_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_user ON bucket_permissions(user_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_tenant ON bucket_permissions(tenant_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_group_id ON bucket_permissions(group_id)`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bucket_permissions_unique_user_scope ON bucket_permissions(bucket_name, bucket_tenant_id, user_id) WHERE user_id IS NOT NULL`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bucket_permissions_unique_tenant_scope ON bucket_permissions(bucket_name, bucket_tenant_id, tenant_id) WHERE tenant_id IS NOT NULL`); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bucket_permissions_unique_group_scope ON bucket_permissions(bucket_name, bucket_tenant_id, group_id) WHERE group_id IS NOT NULL`); err != nil {
-				return err
-			}
-
-			return nil
+			`,
+				`DROP TABLE bucket_permissions_old`,
+				`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_bucket_scope ON bucket_permissions(bucket_name, bucket_tenant_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_user ON bucket_permissions(user_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_tenant ON bucket_permissions(tenant_id)`,
+				`CREATE INDEX IF NOT EXISTS idx_bucket_permissions_group_id ON bucket_permissions(group_id)`,
+				`CREATE UNIQUE INDEX IF NOT EXISTS idx_bucket_permissions_unique_user_scope ON bucket_permissions(bucket_name, bucket_tenant_id, user_id) WHERE user_id IS NOT NULL`,
+				`CREATE UNIQUE INDEX IF NOT EXISTS idx_bucket_permissions_unique_tenant_scope ON bucket_permissions(bucket_name, bucket_tenant_id, tenant_id) WHERE tenant_id IS NOT NULL`,
+				`CREATE UNIQUE INDEX IF NOT EXISTS idx_bucket_permissions_unique_group_scope ON bucket_permissions(bucket_name, bucket_tenant_id, group_id) WHERE group_id IS NOT NULL`,
+			)
 		},
 		Down: func(tx *sql.Tx) error {
 			return nil

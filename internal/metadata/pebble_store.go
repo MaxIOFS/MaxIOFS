@@ -696,6 +696,17 @@ func (s *PebbleStore) rejectWriteToDeletedBucket(bucket string) error {
 
 // UpdateBucketMetrics atomically updates bucket object count and total size.
 func (s *PebbleStore) UpdateBucketMetrics(ctx context.Context, tenantID, bucketName string, objectCountDelta, sizeDelta int64) error {
+	// UpdatedAt dates the configuration, which nodes compare; usage is each
+	// node's own and leaves it alone.
+	return s.changeBucketUsage(tenantID, bucketName, func(b *BucketMetadata) {
+		b.ObjectCount = max(b.ObjectCount+objectCountDelta, 0)
+		b.TotalSize = max(b.TotalSize+sizeDelta, 0)
+	})
+}
+
+// changeBucketUsage rewrites a bucket's object count and size as change sets
+// them.
+func (s *PebbleStore) changeBucketUsage(tenantID, bucketName string, change func(*BucketMetadata)) error {
 	key := bucketKey(tenantID, bucketName)
 	mu := s.getBucketMetricsMutex(key)
 	mu.Lock()
@@ -708,24 +719,11 @@ func (s *PebbleStore) UpdateBucketMetrics(ctx context.Context, tenantID, bucketN
 	if err != nil {
 		return fmt.Errorf("failed to get bucket: %w", err)
 	}
-
 	var bucket BucketMetadata
 	if err := json.Unmarshal(data, &bucket); err != nil {
 		return fmt.Errorf("failed to unmarshal bucket: %w", err)
 	}
-
-	// UpdatedAt dates the configuration, which nodes compare; usage is each
-	// node's own and leaves it alone.
-	bucket.ObjectCount += objectCountDelta
-	bucket.TotalSize += sizeDelta
-
-	if bucket.ObjectCount < 0 {
-		bucket.ObjectCount = 0
-	}
-	if bucket.TotalSize < 0 {
-		bucket.TotalSize = 0
-	}
-
+	change(&bucket)
 	newData, err := json.Marshal(&bucket)
 	if err != nil {
 		return fmt.Errorf("failed to marshal bucket: %w", err)
@@ -758,61 +756,59 @@ type RetentionCounts struct {
 // RecalculateBucketStatsCounting is RecalculateBucketStats, and counts in the
 // same scan the objects whose current version a retention mode holds.
 func (s *PebbleStore) RecalculateBucketStatsCounting(ctx context.Context, tenantID, bucketName string) (RetentionCounts, error) {
-	var retained RetentionCounts
 	fullBucketPath := bucketName
 	if tenantID != "" {
 		fullBucketPath = tenantID + "/" + bucketName
 	}
-
-	lower := objectListPrefix(fullBucketPath)
-	iter, err := s.pebbleIter(lower)
+	objectCount, totalSize, retained, err := s.scanBucketUsage(ctx, fullBucketPath)
 	if err != nil {
 		return retained, err
 	}
+	return retained, s.changeBucketUsage(tenantID, bucketName, func(b *BucketMetadata) {
+		b.ObjectCount, b.TotalSize = objectCount, totalSize
+	})
+}
+
+// scanBucketUsage counts the keys a bucket holds, the bytes all their
+// versions take and the objects each retention mode holds.
+//
+// Size and count answer different questions. Every version occupies disk, so
+// size sums them all; a bucket "holds" the keys you can currently see, so
+// count is per visible key. The current entry mirrors the latest version,
+// which is why size reads the versions and not it — unless it has no version
+// ID: an object written while versioning was suspended is not among the
+// versions the key kept from before.
+func (s *PebbleStore) scanBucketUsage(ctx context.Context, fullBucketPath string) (objectCount, totalSize int64, retained RetentionCounts, err error) {
+	iter, err := s.pebbleIter(objectListPrefix(fullBucketPath))
+	if err != nil {
+		return 0, 0, retained, err
+	}
+	defer iter.Close() //nolint:errcheck
 	// One iterator serves every key: this runs over the whole bucket every few
 	// minutes, and a new one per key is most of its cost.
 	versions, err := s.pebbleIter([]byte(fmt.Sprintf("version:%s:", fullBucketPath)))
 	if err != nil {
-		_ = iter.Close()
-		return retained, err
+		return 0, 0, retained, err
 	}
 	defer versions.Close() //nolint:errcheck
 
 	now := time.Now()
-	var objectCount, totalSize int64
-	// Size and count answer different questions. Every version occupies disk, so
-	// size sums them all; a bucket "holds" the keys you can currently see, so
-	// count is per visible key. The current entry mirrors the latest version,
-	// which is why size reads the versions and not it — unless it has no
-	// version ID: an object written while versioning was suspended is not
-	// among the versions the key kept from before.
 	for iter.First(); iter.Valid(); iter.Next() {
 		// A stop waits for this scan: minutes, at millions of objects.
 		if err := ctx.Err(); err != nil {
-			_ = iter.Close()
-			return retained, err
+			return 0, 0, retained, err
 		}
 		var obj ObjectMetadata
 		if err := json.Unmarshal(iter.Value(), &obj); err != nil {
 			continue
 		}
-
 		if countsTowardBucketStorage(obj.Key, obj.ETag, obj.Size) {
 			objectCount++
 		}
-		if obj.Retention != nil && obj.Retention.RetainUntilDate.After(now) {
-			switch obj.Retention.Mode {
-			case "GOVERNANCE":
-				retained.Governance++
-			case "COMPLIANCE":
-				retained.Compliance++
-			}
-		}
-
-		entries, vErr := s.versionsOfKey(versions, fullBucketPath, obj.Key, &obj)
-		if vErr != nil {
-			_ = iter.Close()
-			return retained, vErr
+		retained.note(&obj, now)
+		entries, err := s.versionsOfKey(versions, fullBucketPath, obj.Key, &obj)
+		if err != nil {
+			return 0, 0, retained, err
 		}
 		for _, v := range entries {
 			if countsTowardBucketStorage(obj.Key, v.ETag, v.Size) {
@@ -820,38 +816,23 @@ func (s *PebbleStore) RecalculateBucketStatsCounting(ctx context.Context, tenant
 			}
 		}
 	}
-	iterErr := iter.Error()
-	_ = iter.Close()
-	if iterErr != nil {
-		return retained, fmt.Errorf("failed during bucket scan: %w", iterErr)
+	if err := iter.Error(); err != nil {
+		return 0, 0, retained, fmt.Errorf("failed during bucket scan: %w", err)
 	}
+	return objectCount, totalSize, retained, nil
+}
 
-	key := bucketKey(tenantID, bucketName)
-	mu := s.getBucketMetricsMutex(key)
-	mu.Lock()
-	defer mu.Unlock()
-
-	data, err := s.pebbleGet(key)
-	if err == pebble.ErrNotFound {
-		return retained, ErrBucketNotFound
+// note counts the retention of obj while it lasts at now.
+func (c *RetentionCounts) note(obj *ObjectMetadata, now time.Time) {
+	if obj.Retention == nil || !obj.Retention.RetainUntilDate.After(now) {
+		return
 	}
-	if err != nil {
-		return retained, err
+	switch obj.Retention.Mode {
+	case "GOVERNANCE":
+		c.Governance++
+	case "COMPLIANCE":
+		c.Compliance++
 	}
-
-	var bucket BucketMetadata
-	if err := json.Unmarshal(data, &bucket); err != nil {
-		return retained, err
-	}
-
-	bucket.ObjectCount = objectCount
-	bucket.TotalSize = totalSize
-
-	newData, err := json.Marshal(&bucket)
-	if err != nil {
-		return retained, err
-	}
-	return retained, s.setNoSync(key, newData)
 }
 
 // CacheStats reports the block cache's hits and misses since the store was

@@ -252,3 +252,18 @@ func TestUploadPartSuccessfulReplacementLeavesNoBackup(t *testing.T) {
 	requireStoredPart(t, om, backend, uploadID, 1, secondPartBody)
 	requireNoRetainedPartBackup(t, om)
 }
+
+// A part rewritten while its upload is aborted is deleted, not put back: no
+// row would ever point at it again.
+func TestAPartRewrittenAsItsUploadIsAbortedIsNotPutBack(t *testing.T) {
+	om, backend, meta, uploadID, _ := setupPartReplacement(t)
+	om.metadataStore = &partPutFailStore{Store: meta, err: metadata.ErrUploadNotFound}
+	_, err := om.UploadPart(t.Context(), uploadID, 1, strings.NewReader(secondPartBody))
+	require.ErrorIs(t, err, ErrUploadNotFound)
+	om.metadataStore = meta
+
+	exists, err := backend.PartExists(t.Context(), uploadID, 1)
+	require.NoError(t, err)
+	require.False(t, exists)
+	requireNoRetainedPartBackup(t, om)
+}

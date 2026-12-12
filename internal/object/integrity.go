@@ -122,54 +122,64 @@ func (om *objectManager) verifyObjectVersion(ctx context.Context, bucket, key st
 
 	// GetObject handles decryption transparently
 	_, reader, err := om.GetObject(ctx, bucket, key, versionID...)
+	if err != nil {
+		return openFailure(key, meta, err)
+	}
+	defer reader.Close()
+	return readBack(ctx, key, meta, reader)
+}
+
+// openFailure is what an object whose data did not open is found to be.
+func openFailure(key string, meta *metadata.ObjectMetadata, err error) *IntegrityResult {
 	var elsewhere *DataElsewhereError
-	if errors.As(err, &elsewhere) {
+	switch {
+	case errors.As(err, &elsewhere):
 		return &IntegrityResult{
 			Key:        key,
 			Status:     IntegritySkipped,
-			StoredETag: storedETag,
+			StoredETag: meta.ETag,
 			Reason:     "data held by other nodes of the cluster",
 		}
-	}
-	if errors.Is(err, ErrKeyUnavailable) {
+	case errors.Is(err, ErrKeyUnavailable):
 		// Not knowing the key is not knowing the data is damaged.
 		return &IntegrityResult{
 			Key:    key,
 			Status: IntegrityError,
 			Error:  fmt.Sprintf("the object could not be checked: %v", err),
 		}
-	}
-	if errors.Is(err, ErrObjectUnreadable) {
+	case errors.Is(err, ErrObjectUnreadable):
 		return &IntegrityResult{
 			Key:          key,
 			Status:       IntegrityCorrupted,
-			StoredETag:   storedETag,
+			StoredETag:   meta.ETag,
 			ExpectedSize: meta.Size,
 			Reason:       err.Error(),
 		}
 	}
-	if err != nil {
-		// Distinguish a missing file from other errors
-		errStr := err.Error()
-		if strings.Contains(errStr, "not found") ||
-			strings.Contains(errStr, "no such file") ||
-			strings.Contains(errStr, "does not exist") {
-			return &IntegrityResult{
-				Key:          key,
-				Status:       IntegrityMissing,
-				StoredETag:   storedETag,
-				ExpectedSize: meta.Size,
-				Reason:       "object data not found on storage",
-			}
-		}
+	// Distinguish a missing file from other errors
+	errStr := err.Error()
+	if strings.Contains(errStr, "not found") ||
+		strings.Contains(errStr, "no such file") ||
+		strings.Contains(errStr, "does not exist") {
 		return &IntegrityResult{
-			Key:    key,
-			Status: IntegrityError,
-			Error:  fmt.Sprintf("failed to open object: %v", err),
+			Key:          key,
+			Status:       IntegrityMissing,
+			StoredETag:   meta.ETag,
+			ExpectedSize: meta.Size,
+			Reason:       "object data not found on storage",
 		}
 	}
-	defer reader.Close()
+	return &IntegrityResult{
+		Key:    key,
+		Status: IntegrityError,
+		Error:  fmt.Sprintf("failed to open object: %v", err),
+	}
+}
 
+// readBack reads an object's data and compares its ETag and size with those
+// of its entry.
+func readBack(ctx context.Context, key string, meta *metadata.ObjectMetadata, reader io.Reader) *IntegrityResult {
+	storedETag := meta.ETag
 	computedETag, actualSize, err := contentETag(reader, meta.Parts)
 	if err != nil {
 		if ctx.Err() != nil {

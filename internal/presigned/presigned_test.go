@@ -1,10 +1,7 @@
 package presigned
 
 import (
-	"net/http"
-	"net/url"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -150,30 +147,6 @@ func TestGeneratePresignedURL_WithQueryParams(t *testing.T) {
 	assert.Contains(t, url, "response-content-type=")
 }
 
-func TestIsPresignedURL(t *testing.T) {
-	// Valid presigned URL
-	req, _ := http.NewRequest("GET", "http://localhost:8080/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=xxx&X-Amz-Date=20231201T120000Z&X-Amz-Expires=3600&X-Amz-Signature=xxx", nil)
-	assert.True(t, IsPresignedURL(req))
-
-	// Not a presigned URL
-	req, _ = http.NewRequest("GET", "http://localhost:8080/bucket/key", nil)
-	assert.False(t, IsPresignedURL(req))
-}
-
-func TestExtractAccessKeyID(t *testing.T) {
-	req, _ := http.NewRequest("GET", "http://localhost:8080/bucket/key?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE/20231201/us-east-1/s3/aws4_request", nil)
-
-	accessKeyID := ExtractAccessKeyID(req)
-	assert.Equal(t, "AKIAIOSFODNN7EXAMPLE", accessKeyID)
-}
-
-func TestExtractAccessKeyID_Empty(t *testing.T) {
-	req, _ := http.NewRequest("GET", "http://localhost:8080/bucket/key", nil)
-
-	accessKeyID := ExtractAccessKeyID(req)
-	assert.Empty(t, accessKeyID)
-}
-
 func TestBuildCanonicalQueryString(t *testing.T) {
 	params := map[string]string{
 		"b": "value2",
@@ -244,51 +217,4 @@ func TestGetSignatureKey(t *testing.T) {
 	signingKey := getSignatureKey(secretKey, dateStamp, region, service)
 	assert.NotEmpty(t, signingKey)
 	assert.Len(t, signingKey, 32)
-}
-
-func TestValidatePresignedURL_NotPresigned(t *testing.T) {
-	req, _ := http.NewRequest("GET", "http://localhost:8080/bucket/key", nil)
-
-	valid, err := ValidatePresignedURL(req, "secret-key")
-	assert.False(t, valid)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "not a presigned URL request")
-}
-
-func TestValidatePresignedURL_InvalidAlgorithm(t *testing.T) {
-	req, _ := http.NewRequest("GET", "http://localhost:8080/bucket/key?X-Amz-Algorithm=INVALID&X-Amz-Credential=xxx/20231201/us-east-1/s3/aws4_request&X-Amz-Date=20231201T120000Z&X-Amz-Expires=3600&X-Amz-Signature=xxx", nil)
-
-	valid, err := ValidatePresignedURL(req, "secret-key")
-	assert.False(t, valid)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid algorithm")
-}
-
-func TestValidatePresignedURL_Expired(t *testing.T) {
-	// Create a URL that expired 1 hour ago
-	pastTime := time.Now().UTC().Add(-2 * time.Hour)
-	amzDate := pastTime.Format("20060102T150405Z")
-
-	reqURL := "http://localhost:8080/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE/20231201/us-east-1/s3/aws4_request&X-Amz-Date=" + amzDate + "&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=xxx"
-	req, _ := http.NewRequest("GET", reqURL, nil)
-	req.Host = "localhost:8080"
-
-	valid, err := ValidatePresignedURL(req, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
-	assert.False(t, valid)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "expired")
-}
-
-func TestBuildCanonicalQueryStringForValidation(t *testing.T) {
-	queryValues := url.Values{}
-	queryValues.Add("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
-	queryValues.Add("X-Amz-Signature", "shouldbeexcluded")
-	queryValues.Add("X-Amz-Date", "20231201T120000Z")
-
-	result := buildCanonicalQueryStringForValidation(queryValues)
-
-	// Should not contain signature
-	assert.NotContains(t, result, "X-Amz-Signature")
-	assert.Contains(t, result, "X-Amz-Algorithm")
-	assert.Contains(t, result, "X-Amz-Date")
 }

@@ -168,6 +168,36 @@ func (om *objectManager) shardHere(meta *metadata.ObjectMetadata) (int, bool) {
 // PutShard stores shard info.Index of a write. The shard of a write older
 // than the one held here without a version is not kept.
 func (om *objectManager) PutShard(ctx context.Context, info ShardInfo, data io.Reader) error {
+	if err := om.admitShard(ctx, info); err != nil {
+		return err
+	}
+	// The shard reaches the temp file encrypted with the key it is stored with.
+	dek, envelope, err := om.newEnvelope()
+	if err != nil {
+		return err
+	}
+	tempPath, n, digest, err := om.stageShard(info, data, dek)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tempPath)
+
+	defer om.lockKey(info.Bucket, info.Key)()
+	if info.VersionID == "" {
+		current, err := om.metadataStore.GetObject(ctx, info.Bucket, info.Key)
+		if err != nil && !errors.Is(err, metadata.ErrObjectNotFound) {
+			return fmt.Errorf("failed to read the current entry: %w", err)
+		}
+		if laterWriteHere(current, time.Unix(info.LastModified, 0), info.WrittenAt) {
+			return nil
+		}
+	}
+	return om.storeSealedObject(ctx, om.shardRef(info), tempPath, info.sidecar(), n, digest, envelope)
+}
+
+// admitShard refuses a shard its layout has not, one with a version ID of
+// another form or of a bucket this node lacks, and any on a full disk.
+func (om *objectManager) admitShard(ctx context.Context, info ShardInfo) error {
 	if err := om.validateObjectName(info.Key); err != nil {
 		return err
 	}
@@ -183,44 +213,37 @@ func (om *objectManager) PutShard(ctx context.Context, info ShardInfo, data io.R
 			return err
 		}
 	}
-	if _, err := om.loadBucketMetadata(ctx, info.Bucket); err != nil {
-		return err
-	}
-	// The shard reaches the temp file encrypted with the key it is stored with.
-	dek, envelope, err := om.newEnvelope()
-	if err != nil {
-		return err
-	}
+	_, err := om.loadBucketMetadata(ctx, info.Bucket)
+	return err
+}
+
+// stageShard spools a shard, encrypted with dek, into a temp file it gives
+// with the shard's length, the one its layout gives, and its MD5.
+func (om *objectManager) stageShard(info ShardInfo, data io.Reader, dek []byte) (string, int64, string, error) {
 	tempFile, err := os.CreateTemp(om.config.Root, "maxiofs-upload-*")
 	if err != nil {
-		return fmt.Errorf("failed to create temp file: %w", err)
+		return "", 0, "", fmt.Errorf("failed to create temp file: %w", err)
 	}
-	tempPath := tempFile.Name()
-	defer os.Remove(tempPath)
-	defer tempFile.Close()
+	staged := false
+	defer func() {
+		tempFile.Close()
+		if !staged {
+			os.Remove(tempFile.Name())
+		}
+	}()
 	hasher := md5.New()
 	n, err := om.spool(tempFile, io.TeeReader(data, hasher), dek)
 	if err != nil {
-		return fmt.Errorf("failed to receive the shard: %w", err)
+		return "", 0, "", fmt.Errorf("failed to receive the shard: %w", err)
 	}
 	if want := info.Layout.ShardSize(info.CutSize()); n != want {
-		return fmt.Errorf("a shard of %d bytes is %d bytes long", want, n)
+		return "", 0, "", fmt.Errorf("a shard of %d bytes is %d bytes long", want, n)
 	}
 	if err := errors.Join(tempFile.Sync(), tempFile.Close()); err != nil {
-		return fmt.Errorf("failed to stage the shard: %w", err)
+		return "", 0, "", fmt.Errorf("failed to stage the shard: %w", err)
 	}
-
-	defer om.lockKey(info.Bucket, info.Key)()
-	if info.VersionID == "" {
-		current, err := om.metadataStore.GetObject(ctx, info.Bucket, info.Key)
-		if err != nil && !errors.Is(err, metadata.ErrObjectNotFound) {
-			return fmt.Errorf("failed to read the current entry: %w", err)
-		}
-		if laterWriteHere(current, time.Unix(info.LastModified, 0), info.WrittenAt) {
-			return nil
-		}
-	}
-	return om.storeSealedObject(ctx, om.shardRef(info), tempPath, info.sidecar(), n, hex.EncodeToString(hasher.Sum(nil)), envelope)
+	staged = true
+	return tempFile.Name(), n, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 // OpenShard opens from offset the shard this node holds of the write, layout
