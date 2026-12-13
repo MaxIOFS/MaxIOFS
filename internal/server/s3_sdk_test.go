@@ -90,8 +90,8 @@ func TestABrowsersPreflightIsAnsweredByTheBucketsCORS(t *testing.T) {
 // Object Ownership and Block Public Access as AWS has them: a new bucket has
 // its ACLs off, which refuses any ACL but the owner's and lets no ACL decide
 // access, and blocks public access in full; a bucket created with ACLs on takes
-// public ones once its Block Public Access is removed; a bucket without a
-// setting keeps them.
+// public ones once its Block Public Access is removed, and so does a new
+// bucket once its ACLs are turned on; a bucket without a setting keeps them.
 func TestObjectOwnershipTurnsACLsOffAsAWSDoes(t *testing.T) {
 	s := newClusterTestNode(t)
 	c := sdkClient(t, s)
@@ -108,12 +108,38 @@ func TestObjectOwnershipTurnsACLsOffAsAWSDoes(t *testing.T) {
 	got, err := c.GetBucketOwnershipControls(ctx, &s3.GetBucketOwnershipControlsInput{Bucket: aws.String("enforced")})
 	require.NoError(t, err)
 	assert.Equal(t, types.ObjectOwnershipBucketOwnerEnforced, got.OwnershipControls.Rules[0].ObjectOwnership, "a new bucket")
-	_, err = c.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String("enforced"), ACL: types.BucketCannedACLPublicRead})
-	assert.Equal(t, "AccessControlListNotSupported", codeOf(err))
+	// As AWS answered a new bucket (checked against it on Dec 13 2026): a write
+	// takes the owner's ACL and refuses any other before Block Public Access;
+	// PutBucketAcl and PutObjectAcl take no ACL at all, Block Public Access
+	// answering a public one first.
 	_, err = c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("enforced"), Key: aws.String("k"), Body: strings.NewReader("x"), ACL: types.ObjectCannedACLPublicRead})
-	assert.Equal(t, "AccessControlListNotSupported", codeOf(err))
-	_, err = c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("enforced"), Key: aws.String("k"), Body: strings.NewReader("x"), ACL: types.ObjectCannedACLBucketOwnerFullControl})
-	require.NoError(t, err, "the owner's ACL is taken")
+	assert.Equal(t, "AccessControlListNotSupported", codeOf(err), "a write with a public ACL")
+	for _, canned := range []types.ObjectCannedACL{types.ObjectCannedACLPrivate, types.ObjectCannedACLBucketOwnerFullControl} {
+		_, err = c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("enforced"), Key: aws.String("k"), Body: strings.NewReader("x"), ACL: canned})
+		require.NoError(t, err, "a write with the owner's ACL %s", canned)
+	}
+	_, err = c.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String("enforced"), ACL: types.BucketCannedACLPublicRead})
+	assert.Equal(t, "AccessDenied", codeOf(err), "a public bucket ACL")
+	_, err = c.PutObjectAcl(ctx, &s3.PutObjectAclInput{Bucket: aws.String("enforced"), Key: aws.String("k"), ACL: types.ObjectCannedACLPublicRead})
+	assert.Equal(t, "AccessDenied", codeOf(err), "a public object ACL")
+	_, err = c.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String("enforced"), ACL: types.BucketCannedACLPrivate})
+	assert.Equal(t, "AccessControlListNotSupported", codeOf(err), "a private bucket ACL")
+	for _, canned := range []types.ObjectCannedACL{types.ObjectCannedACLPrivate, types.ObjectCannedACLBucketOwnerFullControl} {
+		_, err = c.PutObjectAcl(ctx, &s3.PutObjectAclInput{Bucket: aws.String("enforced"), Key: aws.String("k"), ACL: canned})
+		assert.Equal(t, "AccessControlListNotSupported", codeOf(err), "an object ACL %s", canned)
+	}
+	current, err := c.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: aws.String("enforced")})
+	require.NoError(t, err)
+	for name, policy := range map[string]*types.AccessControlPolicy{
+		"granting nothing": {Owner: current.Owner, Grants: []types.Grant{}},
+		"of the owner's full control": {Owner: current.Owner, Grants: []types.Grant{{
+			Grantee: &types.Grantee{Type: types.TypeCanonicalUser, ID: current.Owner.ID}, Permission: types.PermissionFullControl}}},
+	} {
+		_, err = c.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String("enforced"), AccessControlPolicy: policy})
+		assert.Equal(t, "AccessControlListNotSupported", codeOf(err), "a bucket ACL in XML %s", name)
+		_, err = c.PutObjectAcl(ctx, &s3.PutObjectAclInput{Bucket: aws.String("enforced"), Key: aws.String("k"), AccessControlPolicy: policy})
+		assert.Equal(t, "AccessControlListNotSupported", codeOf(err), "an object ACL in XML %s", name)
+	}
 	_, err = c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("enforced-public"), ACL: types.BucketCannedACLPublicRead})
 	assert.Equal(t, "InvalidBucketAclWithObjectOwnership", codeOf(err))
 	pab, err := c.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{Bucket: aws.String("enforced")})
@@ -136,21 +162,41 @@ func TestObjectOwnershipTurnsACLsOffAsAWSDoes(t *testing.T) {
 	require.NoError(t, err)
 	api := httptest.NewServer(s.httpServer.Handler)
 	defer api.Close()
-	anonymous := func() int {
-		resp, err := http.Get(api.URL + "/writer/k")
+	anonymous := func(path string) int { // as aws --no-sign-request asks it
+		req, err := http.NewRequest(http.MethodGet, api.URL+path, nil)
+		require.NoError(t, err)
+		req.Header.Set("User-Agent", "aws-cli/2.0")
+		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	assert.Equal(t, http.StatusOK, anonymous(), "a public object, ACLs on")
+	assert.Equal(t, http.StatusOK, anonymous("/writer/k"), "a public object, ACLs on")
 	_, err = c.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{Bucket: aws.String("writer"),
 		OwnershipControls: &types.OwnershipControls{Rules: []types.OwnershipControlsRule{{ObjectOwnership: types.ObjectOwnershipBucketOwnerEnforced}}}})
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusForbidden, anonymous(), "ACLs off decide nothing")
+	assert.Equal(t, http.StatusForbidden, anonymous("/writer/k"), "ACLs off decide nothing")
 	acl, err := c.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: aws.String("writer"), Key: aws.String("k")})
 	require.NoError(t, err)
 	require.Len(t, acl.Grants, 1, "ACLs off: the owner holds everything")
 	assert.Equal(t, types.PermissionFullControl, acl.Grants[0].Permission)
+
+	// A new bucket takes ACLs later, as in AWS: its ownership first, then its
+	// Block Public Access.
+	_, err = c.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{Bucket: aws.String("enforced"),
+		OwnershipControls: &types.OwnershipControls{Rules: []types.OwnershipControlsRule{{ObjectOwnership: types.ObjectOwnershipObjectWriter}}}})
+	require.NoError(t, err)
+	_, err = c.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String("enforced"), ACL: types.BucketCannedACLPublicRead})
+	assert.Equal(t, "AccessDenied", codeOf(err), "a public ACL while public access is blocked")
+	_, err = c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: aws.String("enforced")})
+	require.NoError(t, err)
+	_, err = c.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String("enforced"), ACL: types.BucketCannedACLPublicRead})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, anonymous("/enforced"), "a public bucket is listed")
+	_, err = c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("enforced"), Key: aws.String("public"), Body: strings.NewReader("x"), ACL: types.ObjectCannedACLPublicRead})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, anonymous("/enforced/public"), "a public object is read")
+	assert.Equal(t, http.StatusForbidden, anonymous("/enforced/k"), "an object without a public ACL is not")
 
 	// A bucket ACL granting others keeps the ACLs on; no setting answers 404.
 	_, err = c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("open"), ObjectOwnership: types.ObjectOwnershipObjectWriter, ACL: types.BucketCannedACLPublicRead})

@@ -24,8 +24,8 @@ func IsPublicCannedACL(cannedACL string) bool {
 	return (&ACL{Grants: GetCannedACLGrants(cannedACL, "", "")}).IsPublic()
 }
 
-// OwnerOnly reports whether the ACL grants nothing to anyone but its owner: the
-// only ACL a bucket whose ACLs are disabled takes, as in AWS.
+// OwnerOnly reports whether the ACL grants nothing to anyone but its owner, as
+// a bucket's ACL must for its ACLs to be turned off.
 func (a *ACL) OwnerOnly() bool {
 	if a == nil {
 		return true

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -632,12 +633,14 @@ func (h *Handler) PutObjectACL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	aclData, ownerOnly, ok := h.objectACLAsked(w, r, objectKey)
+	aclData, ok := h.objectACLAsked(w, r, objectKey)
 	if !ok {
 		return
 	}
-	if !h.requireACLAllowed(w, r, bucketName, objectKey, ownerOnly) ||
-		!h.requirePublicACLAllowed(w, r, bucketName, objectKey, aclData.IsPublic()) {
+	// As PutBucketAcl: no ACL at all while ACLs are off, Block Public Access
+	// answering a public one first.
+	if !h.requirePublicACLAllowed(w, r, bucketName, objectKey, aclData.IsPublic()) ||
+		!h.requireACLAllowed(w, r, bucketName, objectKey, false) {
 		return
 	}
 
@@ -655,28 +658,27 @@ func (h *Handler) PutObjectACL(w http.ResponseWriter, r *http.Request) {
 }
 
 // objectACLAsked is the ACL a PutObjectAcl sets, a canned one or the one in
-// its body, and whether it grants to its owner alone. False when it answered
-// one that is not valid.
-func (h *Handler) objectACLAsked(w http.ResponseWriter, r *http.Request, objectKey string) (asked *object.ACL, ownerOnly, ok bool) {
+// its body. False when it answered one that is not valid.
+func (h *Handler) objectACLAsked(w http.ResponseWriter, r *http.Request, objectKey string) (asked *object.ACL, ok bool) {
 	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
 		asked = cannedObjectACL(r.Context(), cannedACL)
 		if asked == nil {
 			h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, objectKey, r)
 		}
-		return asked, acl.OwnerOnlyCannedACL(cannedACL), asked != nil
+		return asked, asked != nil
 	}
 
 	body, err := readS3ControlBody(w, r)
 	if err != nil {
 		h.writeError(w, "InvalidRequest", "Failed to read request body", objectKey, r)
-		return nil, false, false
+		return nil, false
 	}
 	defer r.Body.Close()
 	var s3ACL AccessControlPolicy
 	if err := xml.Unmarshal(body, &s3ACL); err != nil {
 		logrus.WithError(err).Error("PutObjectACL: Failed to parse XML")
 		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
-		return nil, false, false
+		return nil, false
 	}
 	asked = &object.ACL{Owner: object.Owner{ID: s3ACL.Owner.ID, DisplayName: s3ACL.Owner.DisplayName}}
 	for _, g := range s3ACL.AccessControlList.Grants {
@@ -691,7 +693,7 @@ func (h *Handler) objectACLAsked(w http.ResponseWriter, r *http.Request, objectK
 			Permission: g.Permission,
 		})
 	}
-	return asked, objectACLOwnerOnly(asked), true
+	return asked, true
 }
 
 // cannedObjectACL is the object ACL a canned ACL names, owned by the caller;
@@ -902,9 +904,10 @@ func copyHeaders(r *http.Request, directive string, sourceObj *object.Object) ht
 		headers.Set("Content-Type", ct)
 		for k, vals := range r.Header {
 			if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") {
-				headers[k] = vals
+				headers[k] = slices.Clone(vals)
 			}
 		}
+		readUserMetadata(headers)
 		for _, name := range object.StoredHeaders {
 			if v := r.Header.Get(name); v != "" {
 				headers.Set(name, v)

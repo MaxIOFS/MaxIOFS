@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GetBucketTagging` of a bucket without tags answers `404 NoSuchTagSet`, as in AWS, instead of an empty tag set.
 - A lifecycle `Date` that is not midnight GMT is refused with `InvalidArgument`, as in AWS.
 - `ListObjectsV2` answers an empty `continuation-token` with an empty `ContinuationToken`, as in AWS.
+- User metadata that is not US-ASCII is read and returned as in AWS: an RFC 2047 value is decoded, raw bytes are read as ISO-8859-1, and a value that is not US-ASCII is returned RFC 2047 encoded, Q or B and split in words as AWS does.
+- On a bucket with ACLs off, `PutBucketAcl` and `PutObjectAcl` refuse any ACL with `AccessControlListNotSupported`, as AWS; a public one gets Block Public Access's `AccessDenied` first.
 
 ## [1.12.0] - 2026-12-11
 

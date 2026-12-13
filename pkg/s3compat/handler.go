@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -1605,6 +1606,7 @@ func (h *Handler) PutObject(w http.ResponseWriter, r *http.Request) {
 		h.CopyObject(w, r)
 		return
 	}
+	readUserMetadata(r.Header)
 
 	contentEncoding := r.Header.Get("Content-Encoding")
 	decodedContentLength := r.Header.Get("X-Amz-Decoded-Content-Length")
@@ -3175,11 +3177,94 @@ func QuoteETag(etag string) string {
 
 // setUserMetadataHeaders writes x-amz-meta-* with the key as stored. Header.Set
 // would canonicalise it to X-Amz-Meta-Proyecto, and the client reads the case
-// back off the wire.
+// back off the wire. A value that is not US-ASCII is RFC 2047 encoded, as AWS
+// returns it.
 func setUserMetadataHeaders(w http.ResponseWriter, metadata map[string]string) {
 	for k, v := range metadata {
-		w.Header()["x-amz-meta-"+strings.ToLower(k)] = []string{v}
+		w.Header()["x-amz-meta-"+strings.ToLower(k)] = []string{userMetadataAnswer(v)}
 	}
+}
+
+// userMetadataAnswer is a value as AWS answers it: as is when US-ASCII, else
+// RFC 2047 encoded words, Q when most characters are US-ASCII and B when not.
+func userMetadataAnswer(v string) string {
+	ascii, other := 0, 0
+	for _, c := range v {
+		if c >= 0x7f || c < ' ' && c != '\t' {
+			other++
+		} else {
+			ascii++
+		}
+	}
+	if other == 0 {
+		return v
+	}
+	encoding := "B"
+	if ascii > other {
+		encoding = "Q"
+	}
+	return strings.Join(encodedWords([]rune(v), encoding), " ")
+}
+
+// encodedWords halves a value until each encoded word's text fits in 63
+// characters, as AWS splits it.
+// shortcut: halves by runes, AWS likely by UTF-16 units; differs only past U+FFFF.
+func encodedWords(v []rune, encoding string) []string {
+	text := encodedWordText(string(v), encoding)
+	if half := len(v) / 2; len(text) > 63 && half > 0 {
+		return append(encodedWords(v[:half], encoding), encodedWords(v[half:], encoding)...)
+	}
+	return []string{"=?UTF-8?" + encoding + "?" + text + "?="}
+}
+
+func encodedWordText(s, encoding string) string {
+	if encoding == "B" {
+		return base64.StdEncoding.EncodeToString([]byte(s))
+	}
+	var b strings.Builder
+	for i := range len(s) {
+		switch c := s[i]; {
+		case c == ' ':
+			b.WriteByte('_')
+		case c > ' ' && c < 0x7f && c != '=' && c != '?' && c != '_':
+			b.WriteByte(c)
+		default:
+			fmt.Fprintf(&b, "=%02X", c)
+		}
+	}
+	return b.String()
+}
+
+// readUserMetadata reads each x-amz-meta-* value of a client's write as AWS
+// reads it: an RFC 2047 encoded word decoded, a raw byte as the ISO-8859-1
+// character it names. Once, where the request comes in: reading a value twice
+// changes it.
+func readUserMetadata(headers http.Header) {
+	for name, values := range headers {
+		if strings.HasPrefix(strings.ToLower(name), "x-amz-meta-") {
+			for i, v := range values {
+				values[i] = userMetadataValue(v)
+			}
+		}
+	}
+}
+
+// userMetadataValue is a header value as AWS reads it.
+func userMetadataValue(v string) string {
+	for i := 0; i < len(v); i++ {
+		if v[i] >= utf8.RuneSelf {
+			runes := make([]rune, len(v))
+			for j := 0; j < len(v); j++ {
+				runes[j] = rune(v[j])
+			}
+			return string(runes)
+		}
+	}
+	decoded, err := new(mime.WordDecoder).DecodeHeader(v)
+	if err != nil {
+		return v
+	}
+	return decoded
 }
 
 // setObjectHeaders sets the headers a read of obj is sent, GET or HEAD, and
@@ -3725,17 +3810,6 @@ func (h *Handler) requireACLAllowed(w http.ResponseWriter, r *http.Request, buck
 	if errors.Is(bucket.CheckACLAllowed(r.Context(), h.bucketManager, h.resolveBucketTenantID(r, bucketName), bucketName, ownerOnly), bucket.ErrACLsDisabled) {
 		h.writeError(w, "AccessControlListNotSupported", "The bucket does not allow ACLs", resource, r)
 		return false
-	}
-	return true
-}
-
-// objectACLOwnerOnly reports whether an object ACL grants nothing to anyone but
-// its owner.
-func objectACLOwnerOnly(a *object.ACL) bool {
-	for _, g := range a.Grants {
-		if g.Grantee.Type != string(acl.GranteeTypeCanonicalUser) || g.Grantee.ID != a.Owner.ID {
-			return false
-		}
 	}
 	return true
 }

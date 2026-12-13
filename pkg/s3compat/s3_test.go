@@ -4025,7 +4025,7 @@ func TestS3DeleteObjectsDeleteMarkers(t *testing.T) {
 
 // TestS3EncodingTypeURL verifies that ?encoding-type=url percent-encodes Key,
 // Prefix, Delimiter, Marker, and NextMarker in the ListObjects (V1), ListObjectsV2,
-// and ListBucketVersions responses (I9).
+// and ListBucketVersions responses (I9); both list versions encode their Prefix, as AWS.
 func TestS3EncodingTypeURL(t *testing.T) {
 	env := setupCompleteS3Environment(t)
 	defer env.cleanup()
@@ -4079,14 +4079,21 @@ func TestS3EncodingTypeURL(t *testing.T) {
 		assert.Contains(t, body, "<EncodingType>url</EncodingType>", "EncodingType element must be present")
 	})
 
-	t.Run("ListObjects V1 with prefix containing special chars encoded", func(t *testing.T) {
+	t.Run("ListObjects V1 answers its prefix as asked, its keys encoded", func(t *testing.T) {
 		req, w := env.makeS3Request("GET", "/"+bucketName+"/?encoding-type=url&prefix=caf%C3%A9", nil)
 		env.router.ServeHTTP(w, req)
 		require.Equal(t, http.StatusOK, w.Code)
 		body := w.Body.String()
-		// The prefix itself in the response must be URL-encoded.
-		assert.Contains(t, body, "<Prefix>caf%C3%A9</Prefix>", "Prefix must be URL-encoded in response")
+		assert.Contains(t, body, "<Prefix>caf%C3%A9</Prefix>", "V1 encodes its prefix, as AWS")
+		assert.Contains(t, body, "<Key>caf%C3%A9/r%C3%A9sum%C3%A9.txt</Key>")
 		assert.Contains(t, body, "<EncodingType>url</EncodingType>")
+	})
+
+	t.Run("ListObjects V2 encodes its prefix", func(t *testing.T) {
+		req, w := env.makeS3Request("GET", "/"+bucketName+"/?list-type=2&encoding-type=url&prefix=caf%C3%A9", nil)
+		env.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), "<Prefix>caf%C3%A9</Prefix>")
 	})
 
 	t.Run("ListBucketVersions with encoding-type=url", func(t *testing.T) {

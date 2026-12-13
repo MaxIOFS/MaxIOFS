@@ -538,8 +538,10 @@ func (h *Handler) PutBucketACL(w http.ResponseWriter, r *http.Request) {
 		aclData = acl.FromS3Format(&s3ACL)
 	}
 
-	if !h.requireACLAllowed(w, r, bucketName, bucketName, aclData.OwnerOnly()) ||
-		!h.requirePublicACLAllowed(w, r, bucketName, bucketName, aclData.IsPublic()) {
+	// While ACLs are off AWS takes no ACL here at all, Block Public Access
+	// answering a public one first.
+	if !h.requirePublicACLAllowed(w, r, bucketName, bucketName, aclData.IsPublic()) ||
+		!h.requireACLAllowed(w, r, bucketName, bucketName, false) {
 		return
 	}
 

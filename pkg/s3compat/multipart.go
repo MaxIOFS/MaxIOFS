@@ -110,6 +110,7 @@ func (h *Handler) CreateMultipartUpload(w http.ResponseWriter, r *http.Request) 
 		"bucket": bucketName,
 		"object": objectKey,
 	}).Debug("S3 API: CreateMultipartUpload")
+	readUserMetadata(r.Header)
 
 	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObject) {
 		return
