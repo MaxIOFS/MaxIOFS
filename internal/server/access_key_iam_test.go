@@ -138,7 +138,7 @@ func TestIAMDeleteAccessKeyRefusals(t *testing.T) {
 	status, code = refusal(admin, url.Values{"Action": {"DeleteAccessKey"}, "AccessKeyId": {"AKIANOSUCHKEY"}})
 	assert.Equal(t, []any{http.StatusNotFound, "NoSuchEntity"}, []any{status, code})
 	status, code = refusal(iamTenantAdmin("t1-admin", "t1"), url.Values{"Action": {"DeleteAccessKey"}, "AccessKeyId": {key.AccessKeyID}, "UserName": {admin.Username}})
-	assert.Equal(t, []any{http.StatusForbidden, "AccessDenied"}, []any{status, code}, "a key of another tenant")
+	assert.Equal(t, []any{http.StatusNotFound, "NoSuchEntity"}, []any{status, code}, "a key of another tenant")
 	_, err = s.authManager.GetAccessKey(ctx, key.AccessKeyID)
 	assert.NoError(t, err, "kept")
 }

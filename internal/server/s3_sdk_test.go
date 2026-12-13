@@ -87,9 +87,11 @@ func TestABrowsersPreflightIsAnsweredByTheBucketsCORS(t *testing.T) {
 	assert.Empty(t, other.Header.Get("Access-Control-Allow-Methods"), "nothing is named to another origin")
 }
 
-// Object Ownership as AWS has it: a new bucket has its ACLs off, which refuses
-// any ACL but the owner's and lets no ACL decide access; a bucket created with
-// them on takes ACLs; a bucket without a setting keeps them.
+// Object Ownership and Block Public Access as AWS has them: a new bucket has
+// its ACLs off, which refuses any ACL but the owner's and lets no ACL decide
+// access, and blocks public access in full; a bucket created with ACLs on takes
+// public ones once its Block Public Access is removed; a bucket without a
+// setting keeps them.
 func TestObjectOwnershipTurnsACLsOffAsAWSDoes(t *testing.T) {
 	s := newClusterTestNode(t)
 	c := sdkClient(t, s)
@@ -114,9 +116,21 @@ func TestObjectOwnershipTurnsACLsOffAsAWSDoes(t *testing.T) {
 	require.NoError(t, err, "the owner's ACL is taken")
 	_, err = c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("enforced-public"), ACL: types.BucketCannedACLPublicRead})
 	assert.Equal(t, "InvalidBucketAclWithObjectOwnership", codeOf(err))
+	pab, err := c.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{Bucket: aws.String("enforced")})
+	require.NoError(t, err, "a new bucket has a Block Public Access")
+	blocked := pab.PublicAccessBlockConfiguration
+	assert.True(t, aws.ToBool(blocked.BlockPublicAcls) && aws.ToBool(blocked.IgnorePublicAcls) &&
+		aws.ToBool(blocked.BlockPublicPolicy) && aws.ToBool(blocked.RestrictPublicBuckets), "blocking everything")
+	_, err = c.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String("enforced"),
+		Policy: aws.String(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::enforced/*"}]}`)})
+	assert.Equal(t, "AccessDenied", codeOf(err), "a public policy on a new bucket")
 
 	// Created with ACLs on, its objects can be public, until the ACLs are off.
 	_, err = c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("writer"), ObjectOwnership: types.ObjectOwnershipObjectWriter})
+	require.NoError(t, err)
+	_, err = c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("writer"), Key: aws.String("k"), Body: strings.NewReader("x"), ACL: types.ObjectCannedACLPublicRead})
+	assert.Equal(t, "AccessDenied", codeOf(err), "a public ACL while public access is blocked")
+	_, err = c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: aws.String("writer")})
 	require.NoError(t, err)
 	_, err = c.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("writer"), Key: aws.String("k"), Body: strings.NewReader("x"), ACL: types.ObjectCannedACLPublicRead})
 	require.NoError(t, err)
@@ -140,6 +154,14 @@ func TestObjectOwnershipTurnsACLsOffAsAWSDoes(t *testing.T) {
 
 	// A bucket ACL granting others keeps the ACLs on; no setting answers 404.
 	_, err = c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("open"), ObjectOwnership: types.ObjectOwnershipObjectWriter, ACL: types.BucketCannedACLPublicRead})
+	assert.Equal(t, "InvalidBucketAclWithBlockPublicAccessError", codeOf(err), "a new bucket blocks public ACLs")
+	_, err = c.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String("open")})
+	require.Error(t, err, "and is not created")
+	_, err = c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("open"), ObjectOwnership: types.ObjectOwnershipObjectWriter})
+	require.NoError(t, err)
+	_, err = c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: aws.String("open")})
+	require.NoError(t, err)
+	_, err = c.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String("open"), ACL: types.BucketCannedACLPublicRead})
 	require.NoError(t, err)
 	_, err = c.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{Bucket: aws.String("open"),
 		OwnershipControls: &types.OwnershipControls{Rules: []types.OwnershipControlsRule{{ObjectOwnership: types.ObjectOwnershipBucketOwnerEnforced}}}})
@@ -224,6 +246,8 @@ func TestThePolicyStatusSaysWhetherTheBucketIsPublic(t *testing.T) {
 	ctx := context.Background()
 	_, err := c.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("status")})
 	require.NoError(t, err)
+	_, err = c.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: aws.String("status")})
+	require.NoError(t, err, "a new bucket blocks public policies")
 	_, err = c.GetBucketPolicyStatus(ctx, &s3.GetBucketPolicyStatusInput{Bucket: aws.String("status")})
 	var apiErr interface{ ErrorCode() string }
 	require.ErrorAs(t, err, &apiErr)

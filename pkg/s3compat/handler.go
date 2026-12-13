@@ -684,7 +684,7 @@ type ListBucketResultV2 struct {
 	MaxKeys               int            `xml:"MaxKeys"`
 	KeyCount              int            `xml:"KeyCount"`
 	IsTruncated           bool           `xml:"IsTruncated"`
-	ContinuationToken     string         `xml:"ContinuationToken,omitempty"`
+	ContinuationToken     *string        `xml:"ContinuationToken,omitempty"`
 	NextContinuationToken string         `xml:"NextContinuationToken,omitempty"`
 	StartAfter            string         `xml:"StartAfter,omitempty"`
 	EncodingType          string         `xml:"EncodingType,omitempty"`
@@ -945,6 +945,10 @@ func (h *Handler) createBucketRequest(w http.ResponseWriter, r *http.Request, us
 			"Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting", bucketName, r)
 	case !allowed(auth.ActionPutBucketAcl):
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
+	case createACL.IsPublic():
+		// A new bucket blocks public access, as in AWS.
+		h.writeError(w, "InvalidBucketAclWithBlockPublicAccessError",
+			"Bucket cannot have public ACLs set with BlockPublicAccess enabled", bucketName, r)
 	default:
 		return ownership, createACL, true
 	}
@@ -1035,12 +1039,13 @@ func (h *Handler) settleNewBucket(w http.ResponseWriter, r *http.Request, tenant
 		h.writeError(w, "InternalError", err.Error(), bucketName, r)
 		return false
 	}
+	if err := h.bucketManager.SetPublicAccessBlock(ctx, tenantID, bucketName, bucket.AllPublicAccessBlocked()); err != nil {
+		undo()
+		h.writeError(w, "InternalError", err.Error(), bucketName, r)
+		return false
+	}
 	if createACL == nil {
 		return true
-	}
-	if !h.requirePublicACLAllowed(w, r, bucketName, bucketName, createACL.IsPublic()) {
-		undo()
-		return false
 	}
 	if err := h.bucketManager.SetBucketACL(ctx, tenantID, bucketName, createACL); err != nil {
 		undo()
@@ -1339,17 +1344,19 @@ func (h *Handler) ListObjectsV2(w http.ResponseWriter, r *http.Request) {
 		owner = &bucketOwner
 	}
 	result := ListBucketResultV2{
-		Name:              bucketName,
-		Prefix:            asked.encode(asked.prefix),
-		Delimiter:         asked.encode(asked.delimiter),
-		MaxKeys:           asked.maxKeys,
-		KeyCount:          len(page.Objects) + len(page.CommonPrefixes),
-		IsTruncated:       page.IsTruncated,
-		ContinuationToken: continuationToken,
-		StartAfter:        asked.encode(startAfter),
-		EncodingType:      asked.encodingType,
-		CommonPrefixes:    asked.commonPrefixes(page),
-		Contents:          asked.contents(page, owner),
+		Name:           bucketName,
+		Prefix:         asked.encode(asked.prefix),
+		Delimiter:      asked.encode(asked.delimiter),
+		MaxKeys:        asked.maxKeys,
+		KeyCount:       len(page.Objects) + len(page.CommonPrefixes),
+		IsTruncated:    page.IsTruncated,
+		StartAfter:     asked.encode(startAfter),
+		EncodingType:   asked.encodingType,
+		CommonPrefixes: asked.commonPrefixes(page),
+		Contents:       asked.contents(page, owner),
+	}
+	if q.Has("continuation-token") {
+		result.ContinuationToken = &continuationToken // even empty, as AWS answers it
 	}
 	if page.IsTruncated && page.NextMarker != "" {
 		result.NextContinuationToken = base64.StdEncoding.EncodeToString([]byte(page.NextMarker))
@@ -2299,7 +2306,7 @@ var s3ErrorStatus = statusesOf(map[int][]string{
 		"InvalidDigest", "InvalidStorageClass", "KeyTooLongError", "MetadataTooLarge",
 		"InvalidEncryptionAlgorithmError", "InvalidTargetBucketForLogging", "InvalidCompressionFormat",
 		"OverMaxRecordSize", "AuthorizationQueryParametersError", "InvalidURI", "AccessControlListNotSupported",
-		"InvalidBucketAclWithObjectOwnership", "TooManyConfigurations",
+		"InvalidBucketAclWithObjectOwnership", "InvalidBucketAclWithBlockPublicAccessError", "TooManyConfigurations",
 	},
 	http.StatusUnauthorized: {
 		"Unauthorized",
@@ -2313,7 +2320,7 @@ var s3ErrorStatus = statusesOf(map[int][]string{
 		"NoSuchObjectLockConfiguration", "NoSuchLifecycleConfiguration", "NoSuchCORSConfiguration",
 		"NoSuchWebsiteConfiguration", "ServerSideEncryptionConfigurationNotFoundError",
 		"NoSuchPublicAccessBlockConfiguration", "NoSuchConfiguration", "ReplicationConfigurationNotFoundError",
-		"NoSuchVersion", "OwnershipControlsNotFoundError",
+		"NoSuchVersion", "OwnershipControlsNotFoundError", "NoSuchTagSet",
 	},
 	http.StatusMethodNotAllowed: {
 		"MethodNotAllowed",

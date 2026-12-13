@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,11 +20,12 @@ import (
 )
 
 // scrubPeer is a peer that answers the checksum batch with its entries and
-// every other request with status, and keeps what it was sent.
+// every other request with status and body, and keeps what it was sent.
 type scrubPeer struct {
 	mu        sync.Mutex
 	entries   []ChecksumEntry
 	status    int
+	body      string
 	unlisting bool
 	sent      []string
 }
@@ -44,6 +47,7 @@ func newScrubPeer(t *testing.T, status int) (*scrubPeer, *httptest.Server) {
 		}
 		p.sent = append(p.sent, r.Method+" "+endpoint)
 		w.WriteHeader(p.status)
+		_, _ = io.WriteString(w, p.body)
 	}))
 	t.Cleanup(srv.Close)
 	return p, srv
@@ -225,6 +229,83 @@ func TestTheScrubLeavesAKeyWhoseDeletionCannotBeTold(t *testing.T) {
 	assert.Empty(t, c.peer.received())
 }
 
+// newer is the peer's entry of the key with other data written later.
+func (c *scrubCase) newer() ChecksumEntry {
+	o := c.objects[0]
+	return ChecksumEntry{Key: o.Key, Found: true, ETag: `"other"`, Size: 5, LastModified: o.LastModified.Unix() + 100}
+}
+
+// data is what this node holds of key k.
+func (c *scrubCase) data(t *testing.T) string {
+	t.Helper()
+	_, body, err := c.node.objects.GetObject(c.ctx, "u", "k")
+	require.NoError(t, err)
+	defer body.Close()
+	b, err := io.ReadAll(body)
+	require.NoError(t, err)
+	return string(b)
+}
+
+// A key a peer holds written later is taken from it; one the peer fails to
+// give is left for the next round, as it was here.
+func TestTheScrubTakesANewerCopyFromThePeer(t *testing.T) {
+	for status, fixed := range map[int]bool{http.StatusOK: true, http.StatusInternalServerError: false} {
+		c := newScrubCase(t, false, status)
+		c.peer.body = "newer"
+
+		cp := c.scrub(c.ctx, 0, c.newer())
+		assert.EqualValues(t, 1, cp.DivergencesFound, status)
+		assert.Equal(t, fixed, cp.DivergencesFixed == 1, status)
+		assert.Equal(t, !fixed, cp.Unreconciled == 1, status)
+		assert.Equal(t, []string{"GET objects"}, c.peer.received(), status)
+		want := map[bool]string{true: "newer", false: "data"}[fixed]
+		assert.Equal(t, want, c.data(t), status)
+	}
+}
+
+// A newer copy whose data is not to be held here is taken as its entry alone.
+func TestTheScrubTakesTheEntryAloneOfANewerCopyHeldElsewhere(t *testing.T) {
+	c := newScrubCase(t, false, http.StatusInternalServerError)
+	entry := c.newer()
+	entry.Locations = []string{c.peerID}
+
+	cp := c.scrub(c.ctx, 0, entry)
+	assert.EqualValues(t, 1, cp.Unreconciled)
+	assert.Equal(t, []string{"GET object-entry"}, c.peer.received())
+	assert.Equal(t, "data", c.data(t))
+}
+
+// undeletable is an object manager that deletes nothing.
+type undeletable struct {
+	object.Manager
+}
+
+func (undeletable) DeleteObject(context.Context, string, string, bool, ...string) (string, error) {
+	return "", fmt.Errorf("read-only")
+}
+
+// A copy the cluster deleted after it was written, which the peer no longer
+// holds, is removed here and not sent back; one that cannot be removed is left
+// for the next round.
+func TestTheScrubRemovesACopyTheClusterDeleted(t *testing.T) {
+	for _, removable := range []bool{true, false} {
+		c := newScrubCase(t, false, http.StatusOK)
+		if !removable {
+			c.scrubber = NewAntiEntropyScrubber(undeletable{c.node.objects}, c.node.buckets, c.scrubber.mgr, newFakeRawKV())
+		}
+		deletedAt := c.objects[0].LastModified.Unix() + 60
+		require.NoError(t, RecordDeletion(c.ctx, c.scrubber.mgr.db, EntityTypeObject, ObjectTombstoneID("u", "k"), "other", deletedAt))
+
+		cp := c.scrub(c.ctx, 0, ChecksumEntry{Key: "k"})
+		assert.EqualValues(t, 1, cp.DivergencesFound, removable)
+		assert.Equal(t, removable, cp.DivergencesFixed == 1, removable)
+		assert.Equal(t, !removable, cp.Unreconciled == 1, removable)
+		assert.Empty(t, c.peer.received(), removable)
+		_, err := c.node.objects.GetObjectMetadata(c.ctx, "u", "k")
+		assert.Equal(t, removable, errors.Is(err, object.ErrObjectNotFound), removable)
+	}
+}
+
 // A scrub compares every key, and one stopped compares no more: stopped
 // before it starts, none; stopped while it waits between keys, those before.
 func TestAStoppedScrubComparesNoMore(t *testing.T) {
@@ -238,4 +319,3 @@ func TestAStoppedScrubComparesNoMore(t *testing.T) {
 	time.AfterFunc(200*time.Millisecond, cancel)
 	assert.EqualValues(t, 1, c.scrub(stopping, time.Hour).ObjectsCompared)
 }
-

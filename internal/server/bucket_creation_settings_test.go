@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/maxiofs/maxiofs/internal/auth"
+	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,6 +53,11 @@ func TestConsoleBucketCreationAsksThePermissionOfEachSetting(t *testing.T) {
 	form := `,"encryption":{"type":"AES256"},"publicAccessBlock":{"blockPublicAcls":true,"ignorePublicAcls":true,"blockPublicPolicy":true,"restrictPublicBuckets":true}`
 
 	assert.Equal(t, http.StatusOK, create("plain", form, only...), "the form as it comes")
+	assert.Equal(t, http.StatusOK, create("bare", "", only...), "a request that names no setting")
+	bare, err := s.bucketManager.GetBucketInfo(ctx, "acme", "bare")
+	require.NoError(t, err)
+	assert.Equal(t, &bucket.PublicAccessBlock{BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true,
+		RestrictPublicBuckets: true}, bare.PublicAccessBlock, "blocks public access, as in AWS")
 	refused := map[string]string{
 		"object lock":        `,"versioning":{"Status":"Enabled"},"objectLock":{"enabled":true,"mode":"COMPLIANCE","days":3650}`,
 		"versioning":         `,"versioning":{"Status":"Enabled"}`,
@@ -62,7 +68,7 @@ func TestConsoleBucketCreationAsksThePermissionOfEachSetting(t *testing.T) {
 	for name, settings := range refused {
 		assert.Equal(t, http.StatusForbidden, create("refused-"+strings.ReplaceAll(name, " ", "-"), settings, only...), name)
 	}
-	_, err := s.bucketManager.GetBucketInfo(ctx, "acme", "refused-object-lock")
+	_, err = s.bucketManager.GetBucketInfo(ctx, "acme", "refused-object-lock")
 	assert.Error(t, err, "a refused bucket is not created")
 
 	assert.Equal(t, http.StatusForbidden, create("half", refused["object lock"],

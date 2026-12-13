@@ -181,7 +181,7 @@ func TestStartEncryptionPassIsTrackedByShutdownWaitGroup(t *testing.T) {
 
 	waited := make(chan struct{})
 	go func() {
-		server.encWorkerWG.Wait()
+		server.encWorkers.wg.Wait()
 		close(waited)
 	}()
 
@@ -207,12 +207,12 @@ func TestStartEncryptionPassRejectsAfterShutdownStarts(t *testing.T) {
 	server := &Server{
 		objectManager: manager,
 	}
-	server.stopAcceptingEncryptionWorkers()
+	server.encWorkers.close()
 
 	require.False(t, server.startEncryptionPass(context.Background()))
 	assert.False(t, server.encWorkerRunning.Load(), "rejected start must clear the single-flight flag")
 
-	server.encWorkerWG.Wait()
+	server.encWorkers.wg.Wait()
 	select {
 	case <-manager.entered:
 		t.Fatal("encryption pass ran after shutdown started")

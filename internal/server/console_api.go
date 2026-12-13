@@ -3383,6 +3383,10 @@ func (s *Server) handleGrantBucketPermission(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, "Permission level is required", http.StatusBadRequest)
 		return
 	}
+	if s.outsideBucketScope(r.Context(), bucketTenantID, req.UserID, req.TenantID, req.GroupID) {
+		s.writeError(w, "A global bucket's permissions go to global users and groups; a tenant bucket's, to that tenant, its users and its groups", http.StatusBadRequest)
+		return
+	}
 	if s.refuseBeyondCaller(w, r, []string{auth.BucketLevelDocument(bucketName, req.PermissionLevel)}) {
 		return
 	}
@@ -3409,6 +3413,22 @@ func (s *Server) handleGrantBucketPermission(w http.ResponseWriter, r *http.Requ
 	s.auditBucketChange(r, bucketTenantID, bucketName, audit.EventTypePermissionsChanged, map[string]interface{}{
 		"granted": req.PermissionLevel, "user_id": req.UserID, "tenant_id": req.TenantID, "group_id": req.GroupID})
 	s.writeJSON(w, map[string]string{"message": "Permission granted successfully"})
+}
+
+// outsideBucketScope reports whether the one subject named, a user, a group or
+// a tenant, is of another tenant than the bucket: such a permission would grant
+// nothing.
+func (s *Server) outsideBucketScope(ctx context.Context, bucketTenantID, userID, tenantID, groupID string) bool {
+	switch {
+	case userID != "":
+		user, err := s.authManager.GetUser(ctx, userID)
+		return err == nil && user.TenantID != bucketTenantID
+	case groupID != "":
+		group, err := s.authManager.GetGroup(ctx, groupID)
+		return err == nil && group.TenantID != bucketTenantID
+	default:
+		return tenantID != bucketTenantID
+	}
 }
 
 func (s *Server) handleRevokeBucketPermission(w http.ResponseWriter, r *http.Request) {

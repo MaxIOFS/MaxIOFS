@@ -52,6 +52,13 @@ func iamErrorCodeOf(t *testing.T, body string) string {
 	return doc.Error.Code
 }
 
+// iamRequestIDOf is the request ID of an IAM answer.
+func iamRequestIDOf(body string) string {
+	var doc iamErrorResponse
+	_ = xml.Unmarshal([]byte(body), &doc)
+	return doc.RequestID
+}
+
 // --- routing and access control ---
 
 func TestIAMXML_ActionsAreRoutedToTheIAMHandler(t *testing.T) {
@@ -94,6 +101,8 @@ func TestIAMXML_TemporaryCredentialsCannotManageIAM(t *testing.T) {
 		"a session credential must not be able to mint identities that outlive it")
 }
 
+// A tenant administrator does not reach a user of another tenant: as in AWS,
+// the user does not exist for it, answered as a name nobody has.
 func TestIAMXML_TenantAdminCannotManageGlobalAdminIdentity(t *testing.T) {
 	tenantAdmin := iamAdmin("tenant-iam-admin")
 	tenantAdmin.TenantID = "tenant-iam-a"
@@ -112,24 +121,29 @@ func TestIAMXML_TenantAdminCannotManageGlobalAdminIdentity(t *testing.T) {
 	require.NoError(t, err)
 
 	rec := postIAMForm(t, url.Values{"Action": {"CreateAccessKey"}, "UserName": {"admin"}}, tenantAdmin)
-	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-	assert.Equal(t, "AccessDenied", iamErrorCodeOf(t, rec.Body.String()))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.Equal(t, "NoSuchEntity", iamErrorCodeOf(t, rec.Body.String()))
 
 	rec = postIAMForm(t, url.Values{"Action": {"GetUser"}, "UserName": {"admin"}}, tenantAdmin)
-	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-	assert.Equal(t, "AccessDenied", iamErrorCodeOf(t, rec.Body.String()))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.Equal(t, "NoSuchEntity", iamErrorCodeOf(t, rec.Body.String()))
+
+	nobody := postIAMForm(t, url.Values{"Action": {"GetUser"}, "UserName": {"nobody-has-this-name"}}, tenantAdmin)
+	assert.Equal(t, strings.Replace(nobody.Body.String(), "nobody-has-this-name", "admin", 1),
+		strings.Replace(rec.Body.String(), iamRequestIDOf(rec.Body.String()), iamRequestIDOf(nobody.Body.String()), 1),
+		"another tenant's user answers as one that does not exist")
 
 	rec = postIAMForm(t, url.Values{"Action": {"ListUsers"}}, tenantAdmin)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.NotContains(t, rec.Body.String(), "<UserName>admin</UserName>")
 
 	rec = postIAMForm(t, url.Values{"Action": {"ListAccessKeys"}, "UserName": {globalUser.Username}}, tenantAdmin)
-	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-	assert.Equal(t, "AccessDenied", iamErrorCodeOf(t, rec.Body.String()))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.Equal(t, "NoSuchEntity", iamErrorCodeOf(t, rec.Body.String()))
 
 	rec = postIAMForm(t, url.Values{"Action": {"DeleteAccessKey"}, "AccessKeyId": {globalKey.AccessKeyID}, "UserName": {globalUser.Username}}, tenantAdmin)
-	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-	assert.Equal(t, "AccessDenied", iamErrorCodeOf(t, rec.Body.String()))
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	assert.Equal(t, "NoSuchEntity", iamErrorCodeOf(t, rec.Body.String()))
 }
 
 func TestIsIAMAction(t *testing.T) {

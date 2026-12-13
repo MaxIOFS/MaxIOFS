@@ -58,14 +58,10 @@ func (s *Server) startEncryptionWorker(ctx context.Context) {
 		return
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
-	s.encWorkerMu.Lock()
-	if s.encWorkersClosed || s.encWorkerCancel != nil {
-		s.encWorkerMu.Unlock()
+	if !s.encWorkers.setStop(cancel) {
 		cancel()
 		return
 	}
-	s.encWorkerCancel = cancel
-	s.encWorkerMu.Unlock()
 	if !s.goEncryptionWorker("encryption periodic worker", func() {
 		runEvery(workerCtx, encWorkerInitialDelay, encWorkerRescanEvery, func() { s.runEncryptionPass(workerCtx) })
 	}) {

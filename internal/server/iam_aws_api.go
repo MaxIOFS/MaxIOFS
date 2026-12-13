@@ -1075,8 +1075,10 @@ func (s *Server) iamGetUserForCaller(r *http.Request, im auth.IAMManager, caller
 	if err != nil {
 		return nil, err
 	}
+	// As in AWS, a user of another tenant does not exist here: answered as a
+	// name nobody has, so that no name of another tenant can be found out.
 	if !callerReaches(caller, user) {
-		return nil, auth.ErrAccessDenied
+		return nil, fmt.Errorf("%w: user %q", auth.ErrIAMNoSuchEntity, userName)
 	}
 	return user, nil
 }

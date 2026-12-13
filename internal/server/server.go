@@ -128,15 +128,10 @@ type Server struct {
 	serverCtx               context.Context // lifecycle context, set in Start()
 	shuttingDown            atomic.Bool
 	encWorkerRunning        atomic.Bool // single-flight guard for the encryption worker pass
-	encWorkerCancel         context.CancelFunc
-	encWorkerMu             sync.Mutex
-	encWorkersClosed        bool
-	encWorkerWG             sync.WaitGroup
-	workersMu               sync.Mutex
-	workersClosed           bool
-	workers                 sync.WaitGroup // background workers that write to the stores
-	clusterBgOnce           sync.Once      // ensures cluster background services start exactly once
-	oauthCodeStore          sync.Map       // one-time OAuth exchange codes, keyed by random hex, TTL 60s
+	encWorkers              workerGroup
+	workers                 workerGroup // background workers that write to the stores
+	clusterBgOnce           sync.Once   // ensures cluster background services start exactly once
+	oauthCodeStore          sync.Map    // one-time OAuth exchange codes, keyed by random hex, TTL 60s
 }
 
 var errServerShuttingDown = errors.New("server is shutting down")
@@ -150,62 +145,69 @@ func (s *Server) backgroundContext() context.Context {
 	return context.Background()
 }
 
+// workerGroup runs background goroutines. Once closed it starts no more, so
+// shutdown can wait for the running ones.
+type workerGroup struct {
+	mu     sync.Mutex
+	closed bool
+	stop   context.CancelFunc // called on close
+	wg     sync.WaitGroup
+}
+
+// start runs fn unless the group is closed, and reports whether it did. kind
+// names the group in the log.
+func (g *workerGroup) start(kind, name string, fn func()) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		logrus.WithField("worker", name).Debug("Rejected " + kind + " worker after shutdown started")
+		return false
+	}
+	g.wg.Add(1)
+	go func() {
+		defer g.wg.Done()
+		fn()
+	}()
+	return true
+}
+
+// setStop keeps cancel to be called on close. It is false, and keeps nothing,
+// when the group is closed or already has one.
+func (g *workerGroup) setStop(cancel context.CancelFunc) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed || g.stop != nil {
+		return false
+	}
+	g.stop = cancel
+	return true
+}
+
+// close starts no more workers and calls the stop kept.
+func (g *workerGroup) close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closed = true
+	if g.stop != nil {
+		g.stop()
+	}
+}
+
 // goWorker runs a background worker and records it. Shutdown waits for every
 // worker to return before closing the stores: Pebble panics on use after close,
 // so a worker still writing while the store shuts down takes the process down
 // with it.
 func (s *Server) goWorker(name string, fn func()) bool {
-	s.workersMu.Lock()
-	if s.workersClosed {
-		s.workersMu.Unlock()
-		logrus.WithField("worker", name).Debug("Rejected background worker after shutdown started")
-		return false
-	}
-	s.workers.Add(1)
-	s.workersMu.Unlock()
-
-	go func() {
-		defer s.workers.Done()
-		fn()
-	}()
-	return true
-}
-
-func (s *Server) stopAcceptingWorkers() {
-	s.workersMu.Lock()
-	s.workersClosed = true
-	s.workersMu.Unlock()
+	return s.workers.start("background", name, fn)
 }
 
 func (s *Server) goEncryptionWorker(name string, fn func()) bool {
-	s.encWorkerMu.Lock()
-	if s.encWorkersClosed {
-		s.encWorkerMu.Unlock()
-		logrus.WithField("worker", name).Debug("Rejected encryption worker after shutdown started")
-		return false
-	}
-	s.encWorkerWG.Add(1)
-	s.encWorkerMu.Unlock()
-
-	go func() {
-		defer s.encWorkerWG.Done()
-		fn()
-	}()
-	return true
-}
-
-func (s *Server) stopAcceptingEncryptionWorkers() {
-	s.encWorkerMu.Lock()
-	s.encWorkersClosed = true
-	if s.encWorkerCancel != nil {
-		s.encWorkerCancel()
-	}
-	s.encWorkerMu.Unlock()
+	return s.encWorkers.start("encryption", name, fn)
 }
 
 func (s *Server) stopEncryptionWorkers() {
-	s.stopAcceptingEncryptionWorkers()
-	s.encWorkerWG.Wait()
+	s.encWorkers.close()
+	s.encWorkers.wg.Wait()
 }
 
 func (s *Server) componentRegistry() *registry {
@@ -1303,8 +1305,8 @@ func (s *Server) enableClusterTLS() error {
 func (s *Server) shutdown() error {
 	logrus.Info("Shutting down servers")
 	s.shuttingDown.Store(true)
-	s.stopAcceptingWorkers()
-	s.stopAcceptingEncryptionWorkers()
+	s.workers.close()
+	s.encWorkers.close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1318,7 +1320,7 @@ func (s *Server) shutdown() error {
 	}
 
 	s.stopEncryptionWorkers()
-	s.workers.Wait()
+	s.workers.wg.Wait()
 
 	// Stop cluster manager
 	if s.clusterManager != nil {

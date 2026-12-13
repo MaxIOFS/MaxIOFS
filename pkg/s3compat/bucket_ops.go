@@ -335,6 +335,10 @@ func (h *Handler) GetBucketTagging(w http.ResponseWriter, r *http.Request) {
 		h.writeBucketError(w, r, bucketName, err)
 		return
 	}
+	if len(bucketData.Tags) == 0 {
+		h.writeError(w, "NoSuchTagSet", "The TagSet does not exist", bucketName, r)
+		return
+	}
 
 	// Build TagSet response
 	type Tag struct {
@@ -358,13 +362,8 @@ func (h *Handler) GetBucketTagging(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	if bucketData.Tags != nil && len(bucketData.Tags) > 0 {
-		for key, value := range bucketData.Tags {
-			response.TagSet.Tags = append(response.TagSet.Tags, Tag{
-				Key:   key,
-				Value: value,
-			})
-		}
+	for key, value := range bucketData.Tags {
+		response.TagSet.Tags = append(response.TagSet.Tags, Tag{Key: key, Value: value})
 	}
 
 	h.writeXMLResponse(w, http.StatusOK, response)

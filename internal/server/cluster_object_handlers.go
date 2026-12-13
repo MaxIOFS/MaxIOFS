@@ -20,54 +20,24 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// handleReceiveAccessKeySync handles incoming access key synchronization from other nodes
+// handleReceiveAccessKeySync stores an access key another node sends.
 // POST /api/internal/cluster/access-key-sync
 func (s *Server) handleReceiveAccessKeySync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	receiveRow(s, w, r, accessKeySyncs)
+}
 
-	// Get source node ID from context (set by auth middleware)
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
+var accessKeySyncs = syncedRow[cluster.AccessKeyData]{
+	entityType: cluster.EntityTypeAccessKey, noun: "access key", field: "access_key_id",
+	id:     func(k *cluster.AccessKeyData) string { return k.AccessKeyID },
+	fields: func(k *cluster.AccessKeyData) logrus.Fields { return logrus.Fields{"user_id": k.UserID} },
+	store:  (*Server).storeSyncedAccessKey,
+}
 
-	// Parse access key data from JSON body
-	var accessKeyData cluster.AccessKeyData
-
-	if err := json.NewDecoder(r.Body).Decode(&accessKeyData); err != nil {
-		logrus.WithError(err).Error("Failed to decode access key data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"access_key_id":  accessKeyData.AccessKeyID,
-		"user_id":        accessKeyData.UserID,
-	}).Info("Receiving access key from synchronization")
-
-	// Skip if this entity has been deleted (tombstone exists)
-	// A deletion that cannot be checked is not overwritten: the peer sends again.
-	hasDeletion, checkErr := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeAccessKey, accessKeyData.AccessKeyID)
-	if checkErr != nil {
-		logrus.WithError(checkErr).WithField("access_key_id", accessKeyData.AccessKeyID).Warn("Synced access key not stored: its deletion could not be checked")
-		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
-		return
-	}
-	if hasDeletion {
-		logrus.WithField("access_key_id", accessKeyData.AccessKeyID).Debug("Skipping sync for deleted access key (tombstone exists)")
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
-		return
-	}
-
-	// A copy whose status changed later than this node's wins; at the same
-	// second turning the key off wins, so the nodes agree. The last use known
-	// here is kept.
-	query := `
+// storeSyncedAccessKey stores a key another node sends. A copy whose status
+// changed later than this node's wins; at the same second turning the key off
+// wins, so the nodes agree. The last use known here is kept.
+func (s *Server) storeSyncedAccessKey(ctx context.Context, k *cluster.AccessKeyData) error {
+	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO access_keys
 		(access_key_id, secret_access_key, user_id, status, created_at, last_used, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -80,212 +50,60 @@ func (s *Server) handleReceiveAccessKeySync(w http.ResponseWriter, r *http.Reque
 			last_used = MAX(COALESCE(access_keys.last_used, 0), COALESCE(excluded.last_used, 0))
 		WHERE excluded.updated_at > access_keys.updated_at
 			OR (excluded.updated_at = access_keys.updated_at AND excluded.status = 'inactive')
-	`
-
-	_, err := s.db.ExecContext(ctx, query,
-		accessKeyData.AccessKeyID,
-		accessKeyData.SecretAccessKey,
-		accessKeyData.UserID,
-		accessKeyData.Status,
-		accessKeyData.CreatedAt,
-		accessKeyData.LastUsed,
-		accessKeyData.UpdatedAt,
-	)
-
-	if err != nil {
-		logrus.WithError(err).Error("Failed to store access key")
-		http.Error(w, fmt.Sprintf("Failed to store access key: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"access_key_id": accessKeyData.AccessKeyID,
-		"user_id":       accessKeyData.UserID,
-	}).Info("Access key synchronized successfully")
-
-	// Return success
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success": true,
-		"message": "Access key synchronized successfully",
-	})
+	`, k.AccessKeyID, k.SecretAccessKey, k.UserID, k.Status, k.CreatedAt, k.LastUsed, k.UpdatedAt)
+	return err
 }
 
-// handleReceiveBucketPermissionSync handles incoming bucket permission synchronization from other nodes
+// handleReceiveBucketPermissionSync stores a bucket permission another node sends.
 // POST /api/internal/cluster/bucket-permission-sync
 func (s *Server) handleReceiveBucketPermissionSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	receiveRow(s, w, r, bucketPermissionSyncs)
+}
 
-	// Get source node ID from context (set by auth middleware)
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
+var bucketPermissionSyncs = syncedRow[cluster.BucketPermissionData]{
+	entityType: cluster.EntityTypeBucketPermission, noun: "bucket permission", field: "permission_id",
+	id:     func(p *cluster.BucketPermissionData) string { return p.ID },
+	fields: func(p *cluster.BucketPermissionData) logrus.Fields { return logrus.Fields{"bucket": p.BucketName} },
+	store:  (*Server).storeSyncedBucketPermission,
+}
 
-	// Parse permission data from JSON body
-	var permissionData struct {
-		ID              string  `json:"id"`
-		BucketName      string  `json:"bucket_name"`
-		BucketTenantID  string  `json:"bucket_tenant_id"`
-		UserID          *string `json:"user_id,omitempty"`
-		TenantID        *string `json:"tenant_id,omitempty"`
-		PermissionLevel string  `json:"permission_level"`
-		GrantedBy       string  `json:"granted_by"`
-		GrantedAt       int64   `json:"granted_at"`
-		ExpiresAt       *int64  `json:"expires_at,omitempty"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&permissionData); err != nil {
-		logrus.WithError(err).Error("Failed to decode permission data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"permission_id":  permissionData.ID,
-		"bucket":         permissionData.BucketName,
-	}).Info("Receiving bucket permission from synchronization")
-
-	// Skip if this entity has been deleted (tombstone exists)
-	// A deletion that cannot be checked is not overwritten: the peer sends again.
-	hasDeletion, checkErr := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeBucketPermission, permissionData.ID)
-	if checkErr != nil {
-		logrus.WithError(checkErr).WithField("permission_id", permissionData.ID).Warn("Synced bucket permission not stored: its deletion could not be checked")
-		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
-		return
-	}
-	if hasDeletion {
-		logrus.WithField("permission_id", permissionData.ID).Debug("Skipping sync for deleted bucket permission (tombstone exists)")
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
-		return
-	}
-
-	// Upsert permission in database (INSERT OR REPLACE)
-	query := `
+func (s *Server) storeSyncedBucketPermission(ctx context.Context, p *cluster.BucketPermissionData) error {
+	_, err := s.db.ExecContext(ctx, `
 		INSERT OR REPLACE INTO bucket_permissions
 		(id, bucket_name, bucket_tenant_id, user_id, tenant_id, permission_level, granted_by, granted_at, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err := s.db.ExecContext(ctx, query,
-		permissionData.ID,
-		permissionData.BucketName,
-		permissionData.BucketTenantID,
-		permissionData.UserID,
-		permissionData.TenantID,
-		permissionData.PermissionLevel,
-		permissionData.GrantedBy,
-		permissionData.GrantedAt,
-		permissionData.ExpiresAt,
-	)
-
-	if err != nil {
-		logrus.WithError(err).Error("Failed to store bucket permission")
-		http.Error(w, fmt.Sprintf("Failed to store permission: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"permission_id": permissionData.ID,
-		"bucket":        permissionData.BucketName,
-	}).Info("Bucket permission synchronized successfully")
-
-	// Return success
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success": true,
-		"message": "Bucket permission synchronized successfully",
-	})
+	`, p.ID, p.BucketName, p.BucketTenantID, p.UserID, p.TenantID, p.PermissionLevel, p.GrantedBy, p.GrantedAt, p.ExpiresAt)
+	return err
 }
 
-// handleReceiveIDPProviderSync handles incoming IDP provider synchronization from other nodes
+// handleReceiveIDPProviderSync stores an identity provider another node sends.
 // POST /api/internal/cluster/idp-provider-sync
 func (s *Server) handleReceiveIDPProviderSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	receiveRow(s, w, r, idpProviderSyncs)
+}
 
-	// Get source node ID from context (set by auth middleware)
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
+var idpProviderSyncs = syncedRow[cluster.IDPProviderData]{
+	entityType: cluster.EntityTypeIDPProvider, noun: "IDP provider", field: "provider_id",
+	id:        func(p *cluster.IDPProviderData) string { return p.ID },
+	changedAt: func(p *cluster.IDPProviderData) int64 { return p.UpdatedAt },
+	fields: func(p *cluster.IDPProviderData) logrus.Fields {
+		return logrus.Fields{"provider_name": p.Name, "provider_type": p.Type}
+	},
+	store: (*Server).storeSyncedIDPProvider,
+}
 
-	// Parse IDP provider data from JSON body
-	var providerData struct {
-		ID        string `json:"id"`
-		Name      string `json:"name"`
-		Type      string `json:"type"`
-		TenantID  string `json:"tenant_id"`
-		Status    string `json:"status"`
-		Config    string `json:"config"`
-		CreatedBy string `json:"created_by"`
-		CreatedAt int64  `json:"created_at"`
-		UpdatedAt int64  `json:"updated_at"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&providerData); err != nil {
-		logrus.WithError(err).Error("Failed to decode IDP provider data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"provider_id":    providerData.ID,
-		"provider_name":  providerData.Name,
-		"provider_type":  providerData.Type,
-	}).Info("Receiving IDP provider from synchronization")
-
-	// Skip a copy older than a deletion this node recorded.
-	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeIDPProvider, providerData.ID, providerData.UpdatedAt)
-	if checkErr != nil {
-		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
-		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
-		return
-	}
-	if superseded {
-		logrus.WithField("provider_id", providerData.ID).Debug("Skipping sync for deleted IDP provider (tombstone exists)")
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
-		return
-	}
-
-	// Handle NULL tenant_id
-	// New here, or changed later than this node's copy: last writer wins.
-	if _, err := s.db.ExecContext(ctx, `
+// storeSyncedIDPProvider stores a provider new here, or changed later than
+// this node's copy: last writer wins.
+func (s *Server) storeSyncedIDPProvider(ctx context.Context, p *cluster.IDPProviderData) error {
+	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO identity_providers (id, name, type, tenant_id, status, config, created_by, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name, type = excluded.type, tenant_id = excluded.tenant_id,
 			status = excluded.status, config = excluded.config, updated_at = excluded.updated_at
 		WHERE excluded.updated_at > identity_providers.updated_at
-	`, providerData.ID, providerData.Name, providerData.Type, nullableString(providerData.TenantID),
-		providerData.Status, providerData.Config, providerData.CreatedBy, providerData.CreatedAt, providerData.UpdatedAt); err != nil {
-		logrus.WithError(err).Error("Failed to store IDP provider")
-		http.Error(w, fmt.Sprintf("Failed to sync provider: %v", err), http.StatusInternalServerError)
-		return
-	}
-	logrus.WithFields(logrus.Fields{
-		"provider_id":   providerData.ID,
-		"provider_name": providerData.Name,
-	}).Info("IDP provider synchronized successfully")
-
-	// Return success
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success": true,
-		"message": "IDP provider synchronized successfully",
-	})
+	`, p.ID, p.Name, p.Type, nullableString(p.TenantID), p.Status, p.Config, p.CreatedBy, p.CreatedAt, p.UpdatedAt)
+	return err
 }
 
 // handleReceiveIDPProviderDeleteSync handles incoming IDP provider deletion from cluster sync
@@ -294,68 +112,30 @@ func (s *Server) handleReceiveIDPProviderDeleteSync(w http.ResponseWriter, r *ht
 	s.receiveDeletion(w, r, idpProviderDeletions)
 }
 
-// handleReceiveGroupMappingSync handles incoming IDP group mapping synchronization from other nodes
+// handleReceiveGroupMappingSync stores an IDP group mapping another node sends.
 // POST /api/internal/cluster/group-mapping-sync
 func (s *Server) handleReceiveGroupMappingSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	receiveRow(s, w, r, groupMappingSyncs)
+}
 
-	// Get source node ID from context (set by auth middleware)
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
+var groupMappingSyncs = syncedRow[cluster.GroupMappingData]{
+	entityType: cluster.EntityTypeGroupMapping, noun: "group mapping", field: "mapping_id",
+	id:        func(m *cluster.GroupMappingData) string { return m.ID },
+	changedAt: func(m *cluster.GroupMappingData) int64 { return m.UpdatedAt },
+	fields: func(m *cluster.GroupMappingData) logrus.Fields {
+		return logrus.Fields{"provider_id": m.ProviderID, "external_group": m.ExternalGroupName}
+	},
+	store: (*Server).storeSyncedGroupMapping,
+}
 
-	// Parse group mapping data from JSON body
-	var mappingData struct {
-		ID                string `json:"id"`
-		ProviderID        string `json:"provider_id"`
-		ExternalGroup     string `json:"external_group"`
-		ExternalGroupName string `json:"external_group_name"`
-		Role              string `json:"role"`
-		TenantID          string `json:"tenant_id"`
-		AutoSync          bool   `json:"auto_sync"`
-		LastSyncedAt      int64  `json:"last_synced_at"`
-		CreatedAt         int64  `json:"created_at"`
-		UpdatedAt         int64  `json:"updated_at"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&mappingData); err != nil {
-		logrus.WithError(err).Error("Failed to decode group mapping data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
-	logrus.WithFields(logrus.Fields{
-		"source_node_id": sourceNodeID,
-		"mapping_id":     mappingData.ID,
-		"provider_id":    mappingData.ProviderID,
-		"external_group": mappingData.ExternalGroupName,
-	}).Info("Receiving group mapping from synchronization")
-
-	// Skip a copy older than a deletion this node recorded.
-	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeGroupMapping, mappingData.ID, mappingData.UpdatedAt)
-	if checkErr != nil {
-		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
-		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
-		return
-	}
-	if superseded {
-		logrus.WithField("mapping_id", mappingData.ID).Debug("Skipping sync for deleted group mapping (tombstone exists)")
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
-		return
-	}
-
-	// Handle NULL tenant_id
+// storeSyncedGroupMapping stores a mapping new here, or changed later than
+// this node's copy: last writer wins. A mapping never synced keeps no time.
+func (s *Server) storeSyncedGroupMapping(ctx context.Context, m *cluster.GroupMappingData) error {
 	var lastSyncedAt interface{}
-	if mappingData.LastSyncedAt > 0 {
-		lastSyncedAt = mappingData.LastSyncedAt
+	if m.LastSyncedAt > 0 {
+		lastSyncedAt = m.LastSyncedAt
 	}
-	// New here, or changed later than this node's copy: last writer wins.
-	if _, err := s.db.ExecContext(ctx, `
+	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO idp_group_mappings (id, provider_id, external_group, external_group_name,
 			role, tenant_id, auto_sync, last_synced_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -365,25 +145,9 @@ func (s *Server) handleReceiveGroupMappingSync(w http.ResponseWriter, r *http.Re
 			tenant_id = excluded.tenant_id, auto_sync = excluded.auto_sync,
 			last_synced_at = excluded.last_synced_at, updated_at = excluded.updated_at
 		WHERE excluded.updated_at > idp_group_mappings.updated_at
-	`, mappingData.ID, mappingData.ProviderID, mappingData.ExternalGroup, mappingData.ExternalGroupName,
-		mappingData.Role, nullableString(mappingData.TenantID), mappingData.AutoSync, lastSyncedAt,
-		mappingData.CreatedAt, mappingData.UpdatedAt); err != nil {
-		logrus.WithError(err).Error("Failed to store group mapping")
-		http.Error(w, fmt.Sprintf("Failed to sync mapping: %v", err), http.StatusInternalServerError)
-		return
-	}
-	logrus.WithFields(logrus.Fields{
-		"mapping_id":     mappingData.ID,
-		"external_group": mappingData.ExternalGroupName,
-	}).Info("Group mapping synchronized successfully")
-
-	// Return success
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success": true,
-		"message": "Group mapping synchronized successfully",
-	})
+	`, m.ID, m.ProviderID, m.ExternalGroup, m.ExternalGroupName,
+		m.Role, nullableString(m.TenantID), m.AutoSync, lastSyncedAt, m.CreatedAt, m.UpdatedAt)
+	return err
 }
 
 // handleReceiveGroupMappingDeleteSync handles incoming group mapping deletion from cluster sync

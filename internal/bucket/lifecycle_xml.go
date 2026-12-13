@@ -471,11 +471,15 @@ func lifecycleTransitionFromXML(t LifecycleTransitionXML) (LifecycleTransition, 
 	return transition, nil
 }
 
-// lifecycleDate reads a date of a rule: an ISO 8601 time, or a day.
+// lifecycleDate reads a date of a rule: an ISO 8601 time, or a day, at
+// midnight GMT as S3 asks.
 func lifecycleDate(s string) (time.Time, error) {
 	for _, layout := range []string{time.RFC3339, "2006-01-02"} {
 		if t, err := time.Parse(layout, s); err == nil {
-			return t.UTC(), nil
+			if t = t.UTC(); !t.Equal(t.Truncate(24 * time.Hour)) {
+				return time.Time{}, refuse(lifecycleInvalid, "'Date' must be at midnight GMT")
+			}
+			return t, nil
 		}
 	}
 	return time.Time{}, refuse(lifecycleInvalid, "Invalid date: %q", s)

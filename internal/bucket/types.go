@@ -232,6 +232,12 @@ type PublicAccessBlock struct {
 	RestrictPublicBuckets bool `json:"restrictPublicBuckets"`
 }
 
+// AllPublicAccessBlocked is the Block Public Access a bucket a client creates
+// has, as in AWS: everything blocked.
+func AllPublicAccessBlocked() *PublicAccessBlock {
+	return &PublicAccessBlock{BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true}
+}
+
 // OwnershipControlsConfig represents S3 bucket ownership controls configuration.
 // ObjectOwnership controls how object ownership is managed for the bucket.
 // Valid values: BucketOwnerEnforced (ACLs disabled), BucketOwnerPreferred, ObjectWriter.

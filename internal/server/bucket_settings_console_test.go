@@ -49,7 +49,7 @@ func TestABucketsSettingsChangesAreAudited(t *testing.T) {
 		s.policyRequestFacts(handler).ServeHTTP(rec, req)
 		return rec
 	}
-	rec := ask(s.handleCreateBucket, `{"name":"settings","versioning":{"Status":"Enabled"},"objectLock":{"enabled":true}}`, "s3:*")
+	rec := ask(s.handleCreateBucket, `{"name":"settings","versioning":{"Status":"Enabled"},"objectLock":{"enabled":true},"publicAccessBlock":{}}`, "s3:*")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, http.StatusConflict, ask(s.handlePutBucketVersioning, `{"status":"Suspended"}`, "s3:*").Code)
 	const (

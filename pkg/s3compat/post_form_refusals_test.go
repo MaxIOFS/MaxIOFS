@@ -41,7 +41,7 @@ func TestPresignedPost_AFormThatCannotBeReadIsRefused(t *testing.T) {
 		"a credential that is not one": {map[string]string{"x-amz-credential": "only/three/parts"}, "InvalidRequest"},
 		"a key that does not exist":    {map[string]string{"x-amz-credential": "AKIANOSUCHKEY/20260101/us-east-1/s3/aws4_request"}, "InvalidAccessKeyId"},
 		"no signature fields":          {map[string]string{"x-amz-algorithm": ""}, "InvalidRequest"},
-		"a v2 key that does not exist": {map[string]string{"x-amz-algorithm": "", "AWSAccessKeyId": "AKIANOSUCHKEY"}, "InvalidAccessKeyId"},
+		"a v2 key that does not exist": {map[string]string{"x-amz-algorithm": "", "AWSAccessKeyId": "AKIANOSUCHKEY", "signature": "x"}, "InvalidAccessKeyId"},
 	} {
 		code, body := post(refused.fields)
 		assert.NotEqual(t, http.StatusNoContent, code, name)

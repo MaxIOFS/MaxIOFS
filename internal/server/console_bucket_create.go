@@ -272,9 +272,7 @@ func configureNewBucket(info *bucket.Bucket, req *createBucketRequest) {
 		info.ObjectLock = objectLockOf(req.ObjectLock)
 	}
 	info.Encryption = cmp.Or(req.Encryption, &bucket.EncryptionConfig{Type: "AES256"})
-	if req.PublicAccessBlock != nil {
-		info.PublicAccessBlock = req.PublicAccessBlock
-	}
+	info.PublicAccessBlock = cmp.Or(req.PublicAccessBlock, bucket.AllPublicAccessBlocked())
 	if req.Lifecycle != nil {
 		info.Lifecycle = req.Lifecycle
 	}

@@ -61,9 +61,9 @@ func TestShutdownWaitsForRotatingKEKCheckpoint(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.shutdown() }()
 	require.Eventually(t, func() bool {
-		s.encWorkerMu.Lock()
-		defer s.encWorkerMu.Unlock()
-		return s.encWorkersClosed
+		s.encWorkers.mu.Lock()
+		defer s.encWorkers.mu.Unlock()
+		return s.encWorkers.closed
 	}, time.Second, time.Millisecond)
 	require.False(t, s.goEncryptionWorker("late rotation", func() { t.Error("late worker ran") }))
 	select {

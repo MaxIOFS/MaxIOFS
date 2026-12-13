@@ -107,7 +107,7 @@ func TestRotateKEKEndpoint(t *testing.T) {
 	w = httptest.NewRecorder()
 	server.handleRotateKEK(w, req)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	server.encWorkerWG.Wait()
+	server.encWorkers.wg.Wait()
 
 	var resp struct {
 		Data struct {

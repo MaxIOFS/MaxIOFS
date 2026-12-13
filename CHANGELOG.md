@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - A request without credentials no longer deletes an object because the object's own ACL grants WRITE to everyone, not even with Block Public Access on: only the bucket's policy and ACL decide it, as in AWS.
 - The versioning of a bucket with Object Lock can no longer be suspended while the bucket's configuration cannot be read.
+- In the IAM API a user of another tenant answers `NoSuchEntity`, as in AWS, instead of `AccessDenied`, which told that the name exists.
+- A bucket created through the S3 API blocks all public access, as in AWS, and a public ACL on creation is refused with `InvalidBucketAclWithBlockPublicAccessError`. Existing buckets keep their setting.
 
 ### Fixed
 - Realtime replication sends every write and delete: multipart uploads, copies, form uploads, batch deletes and what the console does were left out.
@@ -26,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - S3 Select reads a CSV divided by tabs or spaces with empty fields, one that repeats a column name, and delimiters of more than one byte.
 - A cluster sync resumed after the bucket it stopped in was deleted sends every object of the other buckets, and keeps the count of objects it sent before.
 - The console's object search by tag finds an object whose latest version was deleted, by the tags of the version that took its place.
+- A bucket permission for a tenant, user or group outside the bucket's tenant (a global bucket's go to global users and groups) is refused with `400` instead of being saved without granting anything.
+- A form upload's policy is read as in AWS: `expiration` and `conditions` only as written, a malformed policy or condition answered `400 InvalidPolicyDocument`, a form without its signature `400 InvalidArgument`, and field names in any case.
+- `GetBucketTagging` of a bucket without tags answers `404 NoSuchTagSet`, as in AWS, instead of an empty tag set.
+- A lifecycle `Date` that is not midnight GMT is refused with `InvalidArgument`, as in AWS.
+- `ListObjectsV2` answers an empty `continuation-token` with an empty `ContinuationToken`, as in AWS.
 
 ## [1.12.0] - 2026-12-11
 

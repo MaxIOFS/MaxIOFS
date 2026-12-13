@@ -30,7 +30,7 @@ func TestGoWorker_ShutdownWaitsForWorkersToReturn(t *testing.T) {
 
 	waited := make(chan struct{})
 	go func() {
-		s.workers.Wait()
+		s.workers.wg.Wait()
 		close(waited)
 	}()
 
@@ -68,32 +68,32 @@ func TestGoWorker_TracksEveryWorker(t *testing.T) {
 		2*time.Second, 10*time.Millisecond)
 
 	close(release)
-	s.workers.Wait()
+	s.workers.wg.Wait()
 }
 
 func TestGoWorker_RejectsAfterShutdownStarts(t *testing.T) {
 	s := &Server{}
-	s.stopAcceptingWorkers()
+	s.workers.close()
 
 	var ran atomic.Bool
 	assert.False(t, s.goWorker("late worker", func() {
 		ran.Store(true)
 	}))
 
-	s.workers.Wait()
+	s.workers.wg.Wait()
 	assert.False(t, ran.Load(), "late worker must not run after shutdown starts")
 }
 
 func TestEncryptionWorker_RejectsAfterShutdownStarts(t *testing.T) {
 	s := &Server{}
-	s.stopAcceptingEncryptionWorkers()
+	s.encWorkers.close()
 
 	var ran atomic.Bool
 	assert.False(t, s.goEncryptionWorker("late encryption worker", func() {
 		ran.Store(true)
 	}))
 
-	s.encWorkerWG.Wait()
+	s.encWorkers.wg.Wait()
 	assert.False(t, ran.Load(), "late encryption worker must not run after shutdown starts")
 }
 

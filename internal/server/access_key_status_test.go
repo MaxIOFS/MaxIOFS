@@ -81,8 +81,8 @@ func TestAnAccessKeyTurnedOffOpensNothingUntilTurnedOn(t *testing.T) {
 }
 
 // IAM UpdateAccessKey names a key of the user it names, or of the caller when
-// it names none, and a status as AWS spells it; a key of another tenant's
-// user is not the caller's to change.
+// it names none, and a status as AWS spells it; a user of another tenant does
+// not exist for the caller.
 func TestIAMUpdateAccessKeyRefusals(t *testing.T) {
 	s := auditedNode(t)
 	ctx := context.Background()
@@ -119,7 +119,7 @@ func TestIAMUpdateAccessKeyRefusals(t *testing.T) {
 		{"a status AWS does not spell so", admin, form(key.AccessKeyID, "inactive"), http.StatusBadRequest, "ValidationError"},
 		{"no such key", admin, form("AKIANOSUCHKEY", "Inactive"), http.StatusNotFound, "NoSuchEntity"},
 		{"a key of another user than the caller", admin, form(svcKey.AccessKeyID, "Inactive"), http.StatusNotFound, "NoSuchEntity"},
-		{"a key of another tenant", tenantAdmin, form(key.AccessKeyID, "Inactive", admin.Username), http.StatusForbidden, "AccessDenied"},
+		{"a key of another tenant", tenantAdmin, form(key.AccessKeyID, "Inactive", admin.Username), http.StatusNotFound, "NoSuchEntity"},
 	} {
 		rec := postIAMFormTo(t, s, tc.form, tc.caller)
 		assert.Equal(t, []any{tc.status, tc.code}, []any{rec.Code, iamErrorCodeOf(t, rec.Body.String())}, tc.name)

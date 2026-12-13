@@ -75,7 +75,7 @@ func TestAReconciliationThatFailsIsRunAgain(t *testing.T) {
 		require.NoError(t, err)
 		s := &Server{metadataStore: store, config: &config.Config{Storage: config.StorageConfig{Root: filepath.Join(dir, "objects")}}}
 		s.startUncleanShutdownReconcile(context.Background())
-		s.workers.Wait()
+		s.workers.wg.Wait()
 		return store
 	}
 	require.NoError(t, start().Close())

@@ -2293,6 +2293,14 @@ func TestBucketTagging(t *testing.T) {
 	// Create bucket
 	err := env.bucketManager.CreateBucket(ctx, env.tenantID, bucketName, env.userID)
 	require.NoError(t, err)
+	// A bucket without tags has no TagSet, as in AWS.
+	noTagSet := func(t *testing.T) {
+		req, w := env.makeS3Request("GET", "/"+bucketName+"?tagging", nil)
+		env.router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusNotFound, w.Code)
+		assert.Contains(t, w.Body.String(), "<Code>NoSuchTagSet</Code>")
+	}
+	t.Run("GetBucketTagging without tags", noTagSet)
 
 	t.Run("PutBucketTagging", func(t *testing.T) {
 		taggingXML := []byte(`<?xml version="1.0" encoding="UTF-8"?>
@@ -2322,6 +2330,7 @@ func TestBucketTagging(t *testing.T) {
 		env.router.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusNoContent, w.Code, "Should delete bucket tagging successfully")
 	})
+	t.Run("GetBucketTagging once deleted", noTagSet)
 }
 
 // TestBucketACL tests bucket ACL operations (Get/Put)
@@ -3319,6 +3328,20 @@ func TestS3ListObjectsV2(t *testing.T) {
 		assert.Contains(t, w.Body.String(), "<MaxKeys>1000</MaxKeys>")
 	})
 
+	// An empty continuation-token is answered as asked, as AWS answers it.
+	t.Run("An empty continuation-token is echoed", func(t *testing.T) {
+		req, w := env.makeS3Request("GET", "/"+bucketName+"/?list-type=2&continuation-token=", nil)
+		env.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), "<ContinuationToken></ContinuationToken>")
+	})
+	t.Run("No continuation-token is not answered", func(t *testing.T) {
+		req, w := env.makeS3Request("GET", "/"+bucketName+"/?list-type=2", nil)
+		env.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.NotContains(t, w.Body.String(), "<ContinuationToken>")
+	})
+
 	// ── invalid continuation-token returns InvalidArgument ────────────────────
 	t.Run("Invalid continuation-token returns InvalidArgument", func(t *testing.T) {
 		req, w := env.makeS3Request("GET", "/"+bucketName+"/?list-type=2&continuation-token=!!not-base64!!", nil)
@@ -3364,9 +3387,10 @@ func TestS3CreateBucketConflict(t *testing.T) {
 	defer env.cleanup()
 
 	bucketName := "conflict-test-bucket"
-	w := env.sendSigned("PUT", "/"+bucketName, nil, map[string]string{
-		"x-amz-object-ownership": "ObjectWriter", "x-amz-acl": "public-read"})
+	w := env.sendSigned("PUT", "/"+bucketName, nil, map[string]string{"x-amz-object-ownership": "ObjectWriter"})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, http.StatusNoContent, env.sendSigned("DELETE", "/"+bucketName+"?publicAccessBlock", nil, nil).Code)
+	require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/"+bucketName+"?acl", nil, map[string]string{"x-amz-acl": "public-read"}).Code)
 	require.True(t, env.bucketACLIsPublic(t, bucketName))
 	require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/"+bucketName+"/kept", []byte("data"), nil).Code)
 

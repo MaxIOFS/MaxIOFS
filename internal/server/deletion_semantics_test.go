@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -338,6 +339,44 @@ func TestSyncedCopiesAreOrderedAgainstDeletions(t *testing.T) {
 		c.send(w, fromPeer(t, http.MethodPost, "/sync", c.body(deleted)))
 		require.Less(t, w.Code, 300, "%s: %s", c.name, w.Body.String())
 		assert.True(t, hasRow(t, s, `SELECT COUNT(*) FROM `+c.table+` WHERE id = ?`, c.id), "%s changed in the second of its deletion", c.name)
+	}
+}
+
+// A deleted access key is never taken back from a peer, however late its copy
+// changed: a key that comes back opens what its deletion closed.
+func TestADeletedAccessKeyIsNotTakenBackByALaterCopy(t *testing.T) {
+	s := newClusterTestNode(t)
+	ctx := context.Background()
+	user := consoleUserOf(t, s, "svc", "", auth.RoleUser)
+	const deleted = 1_000_000
+	require.NoError(t, cluster.RecordDeletion(ctx, s.db, cluster.EntityTypeAccessKey, "AKDELETEDKEY", "peer", deleted))
+
+	w := httptest.NewRecorder()
+	s.handleReceiveAccessKeySync(w, fromPeer(t, http.MethodPost, "/sync", cluster.AccessKeyData{
+		AccessKeyID: "AKDELETEDKEY", SecretAccessKey: "x", UserID: user.ID, Status: auth.AccessKeyStatusActive,
+		CreatedAt: 1, UpdatedAt: deleted + 100}))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.False(t, hasRow(t, s, `SELECT COUNT(*) FROM access_keys WHERE access_key_id = ?`, "AKDELETEDKEY"))
+}
+
+// A group mapping a peer sends keeps the time its group was last synced, and
+// none when it never was.
+func TestASyncedGroupMappingKeepsWhenItsGroupWasLastSynced(t *testing.T) {
+	s := newClusterTestNode(t)
+	w := httptest.NewRecorder()
+	s.handleReceiveIDPProviderSync(w, fromPeer(t, http.MethodPost, "/sync", map[string]any{
+		"id": "idp-m", "name": "idp-m", "type": "ldap", "status": "active", "config": "{}", "created_by": "admin", "created_at": 1, "updated_at": 1}))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	for id, synced := range map[string]int64{"never": 0, "once": 1_700_000_000} {
+		w := httptest.NewRecorder()
+		s.handleReceiveGroupMappingSync(w, fromPeer(t, http.MethodPost, "/sync", map[string]any{
+			"id": id, "provider_id": "idp-m", "external_group": "cn=" + id, "role": "user",
+			"last_synced_at": synced, "created_at": 1, "updated_at": 1}))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var stored sql.NullInt64
+		require.NoError(t, s.db.QueryRow(`SELECT last_synced_at FROM idp_group_mappings WHERE id = ?`, id).Scan(&stored))
+		assert.Equal(t, synced > 0, stored.Valid, id)
+		assert.Equal(t, synced, stored.Int64, id)
 	}
 }
 

@@ -13,91 +13,25 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// handleReceiveTenantSync handles incoming tenant synchronization requests from other nodes
+// handleReceiveTenantSync stores a tenant another node sends.
 // This endpoint is authenticated with HMAC signatures
 func (s *Server) handleReceiveTenantSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	// Get source node ID from context (set by auth middleware)
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	// Parse tenant data from request body
-	var tenantData syncedTenant
-
-	if err := json.NewDecoder(r.Body).Decode(&tenantData); err != nil {
-		logrus.WithError(err).Error("Failed to decode tenant data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"tenant_id":      tenantData.ID,
-		"tenant_name":    tenantData.Name,
-		"source_node_id": sourceNodeID,
-	}).Info("Receiving tenant synchronization")
-
-	// Skip a copy older than a deletion this node recorded.
-	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeTenant, tenantData.ID, tenantData.UpdatedAt)
-	if checkErr != nil {
-		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
-		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
-		return
-	}
-	if superseded {
-		logrus.WithField("tenant_id", tenantData.ID).Debug("Skipping sync for deleted tenant (tombstone exists)")
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
-		return
-	}
-
-	// Upsert tenant in local database
-	if err := s.upsertTenant(ctx, &tenantData); err != nil {
-		logrus.WithError(err).WithField("tenant_id", tenantData.ID).Error("Failed to upsert tenant")
-		http.Error(w, fmt.Sprintf("Failed to sync tenant: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"tenant_id":   tenantData.ID,
-		"tenant_name": tenantData.Name,
-	}).Info("Tenant synchronized successfully")
-
-	// Return success
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success": true,
-		"message": "Tenant synchronized successfully",
-	})
+	receiveRow(s, w, r, tenantSyncs)
 }
 
-// syncedTenant is a tenant as another node sends it.
-type syncedTenant struct {
-	ID                      string            `json:"id"`
-	Name                    string            `json:"name"`
-	DisplayName             string            `json:"display_name"`
-	Description             string            `json:"description"`
-	Status                  string            `json:"status"`
-	MaxAccessKeys           int               `json:"max_access_keys"`
-	MaxStorageBytes         int64             `json:"max_storage_bytes"`
-	MaxBandwidthBytesPerSec int64             `json:"max_bandwidth_bytes_per_sec"`
-	CurrentStorageBytes     int64             `json:"current_storage_bytes"`
-	MaxBuckets              int               `json:"max_buckets"`
-	CurrentBuckets          int               `json:"current_buckets"`
-	Metadata                map[string]string `json:"metadata"`
-	CreatedAt               int64             `json:"created_at"`
-	UpdatedAt               int64             `json:"updated_at"`
+var tenantSyncs = syncedRow[cluster.TenantData]{
+	entityType: cluster.EntityTypeTenant, noun: "tenant", field: "tenant_id",
+	id:        func(t *cluster.TenantData) string { return t.ID },
+	changedAt: func(t *cluster.TenantData) int64 { return t.UpdatedAt },
+	fields:    func(t *cluster.TenantData) logrus.Fields { return logrus.Fields{"tenant_name": t.Name} },
+	store:     (*Server).upsertTenant,
 }
 
 // upsertTenant stores a tenant another node sends: new here, or changed later
 // than this node's copy, on the sender's times. Usage is what this node
 // stores, never another's. A tenant named as one here under another ID is
 // refused: taking its ID would leave the buckets of one without a tenant.
-func (s *Server) upsertTenant(ctx context.Context, tenant *syncedTenant) error {
+func (s *Server) upsertTenant(ctx context.Context, tenant *cluster.TenantData) error {
 	metadataJSON, err := json.Marshal(tenant.Metadata)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
@@ -134,66 +68,18 @@ func (s *Server) upsertTenant(ctx context.Context, tenant *syncedTenant) error {
 	return nil
 }
 
-// handleReceiveUserSync handles incoming user synchronization requests from other nodes
+// handleReceiveUserSync stores a user another node sends.
 // This endpoint is authenticated with HMAC signatures
 func (s *Server) handleReceiveUserSync(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	receiveRow(s, w, r, userSyncs)
+}
 
-	// Get source node ID from context (set by auth middleware)
-	sourceNodeID, ok := ctx.Value("cluster_node_id").(string)
-	if !ok {
-		logrus.Warn("Cluster node ID not found in context")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	// Parse user data from request body
-	var userData cluster.UserData
-
-	if err := json.NewDecoder(r.Body).Decode(&userData); err != nil {
-		logrus.WithError(err).Error("Failed to decode user data")
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"user_id":        userData.ID,
-		"username":       userData.Username,
-		"source_node_id": sourceNodeID,
-	}).Info("Receiving user synchronization")
-
-	// Skip a copy older than a deletion this node recorded.
-	superseded, checkErr := cluster.DeletionSupersedes(ctx, s.db, cluster.EntityTypeUser, userData.ID, userData.UpdatedAt)
-	if checkErr != nil {
-		logrus.WithError(checkErr).Warn("Synced change not stored: its deletion could not be checked")
-		http.Error(w, "Failed to check for a deletion", http.StatusInternalServerError)
-		return
-	}
-	if superseded {
-		logrus.WithField("user_id", userData.ID).Debug("Skipping sync for deleted user (tombstone exists)")
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Skipped (deleted)"})
-		return
-	}
-
-	// Upsert user in local database
-	if err := s.upsertUser(ctx, &userData); err != nil {
-		logrus.WithError(err).WithField("user_id", userData.ID).Error("Failed to upsert user")
-		http.Error(w, fmt.Sprintf("Failed to sync user: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"user_id":  userData.ID,
-		"username": userData.Username,
-	}).Info("User synchronized successfully")
-
-	// Return success
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success": true,
-		"message": "User synchronized successfully",
-	})
+var userSyncs = syncedRow[cluster.UserData]{
+	entityType: cluster.EntityTypeUser, noun: "user", field: "user_id",
+	id:        func(u *cluster.UserData) string { return u.ID },
+	changedAt: func(u *cluster.UserData) int64 { return u.UpdatedAt },
+	fields:    func(u *cluster.UserData) logrus.Fields { return logrus.Fields{"username": u.Username} },
+	store:     (*Server).upsertUser,
 }
 
 // upsertUser takes a user another node sent when it changed after this node's

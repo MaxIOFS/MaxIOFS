@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -94,7 +95,8 @@ func TestBlockPublicAcls_PutBucketACL(t *testing.T) {
 }
 
 // The canned ACL a bucket is created with is its ACL, as in AWS, and asks
-// s3:PutBucketAcl; only a bucket created with its ACLs on takes a public one. A
+// s3:PutBucketAcl; only a bucket created with its ACLs on takes one that grants
+// others, and none takes a public one: a new bucket blocks public access. A
 // bucket refused its ACL is not created.
 func TestCreateBucketKeepsItsCannedACL(t *testing.T) {
 	env := setupCompleteS3Environment(t)
@@ -112,8 +114,14 @@ func TestCreateBucketKeepsItsCannedACL(t *testing.T) {
 	all := []string{"s3:CreateBucket", "s3:PutBucketAcl", "s3:PutBucketOwnershipControls"}
 
 	w := create("canned-public", "public-read", "ObjectWriter", all...)
+	assert.Equal(t, http.StatusBadRequest, w.Code, "a new bucket blocks public ACLs")
+	assert.Contains(t, w.Body.String(), "InvalidBucketAclWithBlockPublicAccessError")
+	w = create("canned-logs", "log-delivery-write", "ObjectWriter", all...)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.True(t, env.bucketACLIsPublic(t, "canned-public"), "public-read on creation, ACLs on")
+	got, err := env.bucketManager.GetBucketACL(context.Background(), env.tenantID, "canned-logs")
+	require.NoError(t, err)
+	assert.True(t, slices.ContainsFunc(got.(*acl.ACL).Grants, func(g acl.Grant) bool { return g.Grantee.URI == acl.GroupLogDelivery }),
+		"log-delivery-write on creation, ACLs on")
 
 	w = create("canned-enforced", "public-read", "", all...)
 	assert.Equal(t, http.StatusBadRequest, w.Code, "ACLs off by default")
@@ -126,7 +134,7 @@ func TestCreateBucketKeepsItsCannedACL(t *testing.T) {
 		"an Object Ownership without s3:PutBucketOwnershipControls")
 	assert.Equal(t, http.StatusBadRequest, create("canned-invalid", "everyone", "", all...).Code,
 		"a value that is no canned ACL")
-	for _, name := range []string{"canned-enforced", "canned-denied", "ownership-denied", "canned-invalid"} {
+	for _, name := range []string{"canned-public", "canned-enforced", "canned-denied", "ownership-denied", "canned-invalid"} {
 		_, err := env.bucketManager.GetBucketInfo(context.Background(), env.tenantID, name)
 		assert.ErrorIs(t, err, bucket.ErrBucketNotFound, name)
 	}

@@ -450,18 +450,25 @@ func TestPresignedPost_TheFormIsHeldToItsPolicy(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, post(nil, map[string]string{"x-amz-meta-owner": "eva"}).Code, "a field the policy does not name")
 	assert.Equal(t, http.StatusForbidden, post(nil, map[string]string{"success_action_redirect": "https://example.com/"}).Code, "a redirect the policy does not name")
 	assert.Equal(t, http.StatusNoContent, post(nil, map[string]string{"x-ignore-note": "anything"}).Code, "an x-ignore- field")
-	assert.Equal(t, http.StatusForbidden, post([]interface{}{[]interface{}{"matches", "$key", "doc"}}, nil).Code, "a condition S3 does not define")
 	for name, condition := range map[string]interface{}{
-		"another bucket":                map[string]string{"bucket": "another"},
-		"a field that was not sent":     map[string]string{"x-amz-meta-owner": "ana"},
-		"eq with how the key begins":    []interface{}{"eq", "$key", "doc"},
-		"a value that is not text":      []interface{}{"starts-with", "$key", 3},
-		"a field without its dollar":    []interface{}{"eq", "key", "doc.txt"},
-		"an operator without its value": []interface{}{"eq", "$key"},
-		"an operand too many":           []interface{}{"eq", "$key", "doc.txt", "doc.txt"},
-		"a condition that is text":      "doc.txt",
+		"another bucket":             map[string]string{"bucket": "another"},
+		"a field that was not sent":  map[string]string{"x-amz-meta-owner": "ana"},
+		"eq with how the key begins": []interface{}{"eq", "$key", "doc"},
 	} {
 		assert.Equal(t, http.StatusForbidden, post([]interface{}{condition}, nil).Code, name)
+	}
+	// A condition S3 does not define is a malformed policy.
+	for name, condition := range map[string]interface{}{
+		"a condition S3 does not define": []interface{}{"matches", "$key", "doc"},
+		"a value that is not text":       []interface{}{"starts-with", "$key", 3},
+		"a field without its dollar":     []interface{}{"eq", "key", "doc.txt"},
+		"an operator without its value":  []interface{}{"eq", "$key"},
+		"an operand too many":            []interface{}{"eq", "$key", "doc.txt", "doc.txt"},
+		"a condition that is text":       "doc.txt",
+	} {
+		w := post([]interface{}{condition}, nil)
+		assert.Equal(t, http.StatusBadRequest, w.Code, name)
+		assert.Contains(t, w.Body.String(), "InvalidPolicyDocument", name)
 	}
 }
 
@@ -556,13 +563,16 @@ func TestAnAnonymousFormUploadIsDecidedAsAnAnonymousPut(t *testing.T) {
 	assert.False(t, stored("closed", "a.txt"), "a private bucket")
 
 	require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/open-acl", nil, map[string]string{
-		"x-amz-object-ownership": "ObjectWriter", "x-amz-acl": "public-read-write"}).Code)
+		"x-amz-object-ownership": "ObjectWriter"}).Code)
+	require.Equal(t, http.StatusNoContent, env.sendSigned("DELETE", "/open-acl?publicAccessBlock", nil, nil).Code)
+	require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/open-acl?acl", nil, map[string]string{"x-amz-acl": "public-read-write"}).Code)
 	w = post("open-acl", map[string]string{"key": "a.txt", "acl": "public-read", "Content-Type": "text/plain"})
 	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
 	assert.True(t, stored("open-acl", "a.txt"), "WRITE to everyone in the bucket ACL")
 	assert.True(t, env.objectACLIsPublic(t, "open-acl", "a.txt"), "the form's acl")
 
 	require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/open-policy", nil, nil).Code)
+	require.Equal(t, http.StatusNoContent, env.sendSigned("DELETE", "/open-policy?publicAccessBlock", nil, nil).Code)
 	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*",` +
 		`"Action":"s3:PutObject","Resource":"arn:aws:s3:::open-policy/uploads/*"}]}`
 	require.Equal(t, http.StatusNoContent, env.sendSigned("PUT", "/open-policy?policy", []byte(policy), nil).Code)

@@ -749,7 +749,7 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 
 // field is the value of a field of the form, "" when it has none.
 func (f *postForm) field(name string) string {
-	if vs := f.Value[name]; len(vs) > 0 {
+	if vs := f.Value[strings.ToLower(name)]; len(vs) > 0 {
 		return vs[0]
 	}
 	return ""
@@ -844,7 +844,11 @@ func (h *Handler) postFormPolicy(w http.ResponseWriter, r *http.Request, bucketN
 		}
 	}
 	minLen, maxLen, err := checkPostPolicy(conditions, bucketName, fields)
-	if err != nil {
+	switch {
+	case errors.Is(err, errPostPolicyMalformed):
+		h.writeError(w, "InvalidPolicyDocument", err.Error(), bucketName, r)
+		return r, 0, 0, false
+	case err != nil:
 		h.writeError(w, "AccessDenied", "Invalid according to Policy: "+err.Error(), bucketName, r)
 		return r, 0, 0, false
 	}
@@ -974,7 +978,8 @@ func (h *Handler) signedPostForm(w http.ResponseWriter, r *http.Request, bucketN
 }
 
 // readPostPolicy is a form's policy, unexpired; else the S3 error and its
-// message. RFC 3339 takes an expiration with milliseconds too.
+// message. Its keys are read as written, as AWS reads them. RFC 3339 takes an
+// expiration with milliseconds too.
 func readPostPolicy(policyB64 string) (policy postPolicy, code, msg string) {
 	if policyB64 == "" {
 		return policy, "InvalidPolicyDocument", "Missing policy field"
@@ -983,12 +988,22 @@ func readPostPolicy(policyB64 string) (policy postPolicy, code, msg string) {
 	if err != nil {
 		return policy, "InvalidPolicyDocument", "policy is not valid base64"
 	}
-	if err := json.Unmarshal(policyJSON, &policy); err != nil {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(policyJSON, &doc); err != nil {
 		return policy, "InvalidPolicyDocument", "policy is not valid JSON: " + err.Error()
 	}
+	if json.Unmarshal(doc["expiration"], &policy.Expiration) != nil {
+		return policy, "InvalidPolicyDocument", "Invalid Policy: Policy missing expiration."
+	}
+	if json.Unmarshal(doc["conditions"], &policy.Conditions) != nil {
+		return policy, "InvalidPolicyDocument", "Invalid Policy: Policy missing conditions."
+	}
 	expiry, err := time.Parse(time.RFC3339, policy.Expiration)
-	if err != nil || time.Now().UTC().After(expiry) {
-		return policy, "AccessDenied", "Policy has expired"
+	if err != nil {
+		return policy, "InvalidPolicyDocument", "Invalid Policy: Invalid 'expiration' value: '" + policy.Expiration + "'"
+	}
+	if time.Now().UTC().After(expiry) {
+		return policy, "AccessDenied", "Invalid according to Policy: Policy expired."
 	}
 	return policy, "", ""
 }
@@ -997,6 +1012,13 @@ func readPostPolicy(policyB64 string) (policy postPolicy, code, msg string) {
 // (HMAC-SHA1), and gives the access key that signed it; else the S3 error
 // and its message.
 func (h *Handler) verifyPostSignature(r *http.Request, field func(string) string, isV4 bool, policyB64 string) (accessKey, code, msg string) {
+	signatureField := "signature"
+	if isV4 {
+		signatureField = "x-amz-signature"
+	}
+	if field(signatureField) == "" {
+		return "", "InvalidArgument", "Bucket POST must contain a field named '" + signatureField + "'."
+	}
 	var secretKey, expected, given string
 	var err error
 	if isV4 {
@@ -1065,7 +1087,8 @@ func (h *Handler) readPostForm(r *http.Request) (*postForm, error) {
 		if err != nil {
 			return form, err
 		}
-		name := part.FormName()
+		// Field names in any case, as S3 takes them.
+		name := strings.ToLower(part.FormName())
 		switch name {
 		case "":
 			continue
@@ -1106,6 +1129,10 @@ var postFieldsOutsidePolicy = map[string]bool{
 	"x-amz-date": true, "x-amz-security-token": true,
 }
 
+// errPostPolicyMalformed is a condition of a POST policy that S3 does not
+// define: a bad request, not a form refused by its policy.
+var errPostPolicyMalformed = errors.New("Invalid Policy")
+
 // checkPostPolicy holds a POST form to the conditions its signer wrote, as S3
 // does: every condition is met, and every field of the form is named by one,
 // so the holder of the form adds nothing the signer did not allow. fields are
@@ -1139,6 +1166,9 @@ type postConditions struct {
 func (p *postConditions) hold(raw json.RawMessage) error {
 	var exact map[string]interface{}
 	if json.Unmarshal(raw, &exact) == nil {
+		if len(exact) != 1 {
+			return fmt.Errorf("%w: a condition names one field", errPostPolicyMalformed)
+		}
 		for field, v := range exact {
 			want, ok := v.(string)
 			if err := p.require(field, func(got string) bool { return ok && got == want }); err != nil {
@@ -1150,7 +1180,7 @@ func (p *postConditions) hold(raw json.RawMessage) error {
 
 	var list []interface{}
 	if json.Unmarshal(raw, &list) != nil || len(list) != 3 {
-		return fmt.Errorf("a condition is not one S3 defines")
+		return fmt.Errorf("%w: a condition is not one S3 defines", errPostPolicyMalformed)
 	}
 	op, _ := list[0].(string)
 	switch strings.ToLower(op) {
@@ -1160,7 +1190,7 @@ func (p *postConditions) hold(raw json.RawMessage) error {
 		p.minLen, p.maxLen = int64(toFloat64(list[1])), int64(toFloat64(list[2]))
 		return nil
 	}
-	return fmt.Errorf("a condition is not one S3 defines")
+	return fmt.Errorf("%w: a condition is not one S3 defines", errPostPolicyMalformed)
 }
 
 // holdField refuses the form when its field is not value, or does not start
@@ -1170,7 +1200,7 @@ func (p *postConditions) holdField(op string, field, value interface{}) error {
 	want, isValue := value.(string)
 	name, named := strings.CutPrefix(name, "$")
 	if !isField || !isValue || !named {
-		return fmt.Errorf("a %s condition is malformed", op)
+		return fmt.Errorf("%w: a %s condition is malformed", errPostPolicyMalformed, op)
 	}
 	return p.require(name, func(got string) bool {
 		return got == want || (!strings.EqualFold(op, "eq") && strings.HasPrefix(got, want))
