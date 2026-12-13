@@ -464,7 +464,7 @@ aws iam --endpoint-url http://maxiofs:8080 create-access-key --user-name backup-
 | Group | Actions |
 |-------|---------|
 | Identities | `CreateUser`, `DeleteUser`, `GetUser`, `ListUsers` |
-| Credentials | `CreateAccessKey`, `DeleteAccessKey`, `ListAccessKeys` |
+| Credentials | `CreateAccessKey`, `DeleteAccessKey`, `ListAccessKeys`, `UpdateAccessKey`, `GetAccessKeyLastUsed` |
 | Managed policies | `CreatePolicy`, `GetPolicy`, `ListPolicies`, `DeletePolicy` |
 | Policy versions | `CreatePolicyVersion`, `GetPolicyVersion`, `ListPolicyVersions`, `DeletePolicyVersion`, `SetDefaultPolicyVersion` |
 | Inline policies | `Put`/`Get`/`Delete`/`List` + `UserPolicy` / `RolePolicy` / `GroupPolicy` |
@@ -477,6 +477,9 @@ aws iam --endpoint-url http://maxiofs:8080 create-access-key --user-name backup-
   outlive it.
 - **Enabled by** `security.iam_api_enabled` (default `true`). Turning it off also
   stops IAM/STS being advertised to Veeam.
+- **`GetAccessKeyLastUsed`** gives the date of the last use known to the node
+  that answers. MaxIOFS records neither the service nor the region: both are
+  `N/A`.
 - **New identities land in the caller's tenant.** The AWS protocol has no field
   for a tenant, and an integration must not be able to create identities outside
   the boundary it was given.

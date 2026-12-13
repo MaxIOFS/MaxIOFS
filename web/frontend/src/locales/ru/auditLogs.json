@@ -22,6 +22,8 @@
   "bucketDeleted": "Бакет удалён",
   "accessKeyCreated": "Ключ доступа создан",
   "accessKeyDeleted": "Ключ доступа удалён",
+  "accessKeyActivated": "Ключ доступа активирован",
+  "accessKeyDeactivated": "Ключ доступа деактивирован",
   "tenantCreated": "Тенант создан",
   "tenantDeleted": "Тенант удалён",
   "tenantUpdated": "Тенант обновлён",

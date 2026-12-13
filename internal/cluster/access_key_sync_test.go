@@ -40,6 +40,7 @@ func TestAccessKeySyncManager_ListLocalAccessKeys(t *testing.T) {
 			status TEXT DEFAULT 'active',
 			created_at INTEGER NOT NULL,
 			last_used INTEGER,
+			updated_at INTEGER NOT NULL DEFAULT 0,
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		)
 	`)
@@ -66,14 +67,14 @@ func TestAccessKeySyncManager_ListLocalAccessKeys(t *testing.T) {
 	}{
 		{"AKIA1234567890ABCDEF", "secret1", "user-1", "active"},
 		{"AKIA0987654321FEDCBA", "secret2", "user-1", "active"},
-		{"AKIA1111111111111111", "secret3", "user-1", "inactive"}, // inactive, should not be listed
+		{"AKIA1111111111111111", "secret3", "user-1", "inactive"}, // sent too: the other nodes turn it off
 	}
 
 	for _, key := range testKeys {
 		_, err = db.ExecContext(ctx, `
-			INSERT INTO access_keys (access_key_id, secret_access_key, user_id, status, created_at)
-			VALUES (?, ?, ?, ?, ?)
-		`, key.accessKeyID, key.secretAccessKey, key.userID, key.status, now)
+			INSERT INTO access_keys (access_key_id, secret_access_key, user_id, status, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, key.accessKeyID, key.secretAccessKey, key.userID, key.status, now, now+1)
 		if err != nil {
 			t.Fatalf("Failed to insert test access key: %v", err)
 		}
@@ -89,9 +90,14 @@ func TestAccessKeySyncManager_ListLocalAccessKeys(t *testing.T) {
 		t.Fatalf("Failed to list access keys: %v", err)
 	}
 
-	// Should only list active keys
-	if len(keys) != 2 {
-		t.Errorf("Expected 2 active access keys, got %d", len(keys))
+	// Every key is listed, with its status and when it changed
+	if len(keys) != 3 {
+		t.Errorf("Expected 3 access keys, got %d", len(keys))
+	}
+	for _, key := range keys {
+		if key.AccessKeyID == "AKIA1111111111111111" && (key.Status != "inactive" || key.UpdatedAt != now+1) {
+			t.Errorf("Expected the inactive key with its change time, got %+v", key)
+		}
 	}
 
 	// Verify key data
@@ -639,7 +645,8 @@ func TestAccessKeySyncManager_SyncLoop(t *testing.T) {
 			user_id TEXT,
 			status TEXT DEFAULT 'active',
 			created_at INTEGER,
-			last_used INTEGER
+			last_used INTEGER,
+			updated_at INTEGER NOT NULL DEFAULT 0
 		)
 	`)
 	if err != nil {
@@ -654,7 +661,7 @@ func TestAccessKeySyncManager_SyncLoop(t *testing.T) {
 	}
 
 	_, err = db.ExecContext(ctx, `
-		INSERT INTO access_keys VALUES ('AKIA1234567890ABCDEF', 'secret', 'user-1', 'active', ?, NULL)
+		INSERT INTO access_keys VALUES ('AKIA1234567890ABCDEF', 'secret', 'user-1', 'active', ?, NULL, 0)
 	`, now)
 	if err != nil {
 		t.Fatalf("Failed to insert access key: %v", err)

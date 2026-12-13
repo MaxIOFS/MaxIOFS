@@ -49,9 +49,11 @@ var iamHandlers = map[string]iamHandler{
 	"ListUsers":  byCaller((*Server).iamListUsers),
 
 	// Credentials
-	"CreateAccessKey": byCaller((*Server).iamCreateAccessKey),
-	"DeleteAccessKey": byCaller((*Server).iamDeleteAccessKey),
-	"ListAccessKeys":  byCaller((*Server).iamListAccessKeys),
+	"CreateAccessKey":      byCaller((*Server).iamCreateAccessKey),
+	"DeleteAccessKey":      byCaller((*Server).iamDeleteAccessKey),
+	"ListAccessKeys":       byCaller((*Server).iamListAccessKeys),
+	"UpdateAccessKey":      byCaller((*Server).iamUpdateAccessKey),
+	"GetAccessKeyLastUsed": byCaller((*Server).iamGetAccessKeyLastUsed),
 
 	// Managed policies
 	"CreatePolicy": byCaller((*Server).iamCreatePolicy),
@@ -397,21 +399,31 @@ func (s *Server) iamCreateAccessKey(w http.ResponseWriter, r *http.Request, im a
 	})
 }
 
-func (s *Server) iamDeleteAccessKey(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) {
+// iamKeyOfRequest is the key AccessKeyId names, of the user the request
+// names or of the caller, with that user; false when it answered the request.
+func (s *Server) iamKeyOfRequest(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) (*auth.User, *auth.AccessKey, bool) {
 	accessKeyID := r.PostForm.Get("AccessKeyId")
 	if accessKeyID == "" {
 		writeIAMError(w, r, http.StatusBadRequest, "ValidationError", "AccessKeyId is required.")
-		return
+		return nil, nil, false
 	}
 	user, err := s.iamUserOfRequest(r, im, caller)
 	if err != nil {
 		writeIAMErrorFor(w, r, err)
-		return
+		return nil, nil, false
 	}
 	// As in AWS, a key of another user than the one named does not exist here.
 	key, err := s.authManager.GetAccessKey(r.Context(), accessKeyID)
 	if err != nil || key.UserID != user.ID {
 		writeIAMError(w, r, http.StatusNotFound, "NoSuchEntity", "The access key does not exist.")
+		return nil, nil, false
+	}
+	return user, key, true
+}
+
+func (s *Server) iamDeleteAccessKey(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) {
+	user, key, ok := s.iamKeyOfRequest(w, r, im, caller)
+	if !ok {
 		return
 	}
 	if err := s.deleteAccessKey(r, caller, user.TenantID, key); err != nil {
@@ -420,6 +432,65 @@ func (s *Server) iamDeleteAccessKey(w http.ResponseWriter, r *http.Request, im a
 	}
 	s.afterIAMWrite(r.Context())
 	writeIAMEmpty(w, r, "DeleteAccessKey")
+}
+
+// iamKeyStatuses are the statuses of a key as AWS spells them.
+var iamKeyStatuses = map[string]string{"Active": auth.AccessKeyStatusActive, "Inactive": auth.AccessKeyStatusInactive}
+
+func (s *Server) iamUpdateAccessKey(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) {
+	status, ok := iamKeyStatuses[r.PostForm.Get("Status")]
+	if !ok {
+		writeIAMError(w, r, http.StatusBadRequest, "ValidationError", "Status must be Active or Inactive.")
+		return
+	}
+	user, key, ok := s.iamKeyOfRequest(w, r, im, caller)
+	if !ok {
+		return
+	}
+	if err := s.setAccessKeyStatus(r, caller, user.TenantID, key, status); err != nil {
+		writeIAMErrorFor(w, r, err)
+		return
+	}
+	s.afterIAMWrite(r.Context())
+	writeIAMEmpty(w, r, "UpdateAccessKey")
+}
+
+// iamGetAccessKeyLastUsed tells a key's user and when the key was last used.
+// MaxIOFS records neither the service nor the region, which AWS gives as N/A
+// when it does not know them.
+func (s *Server) iamGetAccessKeyLastUsed(w http.ResponseWriter, r *http.Request, _ auth.IAMManager, caller *auth.User) {
+	accessKeyID := r.PostForm.Get("AccessKeyId")
+	if accessKeyID == "" {
+		writeIAMError(w, r, http.StatusBadRequest, "ValidationError", "AccessKeyId is required.")
+		return
+	}
+	key, err := s.authManager.GetAccessKey(r.Context(), accessKeyID)
+	var owner *auth.User
+	if err == nil {
+		owner, err = s.authManager.GetUser(r.Context(), key.UserID)
+	}
+	// As in AWS, a key of another tenant does not exist here.
+	if err != nil || !callerReaches(caller, owner) {
+		writeIAMError(w, r, http.StatusNotFound, "NoSuchEntity", "The access key does not exist.")
+		return
+	}
+
+	type lastUsed struct {
+		LastUsedDate string `xml:"LastUsedDate,omitempty"`
+		ServiceName  string `xml:"ServiceName"`
+		Region       string `xml:"Region"`
+	}
+	type result struct {
+		XMLName  xml.Name
+		UserName string   `xml:"UserName"`
+		LastUsed lastUsed `xml:"AccessKeyLastUsed"`
+	}
+	out := &result{XMLName: xml.Name{Local: "GetAccessKeyLastUsedResult"}, UserName: owner.Username,
+		LastUsed: lastUsed{ServiceName: "N/A", Region: "N/A"}}
+	if key.LastUsed > 0 {
+		out.LastUsed.LastUsedDate = iamTime(key.LastUsed)
+	}
+	writeIAMResult(w, r, "GetAccessKeyLastUsed", out)
 }
 
 func (s *Server) iamListAccessKeys(w http.ResponseWriter, r *http.Request, im auth.IAMManager, caller *auth.User) {
@@ -1004,10 +1075,16 @@ func (s *Server) iamGetUserForCaller(r *http.Request, im auth.IAMManager, caller
 	if err != nil {
 		return nil, err
 	}
-	if caller.TenantID != "" && user.TenantID != caller.TenantID {
+	if !callerReaches(caller, user) {
 		return nil, auth.ErrAccessDenied
 	}
 	return user, nil
+}
+
+// callerReaches reports whether an IAM caller reaches user: any as a global
+// administrator, a user of its tenant otherwise.
+func callerReaches(caller, user *auth.User) bool {
+	return caller.TenantID == "" || user.TenantID == caller.TenantID
 }
 
 // iamPolicyFromRequest resolves the policy an action names, accepting either

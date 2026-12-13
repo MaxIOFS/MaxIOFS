@@ -672,6 +672,11 @@ func (m *MockAuthManager) RevokeAccessKey(ctx context.Context, accessKey string)
 	return args.Error(0)
 }
 
+func (m *MockAuthManager) SetAccessKeyStatus(ctx context.Context, accessKeyID, status string) error {
+	args := m.Called(ctx, accessKeyID, status)
+	return args.Error(0)
+}
+
 func (m *MockAuthManager) IssueSTSSession(ctx context.Context, userID string, durationSeconds int, sessionPolicy string) (*auth.STSSession, error) {
 	args := m.Called(ctx, userID, durationSeconds, sessionPolicy)
 	if args.Get(0) == nil {

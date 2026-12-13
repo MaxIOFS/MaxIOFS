@@ -22,6 +22,8 @@
   "bucketDeleted": "バケット削除",
   "accessKeyCreated": "アクセスキー作成",
   "accessKeyDeleted": "アクセスキー削除",
+  "accessKeyActivated": "アクセスキー有効化",
+  "accessKeyDeactivated": "アクセスキー無効化",
   "tenantCreated": "テナント作成",
   "tenantDeleted": "テナント削除",
   "tenantUpdated": "テナント更新",

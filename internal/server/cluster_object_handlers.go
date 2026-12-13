@@ -34,14 +34,7 @@ func (s *Server) handleReceiveAccessKeySync(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Parse access key data from JSON body
-	var accessKeyData struct {
-		AccessKeyID     string `json:"access_key_id"`
-		SecretAccessKey string `json:"secret_access_key"`
-		UserID          string `json:"user_id"`
-		Status          string `json:"status"`
-		CreatedAt       int64  `json:"created_at"`
-		LastUsed        *int64 `json:"last_used,omitempty"`
-	}
+	var accessKeyData cluster.AccessKeyData
 
 	if err := json.NewDecoder(r.Body).Decode(&accessKeyData); err != nil {
 		logrus.WithError(err).Error("Failed to decode access key data")
@@ -71,11 +64,22 @@ func (s *Server) handleReceiveAccessKeySync(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Upsert access key in database (INSERT OR REPLACE)
+	// A copy whose status changed later than this node's wins; at the same
+	// second turning the key off wins, so the nodes agree. The last use known
+	// here is kept.
 	query := `
-		INSERT OR REPLACE INTO access_keys
-		(access_key_id, secret_access_key, user_id, status, created_at, last_used)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO access_keys
+		(access_key_id, secret_access_key, user_id, status, created_at, last_used, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(access_key_id) DO UPDATE SET
+			secret_access_key = excluded.secret_access_key,
+			user_id = excluded.user_id,
+			status = excluded.status,
+			created_at = excluded.created_at,
+			updated_at = excluded.updated_at,
+			last_used = MAX(COALESCE(access_keys.last_used, 0), COALESCE(excluded.last_used, 0))
+		WHERE excluded.updated_at > access_keys.updated_at
+			OR (excluded.updated_at = access_keys.updated_at AND excluded.status = 'inactive')
 	`
 
 	_, err := s.db.ExecContext(ctx, query,
@@ -85,6 +89,7 @@ func (s *Server) handleReceiveAccessKeySync(w http.ResponseWriter, r *http.Reque
 		accessKeyData.Status,
 		accessKeyData.CreatedAt,
 		accessKeyData.LastUsed,
+		accessKeyData.UpdatedAt,
 	)
 
 	if err != nil {

@@ -36,10 +36,7 @@ func (s *Server) createAccessKey(r *http.Request, actor, owner *auth.User) (*aut
 	if err != nil {
 		return nil, err
 	}
-	// The other nodes take it now, not at their next sync.
-	if s.accessKeySyncMgr != nil {
-		s.accessKeySyncMgr.TriggerSync(ctx)
-	}
+	s.sendAccessKeys(ctx)
 	s.auditAccessKey(r, actor, owner.TenantID, key, audit.EventTypeAccessKeyCreated, audit.ActionCreate)
 	return key, nil
 }
@@ -53,12 +50,33 @@ func (s *Server) deleteAccessKey(r *http.Request, actor *auth.User, ownerTenantI
 		return err
 	}
 	s.recordClusterDeletion(ctx, cluster.EntityTypeAccessKey, key.AccessKeyID, 0, "access key")
-	// The other nodes stop taking it now, not at their next sync.
+	s.sendAccessKeys(ctx)
+	s.auditAccessKey(r, actor, ownerTenantID, key, audit.EventTypeAccessKeyDeleted, audit.ActionDelete)
+	return nil
+}
+
+// setAccessKeyStatus turns key, of owner's tenant, on (active) or off
+// (inactive) on every node, audited as done by actor. The console and the IAM
+// API turn keys here.
+func (s *Server) setAccessKeyStatus(r *http.Request, actor *auth.User, ownerTenantID string, key *auth.AccessKey, status string) error {
+	if err := s.authManager.SetAccessKeyStatus(r.Context(), key.AccessKeyID, status); err != nil {
+		return err
+	}
+	s.sendAccessKeys(r.Context())
+	event := audit.EventTypeAccessKeyActivated
+	if status == auth.AccessKeyStatusInactive {
+		event = audit.EventTypeAccessKeyDeactivated
+	}
+	s.auditAccessKey(r, actor, ownerTenantID, key, event, audit.ActionUpdate)
+	return nil
+}
+
+// sendAccessKeys sends the keys changed here to the other nodes now, not at
+// their next sync.
+func (s *Server) sendAccessKeys(ctx context.Context) {
 	if s.accessKeySyncMgr != nil {
 		s.accessKeySyncMgr.TriggerSync(ctx)
 	}
-	s.auditAccessKey(r, actor, ownerTenantID, key, audit.EventTypeAccessKeyDeleted, audit.ActionDelete)
-	return nil
 }
 
 // recordClusterDeletion records, in a cluster, the deletion of an entity made

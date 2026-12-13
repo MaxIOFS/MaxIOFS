@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- An access key can be deactivated and activated again, in the console or with IAM `UpdateAccessKey`, and IAM `GetAccessKeyLastUsed` tells when it was last used. In a cluster the latest change reaches every node; an inactive key still counts in its tenant's quota.
+
 ### Security
 - A request without credentials no longer deletes an object because the object's own ACL grants WRITE to everyone, not even with Block Public Access on: only the bucket's policy and ACL decide it, as in AWS.
 - The versioning of a bucket with Object Lock can no longer be suspended while the bucket's configuration cannot be read.

@@ -22,6 +22,8 @@
   "bucketDeleted": "Bucket gelöscht",
   "accessKeyCreated": "Zugriffsschlüssel erstellt",
   "accessKeyDeleted": "Zugriffsschlüssel gelöscht",
+  "accessKeyActivated": "Zugriffsschlüssel aktiviert",
+  "accessKeyDeactivated": "Zugriffsschlüssel deaktiviert",
   "tenantCreated": "Mandant erstellt",
   "tenantDeleted": "Mandant gelöscht",
   "tenantUpdated": "Mandant aktualisiert",

@@ -22,6 +22,8 @@
   "bucketDeleted": "Bucket supprimé",
   "accessKeyCreated": "Clé d'accès créée",
   "accessKeyDeleted": "Clé d'accès supprimée",
+  "accessKeyActivated": "Clé d'accès activée",
+  "accessKeyDeactivated": "Clé d'accès désactivée",
   "tenantCreated": "Tenant créé",
   "tenantDeleted": "Tenant supprimé",
   "tenantUpdated": "Tenant mis à jour",

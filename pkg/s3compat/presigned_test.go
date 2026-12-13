@@ -145,6 +145,9 @@ func (m *mockAuthManager) GenerateAccessKey(ctx context.Context, userID string) 
 func (m *mockAuthManager) RevokeAccessKey(ctx context.Context, accessKey string) error {
 	return fmt.Errorf("not implemented")
 }
+func (m *mockAuthManager) SetAccessKeyStatus(ctx context.Context, accessKeyID, status string) error {
+	return fmt.Errorf("not implemented")
+}
 func (m *mockAuthManager) ListAccessKeys(ctx context.Context, userID string) ([]auth.AccessKey, error) {
 	return nil, fmt.Errorf("not implemented")
 }

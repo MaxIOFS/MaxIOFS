@@ -28,6 +28,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { UserPreferences } from '@/components/preferences/UserPreferences';
+import { AccessKeyStatusBadge, AccessKeyStatusButton } from '@/components/AccessKeyStatus';
 import { adminOf, hasAdminRole } from '@/hooks/useCurrentUser';
 import {
   Table,
@@ -1008,13 +1009,7 @@ export default function UserDetailsPage() {
                       </div>
                     </TableCell>
                     <TableCell>
-                      <span className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium border ${
-                        key.status === 'active'
-                          ? 'bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-400 border-green-200 dark:border-green-800'
-                          : 'bg-gray-100 dark:bg-gray-900/30 text-gray-800 dark:text-gray-400 border-border'
-                      }`}>
-                        {key.status}
-                      </span>
+                      <AccessKeyStatusBadge status={key.status} />
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1 text-sm text-muted-foreground">
@@ -1032,6 +1027,7 @@ export default function UserDetailsPage() {
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-2">
+                        <AccessKeyStatusButton accessKey={key} />
                         <Button
                           variant="ghost"
                           size="sm"

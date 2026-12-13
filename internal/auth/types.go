@@ -11,6 +11,7 @@ var (
 	ErrInvalidCredentials   = errors.New("invalid credentials")
 	ErrUserNotFound         = errors.New("user not found")
 	ErrAccessKeyNotFound    = errors.New("access key not found")
+	ErrAccessKeyStatus      = errors.New("an access key is active or inactive")
 	ErrEmailInUse           = errors.New("the email belongs to another user")
 	ErrGroupNotFound        = errors.New("group not found")
 	ErrUserInactive         = errors.New("user is not active")

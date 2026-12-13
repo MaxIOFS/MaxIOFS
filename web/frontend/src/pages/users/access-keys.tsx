@@ -30,6 +30,7 @@ import { APIClient } from '@/lib/api';
 import { AccessKey, STSSession } from '@/types';
 import ModalManager from '@/lib/modals';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
+import { AccessKeyStatusBadge, AccessKeyStatusButton } from '@/components/AccessKeyStatus';
 
 export default function AccessKeysPage() {
   const { t } = useTranslation('users');
@@ -279,6 +280,7 @@ export default function AccessKeysPage() {
                 <TableRow>
                   <TableHead>{t('accessKeyId')}</TableHead>
                   <TableHead>{t('user')}</TableHead>
+                  <TableHead>{t('status')}</TableHead>
                   <TableHead>{t('created')}</TableHead>
                   <TableHead>{t('lastUsed')}</TableHead>
                   <TableHead className="text-right">{t('actions')}</TableHead>
@@ -298,6 +300,9 @@ export default function AccessKeysPage() {
                         <User className="h-4 w-4 text-muted-foreground" />
                         <span>{getUserName(key.userId)}</span>
                       </div>
+                    </TableCell>
+                    <TableCell>
+                      <AccessKeyStatusBadge status={key.status} />
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1 text-sm text-muted-foreground">
@@ -327,6 +332,7 @@ export default function AccessKeysPage() {
                         >
                           <User className="h-4 w-4" />
                         </Button>
+                        <AccessKeyStatusButton accessKey={key} />
                         <Button
                           variant="ghost"
                           size="sm"

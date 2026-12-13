@@ -442,6 +442,7 @@ func (s *Server) setupConsoleAPIRoutes(router *mux.Router) {
 	router.HandleFunc("/users/{user}/access-keys", s.handleListAccessKeys).Methods("GET", "OPTIONS")
 	router.HandleFunc("/users/{user}/access-keys", s.handleCreateAccessKey).Methods("POST", "OPTIONS")
 	router.HandleFunc("/users/{user}/access-keys/{accessKey}", s.handleDeleteAccessKey).Methods("DELETE", "OPTIONS")
+	router.HandleFunc("/users/{user}/access-keys/{accessKey}", s.handleUpdateAccessKey).Methods("PUT", "OPTIONS")
 
 	router.HandleFunc("/sts/ldap-identity", s.handleSTSLDAPIdentity).Methods("POST", "OPTIONS")
 	router.HandleFunc("/sts/web-identity", s.handleSTSWebIdentity).Methods("POST", "OPTIONS")
@@ -2324,28 +2325,39 @@ func (s *Server) keyOwner(w http.ResponseWriter, r *http.Request, userID string)
 	return s.ownOrAdministeredUser(w, r, self, userID)
 }
 
-func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
+// pathAccessKey is the key the path names, under its owner's path, with the
+// caller and the owner, when the caller may change it; false when it answered
+// the request.
+func (s *Server) pathAccessKey(w http.ResponseWriter, r *http.Request) (*auth.User, *auth.AccessKey, *auth.User, bool) {
 	currentUser := s.getAuthUser(r)
 	if currentUser == nil {
 		s.writeError(w, "Access denied", http.StatusForbidden)
-		return
+		return nil, nil, nil, false
 	}
 	accessKey, err := s.authManager.GetAccessKey(r.Context(), mux.Vars(r)["accessKey"])
 	// A key exists only under the path of the user it belongs to.
 	if errors.Is(err, auth.ErrAccessKeyNotFound) || (err == nil && accessKey.UserID != mux.Vars(r)["user"]) {
 		s.writeError(w, "Access key not found", http.StatusNotFound)
-		return
+		return nil, nil, nil, false
 	}
 	if err != nil {
 		s.writeError(w, err.Error(), http.StatusInternalServerError)
-		return
+		return nil, nil, nil, false
 	}
 	owner, err := s.authManager.GetUser(r.Context(), accessKey.UserID)
 	if err != nil {
 		owner = &auth.User{ID: accessKey.UserID}
 	}
-	if !s.mayDeleteKey(currentUser, accessKey, owner, err == nil) {
+	if !s.mayChangeKey(currentUser, accessKey, owner, err == nil) {
 		s.writeError(w, "Access denied", http.StatusForbidden)
+		return nil, nil, nil, false
+	}
+	return currentUser, accessKey, owner, true
+}
+
+func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
+	currentUser, accessKey, owner, ok := s.pathAccessKey(w, r)
+	if !ok {
 		return
 	}
 	if err := s.deleteAccessKey(r, currentUser, owner.TenantID, accessKey); err != nil {
@@ -2355,10 +2367,36 @@ func (s *Server) handleDeleteAccessKey(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, map[string]string{"message": "Access key deleted successfully"})
 }
 
-// mayDeleteKey reports whether caller deletes key of owner: its own, any as a
-// global administrator, or a key of its tenant's users as the tenant's
-// administrator, when owner could be read.
-func (s *Server) mayDeleteKey(caller *auth.User, key *auth.AccessKey, owner *auth.User, ownerRead bool) bool {
+// handleUpdateAccessKey turns a key on or off: {"status": "active"} or
+// {"status": "inactive"}.
+func (s *Server) handleUpdateAccessKey(w http.ResponseWriter, r *http.Request) {
+	currentUser, accessKey, owner, ok := s.pathAccessKey(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.writeError(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	err := s.setAccessKeyStatus(r, currentUser, owner.TenantID, accessKey, req.Status)
+	if errors.Is(err, auth.ErrAccessKeyStatus) {
+		s.writeError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		s.writeError(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.writeJSON(w, map[string]string{"message": "Access key updated successfully"})
+}
+
+// mayChangeKey reports whether caller changes or deletes key of owner: its
+// own, any as a global administrator, or a key of its tenant's users as the
+// tenant's administrator, when owner could be read.
+func (s *Server) mayChangeKey(caller *auth.User, key *auth.AccessKey, owner *auth.User, ownerRead bool) bool {
 	if key.UserID == caller.ID || s.isGlobalAdmin(caller) {
 		return true
 	}

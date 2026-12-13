@@ -128,9 +128,6 @@ func TestIAMDeleteAccessKeyRefusals(t *testing.T) {
 	admin := storedUser(t, s, "admin")
 	key, err := s.authManager.GenerateAccessKey(ctx, admin.ID)
 	require.NoError(t, err)
-	require.NoError(t, s.authManager.CreateTenant(ctx, &auth.Tenant{ID: "t1", Name: "t1", Status: auth.TenantStatusActive}))
-	require.NoError(t, s.authManager.CreateUser(ctx, &auth.User{ID: "t1-admin", Username: "t1-admin", TenantID: "t1",
-		Status: auth.UserStatusActive, Roles: []string{auth.RoleAdmin}, CreatedAt: 1, UpdatedAt: 1}))
 	refusal := func(caller *auth.User, form url.Values) (int, string) {
 		rec := postIAMFormTo(t, s, form, caller)
 		return rec.Code, iamErrorCodeOf(t, rec.Body.String())
@@ -140,7 +137,7 @@ func TestIAMDeleteAccessKeyRefusals(t *testing.T) {
 	assert.Equal(t, []any{http.StatusBadRequest, "ValidationError"}, []any{status, code})
 	status, code = refusal(admin, url.Values{"Action": {"DeleteAccessKey"}, "AccessKeyId": {"AKIANOSUCHKEY"}})
 	assert.Equal(t, []any{http.StatusNotFound, "NoSuchEntity"}, []any{status, code})
-	status, code = refusal(storedUser(t, s, "t1-admin"), url.Values{"Action": {"DeleteAccessKey"}, "AccessKeyId": {key.AccessKeyID}, "UserName": {admin.Username}})
+	status, code = refusal(iamTenantAdmin("t1-admin", "t1"), url.Values{"Action": {"DeleteAccessKey"}, "AccessKeyId": {key.AccessKeyID}, "UserName": {admin.Username}})
 	assert.Equal(t, []any{http.StatusForbidden, "AccessDenied"}, []any{status, code}, "a key of another tenant")
 	_, err = s.authManager.GetAccessKey(ctx, key.AccessKeyID)
 	assert.NoError(t, err, "kept")

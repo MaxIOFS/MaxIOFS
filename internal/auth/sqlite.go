@@ -751,7 +751,20 @@ func (s *SQLiteStore) DeleteAccessKey(accessKeyID string) error {
 	return tx.Commit()
 }
 
-// ListAccessKeysByUser returns all active access keys for a user
+// SetAccessKeyStatus turns a key on or off, as changed at.
+func (s *SQLiteStore) SetAccessKeyStatus(accessKeyID, status string, at int64) error {
+	result, err := s.db.Exec(`UPDATE access_keys SET status = ?, updated_at = ? WHERE access_key_id = ? AND status != 'deleted'`,
+		status, at, accessKeyID)
+	if err != nil {
+		return fmt.Errorf("failed to set the access key's status: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return ErrAccessKeyNotFound
+	}
+	return nil
+}
+
+// ListAccessKeysByUser returns all access keys of a user, active and inactive
 func (s *SQLiteStore) ListAccessKeysByUser(userID string) ([]*AccessKey, error) {
 	rows, err := s.db.Query(`
 		SELECT access_key_id, secret_access_key, user_id, status, created_at, last_used
@@ -786,13 +799,15 @@ func (s *SQLiteStore) ListAccessKeysByUser(userID string) ([]*AccessKey, error) 
 	return keys, nil
 }
 
-func (s *SQLiteStore) CountActiveAccessKeysByTenant(tenantID string) (int, error) {
+// CountAccessKeysByTenant counts the keys of a tenant's users: an inactive
+// one counts, as in AWS.
+func (s *SQLiteStore) CountAccessKeysByTenant(tenantID string) (int, error) {
 	var count int
 	err := s.db.QueryRow(`
         SELECT COUNT(*)
         FROM access_keys ak
         JOIN users u ON ak.user_id = u.id
-        WHERE u.tenant_id = ? AND ak.status = 'active'
+        WHERE u.tenant_id = ? AND ak.status != 'deleted'
     `, tenantID).Scan(&count)
 	return count, err
 }

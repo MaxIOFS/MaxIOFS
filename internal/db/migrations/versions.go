@@ -35,6 +35,7 @@ func getAllMigrations() []Migration {
 		migration22_v190_ConsoleSessions(),
 		migration23_v1110_AccountUnlockedAt(),
 		migration24_v1120_AuthGeneration(),
+		migration25_v1130_AccessKeyUpdatedAt(),
 	}
 }
 
@@ -55,6 +56,19 @@ var authGenerationTables = []struct{ table, columns string }{
 	{"iam_roles", ""},
 	{"bucket_permissions", ""},
 	{"user_capability_overrides", ""},
+}
+
+// migration25_v1130_AccessKeyUpdatedAt records when a key's status last
+// changed: in a cluster the latest change wins on every node.
+func migration25_v1130_AccessKeyUpdatedAt() Migration {
+	return Migration{
+		Version:     25,
+		Description: "v1.13.0 - Add updated_at to access_keys",
+		Up: func(tx *sql.Tx) error {
+			_, err := tx.Exec(`ALTER TABLE access_keys ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
+			return err
+		},
+	}
 }
 
 // migration24_v1120_AuthGeneration counts every change to the auth tables in

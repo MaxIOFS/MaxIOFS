@@ -86,6 +86,8 @@ type Manager interface {
 	GenerateAccessKey(ctx context.Context, userID string) (*AccessKey, error)
 	GetAccessKey(ctx context.Context, accessKeyID string) (*AccessKey, error)
 	RevokeAccessKey(ctx context.Context, accessKey string) error
+	// SetAccessKeyStatus turns a key on (active) or off (inactive).
+	SetAccessKeyStatus(ctx context.Context, accessKeyID, status string) error
 	ListAccessKeys(ctx context.Context, userID string) ([]AccessKey, error)
 
 	// STS temporary credentials — see docs/reference/security.md, "Temporary Credentials (STS)"
@@ -1321,6 +1323,13 @@ func (am *authManager) GetAccessKey(ctx context.Context, accessKeyID string) (*A
 func (am *authManager) RevokeAccessKey(ctx context.Context, accessKey string) error {
 	// Soft delete (set status to 'deleted')
 	return am.store.DeleteAccessKey(accessKey)
+}
+
+func (am *authManager) SetAccessKeyStatus(ctx context.Context, accessKeyID, status string) error {
+	if status != AccessKeyStatusActive && status != AccessKeyStatusInactive {
+		return ErrAccessKeyStatus
+	}
+	return am.store.SetAccessKeyStatus(accessKeyID, status, time.Now().Unix())
 }
 
 func (am *authManager) ListAccessKeys(ctx context.Context, userID string) ([]AccessKey, error) {

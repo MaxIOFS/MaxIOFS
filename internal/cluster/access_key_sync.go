@@ -24,6 +24,8 @@ type AccessKeyData struct {
 	Status          string `json:"status"`
 	CreatedAt       int64  `json:"created_at"`
 	LastUsed        *int64 `json:"last_used,omitempty"`
+	// UpdatedAt is when its status last changed: the latest change wins.
+	UpdatedAt int64 `json:"updated_at"`
 }
 
 // AccessKeySyncManager handles automatic access key synchronization between cluster nodes
@@ -222,12 +224,13 @@ func (m *AccessKeySyncManager) sendAccessKeyToNode(ctx context.Context, accessKe
 	return nil
 }
 
-// listLocalAccessKeys retrieves all access keys from the local database
+// listLocalAccessKeys retrieves the access keys of the local database, the
+// inactive ones too: the other nodes turn them off.
 func (m *AccessKeySyncManager) listLocalAccessKeys(ctx context.Context) ([]*AccessKeyData, error) {
 	query := `
-		SELECT access_key_id, secret_access_key, user_id, status, created_at, last_used
+		SELECT access_key_id, secret_access_key, user_id, status, created_at, last_used, updated_at
 		FROM access_keys
-		WHERE status = 'active'
+		WHERE status != 'deleted'
 	`
 
 	rows, err := m.db.QueryContext(ctx, query)
@@ -247,6 +250,7 @@ func (m *AccessKeySyncManager) listLocalAccessKeys(ctx context.Context) ([]*Acce
 			&accessKey.Status,
 			&accessKey.CreatedAt,
 			&lastUsed,
+			&accessKey.UpdatedAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan access key: %w", err)

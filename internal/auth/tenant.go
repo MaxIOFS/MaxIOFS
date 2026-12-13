@@ -112,7 +112,7 @@ func (s *SQLiteStore) GetTenant(tenantID string) (*Tenant, error) {
 	}
 
 	// Calculate CurrentAccessKeys in real-time
-	count, err := s.CountActiveAccessKeysByTenant(tenantID)
+	count, err := s.CountAccessKeysByTenant(tenantID)
 	if err != nil {
 		logrus.WithError(err).Warn("Failed to count active access keys for tenant, using 0")
 		count = 0
@@ -160,7 +160,7 @@ func (s *SQLiteStore) GetTenantByName(name string) (*Tenant, error) {
 	}
 
 	// Calculate CurrentAccessKeys in real-time
-	count, err := s.CountActiveAccessKeysByTenant(tenant.ID)
+	count, err := s.CountAccessKeysByTenant(tenant.ID)
 	if err != nil {
 		logrus.WithError(err).Warn("Failed to count active access keys for tenant, using 0")
 		count = 0
@@ -214,7 +214,7 @@ func (s *SQLiteStore) ListTenants() ([]*Tenant, error) {
 		}
 
 		// Calculate CurrentAccessKeys in real-time
-		count, err := s.CountActiveAccessKeysByTenant(tenant.ID)
+		count, err := s.CountAccessKeysByTenant(tenant.ID)
 		if err != nil {
 			logrus.WithError(err).Warn("Failed to count active access keys for tenant, using 0")
 			count = 0

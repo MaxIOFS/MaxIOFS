@@ -578,7 +578,7 @@ What the cluster shares is **automatically synchronized** across all cluster nod
 |-------------|----------|------------------|
 | **Users** | `/api/internal/cluster/user-sync` | Credentials, roles, tenant, preferences |
 | **Tenants** | `/api/internal/cluster/tenant-sync` | Quotas, settings, status |
-| **Access Keys** | `/api/internal/cluster/access-key-sync` | Key ID, secret, user association |
+| **Access Keys** | `/api/internal/cluster/access-key-sync` | Key ID, secret, user association, status (the latest change wins; at the same second, inactive) |
 | **Bucket Permissions** | `/api/internal/cluster/bucket-permission-sync` | ACLs, policies |
 | **IDP Providers** | `/api/internal/cluster/idp-provider-sync` | LDAP/OAuth config (encrypted secrets) |
 | **Group Mappings** | `/api/internal/cluster/group-mapping-sync` | IDP group → MaxIOFS role mappings |
@@ -624,7 +624,7 @@ Every node holds the list of nodes. A change to a node (name, region, priority, 
 A deletion is recorded in `cluster_deletion_log` so a node that still holds the entity does not bring it back. It covers users, tenants, access keys, bucket permissions, identity providers, group mappings, groups, STS sessions, IAM policies, roles, attachments and inline policies, objects, and nodes removed from the cluster.
 
 - A deletion keeps the time it was made on the node that made it, dated after the last change that node knew of what it deleted. Two records of the same deletion keep the later time.
-- An entity and a deletion of it are ordered by time on every node: a copy changed after the deletion is taken, one changed before it is refused, and a deletion removes a copy only if the copy did not change after it. At the same second the entity is kept. Access keys, bucket permissions and STS sessions keep no change time: any deletion of them wins.
+- An entity and a deletion of it are ordered by time on every node: a copy changed after the deletion is taken, one changed before it is refused, and a deletion removes a copy only if the copy did not change after it. At the same second the entity is kept. Any deletion of an access key, a bucket permission or an STS session wins.
 - An object deleted once and written again is kept and sent to the nodes that lack it; a copy written in the second of the deletion counts as written after it.
 - Deleting a user, a tenant or a group records the deletion of the IAM policies they held.
 - Each node sends every other node the deletions it has not taken yet, in the order they were recorded, every 30 seconds (`POST /api/internal/cluster/deletion-log-sync`). A new node is sent the last 7 days.

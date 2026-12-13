@@ -48,7 +48,7 @@ Click a user to open their page:
 | **Two-Factor Authentication** | Whether 2FA is on. A global administrator can turn it off for someone who lost their phone. |
 | **Preferences** | Theme and language; only the user can change their own |
 | **Groups** | The groups the user belongs to |
-| **Access Keys** | The user's keys, when each was last used, and a button to delete each |
+| **Access Keys** | The user's keys, whether each is active, when it was last used, and buttons to deactivate, activate or delete each |
 
 A user locked after too many failed sign-ins shows **Locked** in the list;
 an administrator unlocks them with **Unlock account**.
@@ -76,6 +76,9 @@ codes.
 
 **Users → Access Keys** lists the S3 keys you can see: your own, or all of
 them for an administrator.
+
+A deactivated key opens nothing: requests signed with it are refused until it
+is activated again. It still counts in the tenant's quota.
 
 ![Access Keys](../assets/screenshots/access-keys-light.png#only-light)
 ![Access Keys](../assets/screenshots/access-keys-dark.png#only-dark)

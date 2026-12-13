@@ -75,6 +75,9 @@ const (
 const (
 	EventTypeAccessKeyCreated = "access_key_created"
 	EventTypeAccessKeyDeleted = "access_key_deleted"
+
+	EventTypeAccessKeyActivated   = "access_key_activated"
+	EventTypeAccessKeyDeactivated = "access_key_deactivated"
 )
 
 // Event Types - STS Temporary Credential Events

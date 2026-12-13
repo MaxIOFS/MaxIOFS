@@ -696,6 +696,10 @@ export class APIClient {
     await apiClient.delete(`/users/${userId}/access-keys/${keyId}`);
   }
 
+  static async setAccessKeyStatus(userId: string, keyId: string, status: AccessKey['status']): Promise<void> {
+    await apiClient.put(`/users/${userId}/access-keys/${keyId}`, { status });
+  }
+
   // STS Temporary Credentials
   // sessionPolicy is optional and can only NARROW what the credential may do.
   static async issueSTSSession(

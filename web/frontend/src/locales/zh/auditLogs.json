@@ -22,6 +22,8 @@
   "bucketDeleted": "存储桶已删除",
   "accessKeyCreated": "访问密钥已创建",
   "accessKeyDeleted": "访问密钥已删除",
+  "accessKeyActivated": "访问密钥已启用",
+  "accessKeyDeactivated": "访问密钥已停用",
   "tenantCreated": "租户已创建",
   "tenantDeleted": "租户已删除",
   "tenantUpdated": "租户已更新",

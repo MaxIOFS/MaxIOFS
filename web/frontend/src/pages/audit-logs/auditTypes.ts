@@ -4,6 +4,7 @@
 export const EVENT_TYPES = [
   'login_success', 'login_failed', 'logout', 'user_created', 'user_deleted', 'user_updated',
   'bucket_created', 'bucket_deleted', 'access_key_created', 'access_key_deleted',
+  'access_key_activated', 'access_key_deactivated',
   'tenant_created', 'tenant_deleted', 'tenant_updated', 'password_changed', '2fa_enabled', '2fa_disabled',
   'role_created', 'role_updated', 'role_deleted', 'policy_created', 'policy_updated', 'policy_deleted',
   'permissions_changed', 'sts_session_issued', 'sts_session_revoked', 'sts_federation_exchange',
