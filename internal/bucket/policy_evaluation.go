@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +17,9 @@ type PolicyEvaluationRequest struct {
 	Bucket          string // Bucket name
 	SourceIP        string // Client IP address (for aws:SourceIp conditions)
 	SecureTransport bool   // Whether the request uses TLS (for aws:SecureTransport conditions)
+	// Keys are the request's other condition keys, by name in lower case; a
+	// key the request lacks is not there.
+	Keys map[string]string
 }
 
 // PolicyDecision represents the result of policy evaluation
@@ -187,8 +191,8 @@ func conditionMatches(condition map[string]interface{}, req PolicyEvaluationRequ
 			return false
 		}
 		for condKey, condExpected := range kvMap {
-			requestValue := resolveConditionKey(condKey, req)
-			if !evaluateOperator(operator, requestValue, condExpected) {
+			requestValue, present := resolveConditionKey(condKey, req)
+			if !evaluateOperator(operator, requestValue, present, condExpected) {
 				return false
 			}
 		}
@@ -196,20 +200,21 @@ func conditionMatches(condition map[string]interface{}, req PolicyEvaluationRequ
 	return true
 }
 
-// resolveConditionKey maps an AWS condition key to its value from the request:
-// the keys a policy may name (see ValidatePolicy); any other has none.
-func resolveConditionKey(key string, req PolicyEvaluationRequest) string {
+// resolveConditionKey is a condition key's value for the request, and whether
+// the request has it: aws:SourceIp and aws:SecureTransport always, another key
+// when the request carries it and AWS gives it to the request's action.
+func resolveConditionKey(key string, req PolicyEvaluationRequest) (string, bool) {
 	switch strings.ToLower(key) {
 	case "aws:sourceip":
-		return req.SourceIP
+		return req.SourceIP, true
 	case "aws:securetransport":
-		if req.SecureTransport {
-			return "true"
-		}
-		return "false"
-	default:
-		return ""
+		return strconv.FormatBool(req.SecureTransport), true
 	}
+	if !conditionKeyApplies(key, req.Action) {
+		return "", false
+	}
+	value, ok := req.Keys[strings.ToLower(key)]
+	return value, ok
 }
 
 // conditionOperator is how a condition operator compares the request's value
@@ -242,6 +247,14 @@ var conditionOperators = map[string]conditionOperator{
 	"numericnotequals":          {matches: equalValue, negated: true},
 }
 
+// conditionOperatorNamed is the operator a condition names, and whether its
+// name ends in IfExists.
+func conditionOperatorNamed(name string) (op conditionOperator, ifExists, ok bool) {
+	base, ifExists := strings.CutSuffix(strings.ToLower(name), "ifexists")
+	op, ok = conditionOperators[base]
+	return op, ifExists, ok
+}
+
 func equalValue(requestValue, policyValue string) bool { return requestValue == policyValue }
 
 func likeValue(requestValue, pattern string) bool { return wildcardMatch(pattern, requestValue) }
@@ -252,11 +265,18 @@ func inAddressRange(requestValue, cidr string) bool {
 }
 
 // evaluateOperator decides one condition: an unknown operator, or one that
-// names no value, does not hold.
-func evaluateOperator(operator, requestValue string, expected interface{}) bool {
-	op, known := conditionOperators[strings.ToLower(operator)]
+// names no value, does not hold. A key the request lacks matches no value, as
+// AWS documents: a negated operator holds, and so does one ending in IfExists.
+func evaluateOperator(operator, requestValue string, present bool, expected interface{}) bool {
+	op, ifExists, known := conditionOperatorNamed(operator)
 	expectedValues := toStringSlice(expected)
-	if !known || len(expectedValues) == 0 || (op.address && net.ParseIP(requestValue) == nil) {
+	if !known || len(expectedValues) == 0 {
+		return false
+	}
+	if !present {
+		return ifExists || op.negated
+	}
+	if op.address && net.ParseIP(requestValue) == nil {
 		return false
 	}
 	return slices.ContainsFunc(expectedValues, func(policyValue string) bool {
@@ -273,7 +293,21 @@ func wildcardMatch(patternText, text string) bool {
 		return true
 	}
 
-	pattern, s := []rune(patternText), []rune(text)
+	pattern := []rune(patternText)
+	pi, ok := readWithPattern(pattern, []rune(text))
+	return ok && onlyStars(pattern[pi:])
+}
+
+// matchesAStart tells whether pattern matches some text that starts with
+// start: whether it reads start through, the rest of it matching anything.
+func matchesAStart(pattern, start string) bool {
+	_, ok := readWithPattern([]rune(pattern), []rune(start))
+	return ok
+}
+
+// readWithPattern reads all of s with pattern, '*' matching any characters and
+// '?' one, and tells where in pattern it ends.
+func readWithPattern(pattern, s []rune) (int, bool) {
 	pi, si := 0, 0
 	starIdx := -1
 	var matchIdx int
@@ -291,10 +325,10 @@ func wildcardMatch(patternText, text string) bool {
 			matchIdx++
 			si = matchIdx
 		} else {
-			return false
+			return 0, false
 		}
 	}
-	return onlyStars(pattern[pi:])
+	return pi, true
 }
 
 // onlyStars reports whether what is left of a pattern matches nothing more.

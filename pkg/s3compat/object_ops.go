@@ -475,17 +475,22 @@ func (h *Handler) PutObjectTagging(w http.ResponseWriter, r *http.Request) {
 		"object": objectKey,
 	}).Debug("S3 API: PutObjectTagging")
 
+	// The tags are read first: a bucket policy tests them as s3:RequestObjectTag.
+	var xmlTagging Tagging
+	decodeErr := decodeS3ControlXML(w, r, &xmlTagging)
+	defer r.Body.Close()
+	requested := make(map[string]string, len(xmlTagging.TagSet.Tags))
+	for _, tag := range xmlTagging.TagSet.Tags {
+		requested[bucket.RequestObjectTagKey(tag.Key)] = tag.Value
+	}
+	r = r.WithContext(bucket.WithConditionKeys(r.Context(), requested))
 	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObjectTagging) {
 		return
 	}
-
-	// Parse the XML tagging configuration
-	var xmlTagging Tagging
-	if err := decodeS3ControlXML(w, r, &xmlTagging); err != nil {
+	if decodeErr != nil {
 		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
 		return
 	}
-	defer r.Body.Close()
 
 	// Convert to internal tags structure
 	tags := &object.TagSet{

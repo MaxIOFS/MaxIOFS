@@ -600,21 +600,33 @@ boundary and a session policy bound both: a bucket policy grants nothing to a
 user of another tenant, nor beyond what a session policy allows.
 
 - **Principals**: `"*"` (everyone, including requests without credentials), a
-  user ARN `arn:aws:iam:::user/<name>`, or a user ID, alone or in a list under
-  `"AWS"`.
+  user ARN `arn:aws:iam:::user/<name>`, a tenant as an account
+  `arn:aws:iam::<tenant name>:root` (every user of the tenant), or a user ID,
+  alone or in a list under `"AWS"`.
 - **Requests without credentials**: only a statement naming `"*"` applies. A
   `Deny` refuses them even when the bucket ACL is public.
-- **Conditions**: `aws:SourceIp` and `aws:SecureTransport`. The source address
+- **Condition keys**, as AWS documents them: `aws:Referer` (the `Referer`
+  header, which the client sets), `s3:x-amz-acl` and `s3:x-amz-grant-*` on
+  `PutObject`, `PutObjectAcl` and `PutBucketAcl` (a form upload's `acl` field
+  too), `s3:RequestObjectTag/<key>` on `PutObject` and `PutObjectTagging`, and
+  `s3:prefix` on `ListBucket` and `ListBucketVersions`. A key a request lacks
+  matches no value: a negated operator holds, and so does one ending in
+  `IfExists`.
+- **Conditions on the client**: `aws:SourceIp` and `aws:SecureTransport`. The source address
   is the client address the server logs: behind a trusted proxy, the rightmost
   `X-Forwarded-For` entry past the proxies of `trusted_proxies`; TLS includes a
   trusted proxy's `X-Forwarded-Proto: https`. Trusted proxies are those of
   `trusted_proxies` and, when `trust_private_networks` is `true`, every
   loopback and private address. A request a cluster node forwards to another
   is evaluated with its client's address and transport, carried signed.
+- **Resources**: the bucket and its objects, wildcards included. A policy is
+  only read for requests to its own bucket, so `arn:aws:s3:::*` is this bucket
+  and its objects, never another bucket's.
 - **Refused when saved** (`MalformedPolicy`): `NotPrincipal`, `NotAction`,
-  `NotResource`, other principal types or ARNs, actions outside S3, resources
-  outside the bucket, other condition keys or operators. A policy is never read
-  differently from what it says.
+  `NotResource`, other principal types or ARNs, actions outside S3, a resource
+  that can name neither the bucket nor its objects (such as another bucket),
+  other condition keys or operators. A policy is never read differently from
+  what it says.
 - **Its own management**: `s3:GetBucketPolicy`, `s3:PutBucketPolicy` and
   `s3:DeleteBucketPolicy` are decided by the caller's own permissions, so a
   policy that denies everything can still be fixed.

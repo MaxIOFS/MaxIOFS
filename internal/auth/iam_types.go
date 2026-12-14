@@ -104,6 +104,12 @@ func IAMUserARN(username string) string {
 	return "arn:aws:iam:::user/" + username
 }
 
+// AccountARN is the ARN a bucket policy names a tenant's users by, as AWS
+// names an account's: arn:aws:iam::<tenant name>:root.
+func AccountARN(tenantName string) string {
+	return "arn:aws:iam::" + tenantName + ":root"
+}
+
 // ParseIAMARN extracts the resource type and name from an IAM ARN.
 func ParseIAMARN(arn string) (resourceType, name string, err error) {
 	parts := strings.SplitN(arn, ":", 6)

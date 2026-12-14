@@ -631,6 +631,8 @@ func (m *MockAuthManager) AccountActive(ctx context.Context, user *auth.User) bo
 	return user != nil && user.Status == auth.UserStatusActive
 }
 
+func (m *MockAuthManager) TenantName(ctx context.Context, tenantID string) string { return "" }
+
 func (m *MockAuthManager) TenantActive(ctx context.Context, tenantID string) bool {
 	return true
 }

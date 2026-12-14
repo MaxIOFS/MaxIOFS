@@ -54,6 +54,9 @@ type Manager interface {
 	// TenantActive reports whether a tenant is active: nothing of an inactive
 	// one is served, and none of its users authenticates.
 	TenantActive(ctx context.Context, tenantID string) bool
+	// TenantName is a tenant's name, "" for none: what a bucket policy names
+	// its account by.
+	TenantName(ctx context.Context, tenantID string) string
 	ApplyPeerSessions(ctx context.Context, sessions []*ConsoleSession) error
 	SetSessionsChangedCallback(cb func())
 	SetSessionNode(node func(ctx context.Context) string)
@@ -293,6 +296,8 @@ type authManager struct {
 	sessionNode             func(ctx context.Context) string
 	// cache keeps what signed requests read from the auth tables.
 	cache authCache
+	// tenantNames keeps each tenant's name by its ID: a name never changes.
+	tenantNames sync.Map
 	bgwork.Worker
 	closeOnce sync.Once
 	closeErr  error
@@ -1595,6 +1600,23 @@ func (am *authManager) TenantActive(ctx context.Context, tenantID string) bool {
 	}
 	active, err := am.store.TenantActive(tenantID)
 	return err == nil && active
+}
+
+// TenantName is a tenant's name, "" for none. A tenant's name never changes,
+// so it is read once.
+func (am *authManager) TenantName(ctx context.Context, tenantID string) string {
+	if tenantID == "" {
+		return ""
+	}
+	if name, ok := am.tenantNames.Load(tenantID); ok {
+		return name.(string)
+	}
+	name, err := am.store.TenantName(tenantID)
+	if err != nil || name == "" {
+		return ""
+	}
+	am.tenantNames.Store(tenantID, name)
+	return name
 }
 
 func (am *authManager) GetTenantByName(ctx context.Context, name string) (*Tenant, error) {

@@ -12,14 +12,16 @@ import (
 )
 
 // policyRequestFacts records what bucket policy conditions test about a
-// request: the client address, as getClientIP gives it, and whether the
-// request came over TLS, or reached a trusted proxy over HTTPS.
+// request: the client address, as getClientIP gives it, whether the request
+// came over TLS, or reached a trusted proxy over HTTPS, and the condition keys
+// of its headers and query.
 func (s *Server) policyRequestFacts(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		facts := bucket.RequestFacts{
 			SourceIP: getClientIP(r, s.proxyTrust()),
 			SecureTransport: r.TLS != nil || (fromTrustedProxy(r, s.proxyTrust()) &&
 				strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")),
+			Keys: bucket.RequestConditionKeys(r.Header, r.URL.Query()),
 		}
 		next.ServeHTTP(w, r.WithContext(withRequestFacts(r.Context(), facts)))
 	})

@@ -3948,13 +3948,21 @@ func (h *Handler) userCanPerformS3ActionAnywhere(ctx context.Context, user *auth
 	return true
 }
 
+// tenantName is the name of a tenant, "" for none.
+func (h *Handler) tenantName(ctx context.Context, tenantID string) string {
+	if h.authManager == nil {
+		return ""
+	}
+	return h.authManager.TenantName(ctx, tenantID)
+}
+
 func (h *Handler) userCanPerformS3ActionInTenant(ctx context.Context, user *auth.User, bucketTenantID, action, resource string) bool {
 	refusal := h.policySetFor(ctx, user).Refusal(auth.AccessRequest{
 		Action:   action,
 		Resource: resource,
 		Owner:    auth.OwnedBy(bucketTenantID),
 		BucketPolicy: bucket.DecideBucketPolicy(ctx, h.bucketManager, bucketTenantID, action, resource,
-			bucket.PolicyPrincipals(user)),
+			bucket.PolicyPrincipals(user, h.tenantName(ctx, user.TenantID))),
 	})
 	if refusal != "" {
 		name := user.Username

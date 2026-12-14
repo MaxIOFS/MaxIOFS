@@ -12,23 +12,20 @@ import (
 // ErrMalformedPolicy is a bucket policy that cannot be enforced as written.
 var ErrMalformedPolicy = errors.New("malformed bucket policy")
 
-// Statement elements and condition keys the evaluator applies, with the
-// operators of conditionOperators. A policy using anything else is refused
-// instead of being read differently from what it says: a Deny ignored is
-// access granted.
-var (
-	policyStatementElements = map[string]bool{
-		"Sid": true, "Effect": true, "Principal": true, "Action": true, "Resource": true, "Condition": true,
-	}
-	policyConditionKeys = map[string]bool{"aws:sourceip": true, "aws:securetransport": true}
-)
+// Statement elements the evaluator applies, with the condition keys of
+// conditionKeyActions and the operators of conditionOperators. A policy using
+// anything else is refused instead of being read differently from what it
+// says: a Deny ignored is access granted.
+var policyStatementElements = map[string]bool{
+	"Sid": true, "Effect": true, "Principal": true, "Action": true, "Resource": true, "Condition": true,
+}
 
 // ValidatePolicy parses a bucket policy and refuses what the evaluator would
 // not enforce as written: elements other than Sid, Effect, Principal, Action,
 // Resource and Condition; principals other than "*", user ARNs
-// (arn:aws:iam:::user/<name>) and user IDs; actions outside S3; resources
-// outside the bucket; condition keys other than aws:SourceIp and
-// aws:SecureTransport, and an address that is not one.
+// (arn:aws:iam:::user/<name>), account ARNs (arn:aws:iam::<tenant>:root) and
+// user IDs; actions outside S3; resources outside the bucket; condition keys
+// and operators the evaluator does not know, and an address that is not one.
 func ValidatePolicy(raw []byte, bucketName string) (*Policy, error) {
 	// A UTF-8 byte order mark, as PowerShell writes it, or encoded twice.
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
@@ -118,26 +115,27 @@ func validateActions(actions []string) error {
 	return nil
 }
 
-// validateResources accepts the bucket and its objects.
+// validateResources accepts what can name the bucket or one of its objects,
+// wildcards included: a policy is only read for requests to its own bucket.
 func validateResources(resources []string, bucketName string) error {
 	if len(resources) == 0 {
 		return errors.New("Resource is required")
 	}
 	bucketARN := "arn:aws:s3:::" + bucketName
 	for _, resource := range resources {
-		if resource != bucketARN && !strings.HasPrefix(resource, bucketARN+"/") {
+		if !wildcardMatch(resource, bucketARN) && !matchesAStart(resource, bucketARN+"/") {
 			return fmt.Errorf("resource %q is not this bucket or its objects", resource)
 		}
 	}
 	return nil
 }
 
-// validateConditions accepts the operators of conditionOperators on the keys
-// of policyConditionKeys, each naming a value, and an address operator's
-// values when they are addresses.
+// validateConditions accepts the operators of conditionOperators, IfExists
+// or not, on the keys of conditionKeyActions, each naming a value, and an
+// address operator's values when they are addresses.
 func validateConditions(condition map[string]interface{}) error {
 	for operator, block := range condition {
-		op, ok := conditionOperators[strings.ToLower(operator)]
+		op, _, ok := conditionOperatorNamed(operator)
 		if !ok {
 			return fmt.Errorf("condition operator %s is not supported", operator)
 		}
@@ -155,8 +153,8 @@ func validateConditions(condition map[string]interface{}) error {
 }
 
 func validateConditionValues(operator, key string, values []string, address bool) error {
-	if !policyConditionKeys[strings.ToLower(key)] {
-		return fmt.Errorf("condition key %s is not supported; aws:SourceIp and aws:SecureTransport are", key)
+	if _, ok := conditionKeyName(key); !ok {
+		return fmt.Errorf("condition key %s is not supported", key)
 	}
 	if len(values) == 0 {
 		return fmt.Errorf("condition %s %s has no value", operator, key)
@@ -212,8 +210,9 @@ func validatePrincipalTypes(principals map[string]interface{}) error {
 	return nil
 }
 
-// validatePrincipalName accepts "*", a user ARN and a user ID. Another ARN
-// would never match a caller, and a Deny naming it would deny no one.
+// validatePrincipalName accepts "*", a user ARN, an account ARN naming a
+// tenant and a user ID. Another ARN would never match a caller, and a Deny
+// naming it would deny no one.
 func validatePrincipalName(name string) error {
 	if name == "" {
 		return errors.New("a principal is empty")
@@ -224,5 +223,10 @@ func validatePrincipalName(name string) error {
 	if user, ok := strings.CutPrefix(name, "arn:aws:iam:::user/"); ok && user != "" && !strings.Contains(user, "*") {
 		return nil
 	}
-	return fmt.Errorf("principal %q is not supported; name users as arn:aws:iam:::user/<name>", name)
+	if account, ok := strings.CutPrefix(name, "arn:aws:iam::"); ok {
+		if tenant, ok := strings.CutSuffix(account, ":root"); ok && tenant != "" && !strings.ContainsAny(tenant, "*?:/") {
+			return nil
+		}
+	}
+	return fmt.Errorf("principal %q is not supported; name users as arn:aws:iam:::user/<name> and tenants as arn:aws:iam::<tenant>:root", name)
 }

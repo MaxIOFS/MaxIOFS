@@ -46,12 +46,20 @@ func (s *Server) resolveConsoleBucketTenantID(r *http.Request, bucketName string
 	return ""
 }
 
+// tenantName is the name of a tenant, "" for none.
+func (s *Server) tenantName(ctx context.Context, tenantID string) string {
+	if s.authManager == nil {
+		return ""
+	}
+	return s.authManager.TenantName(ctx, tenantID)
+}
+
 func (s *Server) userCanPerformConsoleS3Action(r *http.Request, user *auth.User, bucketTenantID, action, resource string) bool {
 	if user == nil {
 		return false
 	}
 	bucketPolicy := bucket.DecideBucketPolicy(r.Context(), s.bucketManager, bucketTenantID, action, resource,
-		bucket.PolicyPrincipals(user))
+		bucket.PolicyPrincipals(user, s.tenantName(r.Context(), user.TenantID)))
 	isGlobalAdmin := auth.IsAdminUser(r.Context()) && user.TenantID == ""
 	if isGlobalAdmin {
 		if bucketPolicy == auth.BucketPolicyDeny {

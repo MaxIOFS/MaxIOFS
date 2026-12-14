@@ -320,7 +320,7 @@ func TestBucketPolicy_PutRefusesWhatIsNotEnforced(t *testing.T) {
 		"NotResource beside Resource": `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject",
 			"Resource":"arn:aws:s3:::policy-validate/*","NotResource":"arn:aws:s3:::policy-validate/public/*"}]}`,
 		"condition key": `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:ListBucket","Resource":"arn:aws:s3:::policy-validate",
-			"Condition":{"StringNotLike":{"s3:prefix":"home/*"}}}]}`,
+			"Condition":{"StringNotLike":{"s3:delimiter":"/"}}}]}`,
 		"other bucket":   `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::someone-else/*"}]}`,
 		"role principal": `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":"arn:aws:iam:::role/auditor"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::policy-validate/*"}]}`,
 		"no version":     `{"Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::policy-validate/*"}]}`,

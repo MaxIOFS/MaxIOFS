@@ -320,6 +320,7 @@ func TestALinkIsSignedWithAnActiveKey(t *testing.T) {
 		assert.Equal(t, id, key.AccessKeyID)
 		assert.Equal(t, secrets[id], key.SecretAccessKey, "the secret its owner signs with")
 	}
+	turn(old.AccessKeyID, auth.AccessKeyStatusInactive)
 	turn(off.AccessKeyID, auth.AccessKeyStatusInactive)
 	_, err = s.linkSigningKey(ctx, user.ID)
 	assert.ErrorContains(t, err, "No active access key")

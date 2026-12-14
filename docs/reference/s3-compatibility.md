@@ -12,7 +12,7 @@ details of each operation are in the [API reference](api.md#s3-api-port-8080).
 | Buckets | ✅ | `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets`, `GetBucketLocation` |
 | Versioning | ✅ | `Get`/`PutBucketVersioning`, `ListObjectVersions`; suspended versioning and the `null` version |
 | Object Lock | ✅ | `Get`/`PutObjectLockConfiguration`; turned on for a bucket that exists once its versioning is enabled |
-| Policies | ⚠️ | `Get`/`Put`/`DeleteBucketPolicy`, `GetBucketPolicyStatus`. Conditions on `aws:SourceIp` and `aws:SecureTransport` only; a policy with another is refused (`MalformedPolicy`) |
+| Policies | ⚠️ | `Get`/`Put`/`DeleteBucketPolicy`, `GetBucketPolicyStatus`. Conditions on `aws:SourceIp`, `aws:SecureTransport`, `aws:Referer`, `s3:x-amz-acl`, `s3:x-amz-grant-*`, `s3:RequestObjectTag/<key>` and `s3:prefix`, `IfExists` operators; a policy with another key is refused (`MalformedPolicy`) |
 | ACLs and ownership | ✅ | `Get`/`PutBucketAcl`, `Get`/`Put`/`DeleteBucketOwnershipControls` |
 | Block Public Access | ✅ | `Get`/`Put`/`DeletePublicAccessBlock` |
 | CORS | ✅ | `Get`/`Put`/`DeleteBucketCors` |

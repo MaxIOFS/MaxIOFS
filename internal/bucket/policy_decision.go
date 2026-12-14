@@ -13,6 +13,9 @@ import (
 type RequestFacts struct {
 	SourceIP        string
 	SecureTransport bool
+	// Keys are the request's other condition keys, by name in lower case (see
+	// RequestConditionKeys); a key the request lacks is not there.
+	Keys map[string]string
 }
 
 type requestFactsKey struct{}
@@ -29,14 +32,17 @@ func RequestFactsFrom(ctx context.Context) RequestFacts {
 }
 
 // PolicyPrincipals are the names a bucket policy can give a signed user: its
-// ID and its user ARN.
-func PolicyPrincipals(user *auth.User) []string {
+// ID, its user ARN and the account ARN of its tenant, named by tenantName.
+func PolicyPrincipals(user *auth.User, tenantName string) []string {
 	if user == nil {
 		return nil
 	}
 	names := []string{user.ID}
 	if user.Username != "" {
 		names = append(names, auth.IAMUserARN(user.Username))
+	}
+	if tenantName != "" {
+		names = append(names, auth.AccountARN(tenantName))
 	}
 	return names
 }
@@ -105,6 +111,7 @@ func decideBucketPolicy(ctx context.Context, m Manager, tenantID, action, resour
 			Bucket:          name,
 			SourceIP:        facts.SourceIP,
 			SecureTransport: facts.SecureTransport,
+			Keys:            facts.Keys,
 		}) {
 		case DecisionExplicitDeny:
 			return auth.BucketPolicyDeny, policy

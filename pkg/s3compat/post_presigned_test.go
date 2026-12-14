@@ -593,3 +593,24 @@ func TestAnAnonymousFormUploadIsDecidedAsAnAnonymousPut(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code, "a policy without a signature is not anonymous")
 	assert.False(t, stored("closed", "c.txt"))
 }
+
+// A form's acl is a bucket policy's s3:x-amz-acl, as a PUT's x-amz-acl header:
+// a Deny of public ACLs refuses a form asking for one.
+func TestAFormsACLIsTheBucketPolicysACLKey(t *testing.T) {
+	env := setupPresignedPostEnv(t)
+	defer env.cleanup()
+	require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/forms", nil, map[string]string{"x-amz-object-ownership": "ObjectWriter"}).Code)
+	require.Equal(t, http.StatusNoContent, env.sendSigned("DELETE", "/forms?publicAccessBlock", nil, nil).Code)
+	policy := `{"Version":"2012-10-17","Statement":[` +
+		`{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::forms/*"},` +
+		`{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::forms/*","Condition":{"StringLike":{"s3:x-amz-acl":"public*"}}}]}`
+	require.Equal(t, http.StatusNoContent, env.sendSigned("PUT", "/forms?policy", []byte(policy), nil).Code)
+	post := func(fields map[string]string) int {
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, anonymousForm(t, "forms", fields, "data"))
+		return w.Code
+	}
+	assert.Equal(t, http.StatusForbidden, post(map[string]string{"key": "a.txt", "acl": "public-read"}), "a public acl")
+	assert.Equal(t, http.StatusNoContent, post(map[string]string{"key": "b.txt", "acl": "private"}))
+	assert.Equal(t, http.StatusNoContent, post(map[string]string{"key": "c.txt"}), "no acl")
+}

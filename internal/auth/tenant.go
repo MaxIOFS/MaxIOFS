@@ -74,6 +74,16 @@ func (s *SQLiteStore) TenantActive(tenantID string) (bool, error) {
 	return !status.Valid || status.String == "" || status.String == TenantStatusActive, nil
 }
 
+// TenantName is a tenant's name, "" when there is no such tenant.
+func (s *SQLiteStore) TenantName(tenantID string) (string, error) {
+	var name string
+	err := s.db.QueryRow(`SELECT name FROM tenants WHERE id = ?`, tenantID).Scan(&name)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return name, err
+}
+
 // GetTenant retrieves a tenant by ID
 func (s *SQLiteStore) GetTenant(tenantID string) (*Tenant, error) {
 	var tenant Tenant

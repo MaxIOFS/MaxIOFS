@@ -26,6 +26,7 @@ import (
 	"github.com/maxiofs/maxiofs/internal/acl"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bandwidth"
+	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/maxiofs/maxiofs/internal/object"
 	"github.com/sirupsen/logrus"
 )
@@ -729,6 +730,10 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	headers := postFormHeaders(form, form.field("Content-Type"))
+	// The form's acl is what a PUT's x-amz-acl is, to a bucket policy too.
+	if acl, ok := form.Value["acl"]; ok && len(acl) > 0 {
+		r = r.WithContext(bucket.WithConditionKeys(r.Context(), map[string]string{"s3:x-amz-acl": acl[0]}))
+	}
 	if !h.mayWritePostForm(r, anonymous, bucketName, objectKey) {
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
 		return
