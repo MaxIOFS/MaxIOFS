@@ -257,6 +257,9 @@ func toMetadataMultipartUpload(mu *MultipartUpload) *metadata.MultipartUploadMet
 		Initiated:    mu.Initiated,
 		StorageClass: mu.StorageClass,
 		Metadata:     mu.Metadata,
+		TenantID:     mu.Initiator.TenantID,
+		OwnerID:      mu.Initiator.UserID,
+		InitiatorARN: mu.Initiator.ARN,
 
 		PartDEK:        mu.PartDEK,
 		PartDEKIV:      mu.PartDEKIV,
@@ -282,6 +285,7 @@ func fromMetadataMultipartUpload(mu *metadata.MultipartUploadMetadata) *Multipar
 		StorageClass: mu.StorageClass,
 		Metadata:     mu.Metadata,
 		Parts:        []Part{}, // Parts must be fetched separately via ListParts
+		Initiator:    UploadInitiator{UserID: mu.OwnerID, TenantID: mu.TenantID, ARN: mu.InitiatorARN},
 
 		PartDEK:        mu.PartDEK,
 		PartDEKIV:      mu.PartDEKIV,

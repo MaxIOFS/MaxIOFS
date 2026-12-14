@@ -14,10 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A user of another tenant gets what a bucket grants everyone, with a
-// permission of its own, as AWS decides a request between accounts: only what
-// a request without credentials may do, and nothing a policy or a grant
-// naming its tenant gives.
+// Another tenant gets only what the bucket grants everyone, with its own permission.
 func TestAnotherTenantGetsWhatTheBucketGrantsEveryone(t *testing.T) {
 	s := newClusterTestNode(t)
 	ctx := context.Background()

@@ -23,6 +23,7 @@ type MultipartUpload struct {
 	StorageClass string            `json:"storage_class"`
 	Metadata     map[string]string `json:"metadata"`
 	Parts        []Part            `json:"parts,omitempty"`
+	Initiator    UploadInitiator   `json:"initiator"`
 
 	// PartDEK, PartDEKIV and PartKEKVersion: the upload's DEK wrapped with
 	// the KEK, the nonce of the wrap and the KEK's version; its parts are
@@ -35,6 +36,13 @@ type MultipartUpload struct {
 	// (SSE-C), the same DEK wrapped with that key; internal.
 	CustomerDEK   string `json:"-"`
 	CustomerDEKIV string `json:"-"`
+}
+
+// UploadInitiator is who started an upload; empty for older uploads.
+type UploadInitiator struct {
+	UserID   string `json:"user_id,omitempty"`
+	TenantID string `json:"tenant_id,omitempty"`
+	ARN      string `json:"arn,omitempty"`
 }
 
 // Part represents a part of a multipart upload

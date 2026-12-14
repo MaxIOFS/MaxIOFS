@@ -39,9 +39,7 @@ func TestPolicySetAllows_WithTheBucketPolicy(t *testing.T) {
 	}
 }
 
-// What a bucket grants everyone is a signed caller's too. Another account
-// reaches only that, and only with a permission of its own, as AWS decides a
-// request between accounts.
+// A signed caller also gets what the bucket grants everyone; another account only that.
 func TestPolicySetAllows_WhatTheBucketGrantsEveryone(t *testing.T) {
 	const read = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`
 	const deny = `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"*"}]}`
@@ -51,7 +49,7 @@ func TestPolicySetAllows_WhatTheBucketGrantsEveryone(t *testing.T) {
 	private := func() bool { return false }
 
 	request := func(owner ResourceOwner, decision BucketPolicyDecision, everyone func() bool) AccessRequest {
-		return AccessRequest{Action: "s3:GetObject", Resource: "arn:aws:s3:::data/o", Owner: owner, BucketPolicy: decision, Public: everyone}
+		return AccessRequest{Action: "s3:GetObject", Resource: "arn:aws:s3:::data/o", Owner: owner, BucketPolicy: decision, Granted: everyone}
 	}
 	tenant := OwnedBy("t1")
 

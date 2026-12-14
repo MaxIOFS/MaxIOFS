@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bucket policies take the condition keys `s3:x-amz-acl`, `s3:x-amz-grant-*`, `s3:RequestObjectTag/<key>`, `s3:prefix` and `aws:Referer`, operators ending in `IfExists`, and a tenant as an account principal (`arn:aws:iam::<tenant name>:root`), as AWS documents them.
 - A bucket policy's `Resource` may use wildcards that cover the bucket, such as `arn:aws:s3:::*`, and still applies only to that bucket; a resource naming another bucket is still refused.
 - A signed user gets what a bucket grants everyone, by its policy to `"*"` or a public ACL, as in AWS; a user of another tenant gets only that, and only with a permission of its own.
+- Multipart uploads are authorized as in AWS: writing one as a PutObject, the copied source as a GET, the uploads listed by a public READ, and abort and ListParts by whoever started the upload and its tenant. `Initiator` names that user's ARN.
 
 ### Security
 - A request without credentials no longer deletes an object because the object's own ACL grants WRITE to everyone, not even with Block Public Access on: only the bucket's policy and ACL decide it, as in AWS.

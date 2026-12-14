@@ -406,8 +406,10 @@ type MultipartUploadMetadata struct {
 	StorageClass string            `json:"storage_class,omitempty"`
 	Metadata     map[string]string `json:"metadata,omitempty"`
 	ContentType  string            `json:"content_type,omitempty"`
-	TenantID     string            `json:"tenant_id,omitempty"`
-	OwnerID      string            `json:"owner_id"`
+	// Who started the upload; empty for uploads started before it was kept.
+	TenantID     string `json:"tenant_id,omitempty"`
+	OwnerID      string `json:"owner_id"`
+	InitiatorARN string `json:"initiator_arn,omitempty"`
 	// PartDEK, PartDEKIV and PartKEKVersion: the upload's DEK wrapped with
 	// the KEK; its parts are encrypted with it. CustomerDEK and CustomerDEKIV:
 	// for an upload with a customer key (SSE-C), the same DEK wrapped with it.

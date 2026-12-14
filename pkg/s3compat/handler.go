@@ -2855,9 +2855,7 @@ func (h *Handler) checkDeleteObjectPermission(ctx context.Context, user *auth.Us
 		action = auth.ActionDeleteObjectVersion
 	}
 	publicWrite := func() bool {
-		// The bucket's public WRITE grant deletes an object, not one of its
-		// versions: that is the owner's, or a bucket policy's to give, as in
-		// AWS S3. The object's own ACL decides no delete.
+		// Public WRITE deletes the object, never a version of it, as in AWS.
 		return versionID == "" && h.checkPublicBucketAccess(ctx, tenantID, bucketName, acl.PermissionWrite)
 	}
 	if userExists {
@@ -3730,6 +3728,23 @@ func (h *Handler) requireBucketS3Action(w http.ResponseWriter, r *http.Request, 
 	return false
 }
 
+func (h *Handler) requireBucketActionOrPublic(w http.ResponseWriter, r *http.Request, bucketName, action string, permission acl.Permission) bool {
+	ctx := r.Context()
+	tenantID := h.resolveBucketTenantID(r, bucketName)
+	public := func() bool { return h.checkPublicBucketAccess(ctx, tenantID, bucketName, permission) }
+	user, signed := auth.GetUserFromContext(ctx)
+	allowed := false
+	if signed {
+		allowed = h.userMayDo(ctx, user, tenantID, action, bucketARN(bucketName), public)
+	} else {
+		allowed = h.anonymousAllowed(ctx, tenantID, action, bucketARN(bucketName), public)
+	}
+	if !allowed {
+		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
+	}
+	return allowed
+}
+
 // requireBucketExists answers NoSuchBucket for a bucket that does not exist,
 // as AWS answers a request about any of its subresources.
 func (h *Handler) requireBucketExists(w http.ResponseWriter, r *http.Request, bucketName string) bool {
@@ -3947,9 +3962,7 @@ func (h *Handler) userCanPerformS3ActionInTenant(ctx context.Context, user *auth
 	return h.userAllowed(ctx, user, bucketTenantID, action, resource, nil)
 }
 
-// userMayDo decides a signed request for an action a request without
-// credentials may be granted: what the bucket grants everyone, decided as
-// anonymousAllowed decides it, counts too.
+// userMayDo also counts what the bucket grants everyone.
 func (h *Handler) userMayDo(ctx context.Context, user *auth.User, bucketTenantID, action, resource string, aclAllows func() bool) bool {
 	return h.userAllowed(ctx, user, bucketTenantID, action, resource, func() bool {
 		allowed, _ := h.publicAllows(ctx, bucketTenantID, action, resource, aclAllows)
@@ -3957,14 +3970,14 @@ func (h *Handler) userMayDo(ctx context.Context, user *auth.User, bucketTenantID
 	})
 }
 
-func (h *Handler) userAllowed(ctx context.Context, user *auth.User, bucketTenantID, action, resource string, public func() bool) bool {
+func (h *Handler) userAllowed(ctx context.Context, user *auth.User, bucketTenantID, action, resource string, granted func() bool) bool {
 	refusal := h.policySetFor(ctx, user).Refusal(auth.AccessRequest{
 		Action:   action,
 		Resource: resource,
 		Owner:    auth.OwnedBy(bucketTenantID),
 		BucketPolicy: bucket.DecideBucketPolicy(ctx, h.bucketManager, bucketTenantID, action, resource,
 			bucket.PolicyPrincipals(user, h.tenantName(ctx, user.TenantID))),
-		Public: public,
+		Granted: granted,
 	})
 	if refusal != "" {
 		name := user.Username
@@ -3987,8 +4000,7 @@ func (h *Handler) anonymousAllowed(ctx context.Context, tenantID, action, resour
 	return allowed
 }
 
-// publicAllows reports whether a bucket grants a request to everyone, or why
-// it does not.
+// publicAllows reports whether the bucket grants the request to everyone, or why not.
 func (h *Handler) publicAllows(ctx context.Context, tenantID, action, resource string, aclAllows func() bool) (bool, string) {
 	// Nothing of an inactive tenant is served, whatever its buckets allow.
 	if h.authManager != nil && !h.authManager.TenantActive(ctx, tenantID) {

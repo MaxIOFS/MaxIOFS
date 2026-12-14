@@ -2316,6 +2316,7 @@ func (om *objectManager) CreateMultipartUpload(ctx context.Context, bucket, key 
 		StorageClass: storageClassOrDefault(headers.Get("x-amz-storage-class")),
 		Metadata:     metadata,
 		Parts:        []Part{},
+		Initiator:    uploadInitiatorFrom(ctx),
 	}
 	if err := om.newUploadKey(ctx, multipart); err != nil {
 		return nil, err
@@ -3056,6 +3057,17 @@ func (om *objectManager) generateUploadID(ctx context.Context) (string, error) {
 }
 
 type uploadOwnerKey struct{}
+
+type uploadInitiatorKey struct{}
+
+func WithUploadInitiator(ctx context.Context, initiator UploadInitiator) context.Context {
+	return context.WithValue(ctx, uploadInitiatorKey{}, initiator)
+}
+
+func uploadInitiatorFrom(ctx context.Context) UploadInitiator {
+	initiator, _ := ctx.Value(uploadInitiatorKey{}).(UploadInitiator)
+	return initiator
+}
 
 // WithUploadOwner names the multipart upload created with ctx after the node
 // that holds it, so that any node can tell where its parts go.

@@ -9,14 +9,22 @@ import (
 	"github.com/maxiofs/maxiofs/internal/object"
 )
 
-// requireCopySourceRead checks the caller may read a copy's source: the
-// version asked for needs s3:GetObjectVersion, the latest s3:GetObject.
+// requireCopySourceRead decides a copy's source as a GET of it; never anonymous.
 func (h *Handler) requireCopySourceRead(w http.ResponseWriter, r *http.Request, sourceBucket, sourceKey, versionID string) bool {
 	action := auth.ActionGetObject
 	if versionID != "" {
 		action = auth.ActionGetObjectVersion
 	}
-	return h.requireObjectS3ActionOnVersion(w, r, sourceBucket, sourceKey, action, versionID)
+	ctx := r.Context()
+	tenantID := h.resolveBucketTenantID(r, sourceBucket)
+	user, signed := auth.GetUserFromContext(ctx)
+	if signed && h.userMayDo(ctx, user, tenantID, action, objectARN(sourceBucket, sourceKey), func() bool {
+		return h.publicObjectRead(ctx, tenantID, sourceBucket, sourceKey, versionID)
+	}) {
+		return true
+	}
+	h.writeError(w, "AccessDenied", "Access Denied", sourceKey, r)
+	return false
 }
 
 // objectCopy is a copy a request asks for: its source, read with

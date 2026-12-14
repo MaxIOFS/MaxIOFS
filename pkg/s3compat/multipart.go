@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/maxiofs/maxiofs/internal/acl"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bandwidth"
 	"github.com/maxiofs/maxiofs/internal/cluster"
@@ -100,6 +101,73 @@ type CompleteMultipartUploadResult struct {
 	ETag     string   `xml:"ETag"`
 }
 
+// requireUploadWrite decides a multipart write as a PutObject; never anonymous, as in AWS.
+func (h *Handler) requireUploadWrite(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) bool {
+	user, signed := auth.GetUserFromContext(r.Context())
+	if signed && h.validateBucketWritePermission(r, user, true, h.resolveBucketTenantID(r, bucketName), bucketName, objectKey) {
+		return true
+	}
+	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
+	return false
+}
+
+// requireUploadAction: as AWS by default, the initiator and its account may abort or list parts.
+func (h *Handler) requireUploadAction(w http.ResponseWriter, r *http.Request, bucketName, objectKey, uploadID, action string) bool {
+	user, signed := auth.GetUserFromContext(r.Context())
+	if !signed {
+		h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
+		return false
+	}
+	ctx := r.Context()
+	tenantID := h.resolveBucketTenantID(r, bucketName)
+	resource := objectARN(bucketName, objectKey)
+	granted := func() bool {
+		initiator := h.uploadInitiatorOf(ctx, uploadID)
+		// Of another tenant, the caller's own permission is asked too.
+		if initiator.UserID == user.ID || initiator.UserID != "" && initiator.TenantID == user.TenantID && user.TenantID != tenantID {
+			return true
+		}
+		allowed, _ := h.publicAllows(ctx, tenantID, action, resource, func() bool { return false })
+		return allowed
+	}
+	if h.userAllowed(ctx, user, tenantID, action, resource, granted) {
+		return true
+	}
+	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
+	return false
+}
+
+func initiatorOfRequest(r *http.Request) object.UploadInitiator {
+	user, _ := auth.GetUserFromContext(r.Context())
+	if user == nil {
+		return object.UploadInitiator{}
+	}
+	initiator := object.UploadInitiator{UserID: user.ID, TenantID: user.TenantID}
+	if user.Username != "" {
+		initiator.ARN = auth.IAMUserARN(user.Username)
+	}
+	return initiator
+}
+
+func (h *Handler) uploadInitiatorOf(ctx context.Context, uploadID string) object.UploadInitiator {
+	if h.metadataStore == nil {
+		return object.UploadInitiator{}
+	}
+	upload, err := h.metadataStore.GetMultipartUpload(ctx, uploadID)
+	if err != nil {
+		return object.UploadInitiator{}
+	}
+	return object.UploadInitiator{UserID: upload.OwnerID, TenantID: upload.TenantID, ARN: upload.InitiatorARN}
+}
+
+// initiatorOr falls back to the bucket owner for uploads older than the initiator.
+func initiatorOr(arn string, owner Owner) Initiator {
+	if arn == "" {
+		return Initiator{ID: owner.ID}
+	}
+	return Initiator{ID: arn}
+}
+
 // CreateMultipartUpload initiates a multipart upload
 func (h *Handler) CreateMultipartUpload(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -112,7 +180,7 @@ func (h *Handler) CreateMultipartUpload(w http.ResponseWriter, r *http.Request) 
 	}).Debug("S3 API: CreateMultipartUpload")
 	readUserMetadata(r.Header)
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObject) {
+	if !h.requireUploadWrite(w, r, bucketName, objectKey) {
 		return
 	}
 	if !h.requireObjectLockHeaderActions(w, r, bucketName, objectKey) {
@@ -136,7 +204,8 @@ func (h *Handler) CreateMultipartUpload(w http.ResponseWriter, r *http.Request) 
 
 	bucketPath := h.getBucketPath(r, bucketName)
 	// Create multipart upload
-	upload, err := h.objectManager.CreateMultipartUpload(object.WithWriteKey(r.Context(), customerKey), bucketPath, objectKey, r.Header)
+	ctx := object.WithUploadInitiator(object.WithWriteKey(r.Context(), customerKey), initiatorOfRequest(r))
+	upload, err := h.objectManager.CreateMultipartUpload(ctx, bucketPath, objectKey, r.Header)
 	if err != nil {
 		h.writeObjectWriteError(w, r, err, bucketName, objectKey)
 		return
@@ -158,7 +227,7 @@ func (h *Handler) ListMultipartUploads(w http.ResponseWriter, r *http.Request) {
 
 	logrus.WithField("bucket", bucketName).Debug("S3 API: ListMultipartUploads")
 
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionListBucketMultipartUploads) || !h.requireBucketExists(w, r, bucketName) {
+	if !h.requireBucketActionOrPublic(w, r, bucketName, auth.ActionListBucketMultipartUploads, acl.PermissionRead) || !h.requireBucketExists(w, r, bucketName) {
 		return
 	}
 
@@ -213,7 +282,7 @@ func (h *Handler) ListMultipartUploads(w http.ResponseWriter, r *http.Request) {
 		paginateMultipartUploads(uploads, prefix, delimiter, keyMarker, uploadIdMarker, maxUploads)
 	owner := h.bucketOwner(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName)
 	for i := range filteredUploads {
-		filteredUploads[i].Initiator, filteredUploads[i].Owner = Initiator{ID: owner.ID}, owner
+		filteredUploads[i].Initiator, filteredUploads[i].Owner = initiatorOr(filteredUploads[i].Initiator.ID, owner), owner
 	}
 
 	result := ListMultipartUploadsResult{
@@ -260,7 +329,7 @@ func (h *Handler) UploadPart(w http.ResponseWriter, r *http.Request) {
 		"partNumber": partNumber,
 	}).Debug("S3 API: UploadPart")
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObject) {
+	if !h.requireUploadWrite(w, r, bucketName, objectKey) {
 		return
 	}
 
@@ -361,7 +430,7 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request) {
 		"uploadId": uploadID,
 	}).Debug("S3 API: ListParts")
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionListMultipartUploadParts) {
+	if !h.requireUploadAction(w, r, bucketName, objectKey, uploadID, auth.ActionListMultipartUploadParts) {
 		return
 	}
 
@@ -395,7 +464,7 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request) {
 		Bucket:               bucketName,
 		Key:                  objectKey,
 		UploadId:             uploadID,
-		Initiator:            Initiator{ID: owner.ID},
+		Initiator:            initiatorOr(h.uploadInitiatorOf(r.Context(), uploadID).ARN, owner),
 		Owner:                owner,
 		StorageClass:         h.uploadStorageClass(r, uploadID),
 		PartNumberMarker:     partNumberMarker,
@@ -468,6 +537,7 @@ func paginateMultipartUploads(uploads []object.MultipartUpload, prefix, delimite
 			filteredUploads = append(filteredUploads, MultipartUpload{
 				Key:          item.upload.Key,
 				UploadId:     item.upload.UploadID,
+				Initiator:    Initiator{ID: item.upload.Initiator.ARN},
 				StorageClass: storageClassOrStandard(item.upload.StorageClass),
 				Initiated:    s3Time(item.upload.Initiated),
 			})
@@ -697,7 +767,7 @@ func (h *Handler) CompleteMultipartUpload(w http.ResponseWriter, r *http.Request
 // complete the upload, and the path of its bucket. An upload finished
 // already is answered here, and so is a refusal; false then.
 func (h *Handler) partsToComplete(w http.ResponseWriter, r *http.Request, bucketName, objectKey, uploadID string) (string, []object.Part, bool) {
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObject) {
+	if !h.requireUploadWrite(w, r, bucketName, objectKey) {
 		return "", nil, false
 	}
 
@@ -959,7 +1029,7 @@ func (h *Handler) AbortMultipartUpload(w http.ResponseWriter, r *http.Request) {
 		"uploadId": uploadID,
 	}).Debug("S3 API: AbortMultipartUpload")
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionAbortMultipartUpload) {
+	if !h.requireUploadAction(w, r, bucketName, objectKey, uploadID, auth.ActionAbortMultipartUpload) {
 		return
 	}
 
