@@ -270,7 +270,8 @@ resource (`*`), and no Deny takes it back: `*` or `maxiofs:*` is not
 administration. The `admin` role is administration by itself.
 
 **The account boundary is not a policy.** A principal that belongs to a tenant
-never leaves it, whatever its own policies say. A global administrator reaches
+never leaves it, whatever its own policies say, except for what a bucket grants
+everyone (see [S3 ACLs](#s3-acls)). A global administrator reaches
 another tenant to read — the audit view — and not to write: on a tenant's bucket
 the console refuses to change lifecycle, tagging, CORS, ACL, policy, versioning,
 object lock, notifications, encryption, public access block, website and
@@ -596,8 +597,10 @@ aws s3api put-object-retention --bucket compliance --key doc.pdf \
 
 A bucket policy decides together with the caller's IAM policies, AWS-style: an
 explicit `Deny` in either refuses, an `Allow` in either grants. The tenant
-boundary and a session policy bound both: a bucket policy grants nothing to a
-user of another tenant, nor beyond what a session policy allows.
+boundary and a session policy bound both: a bucket policy grants a user of
+another tenant only what it grants everyone (`"*"`), and only with a permission
+of its own, as AWS decides a request between accounts; naming its tenant or its
+user grants it nothing. Nothing goes beyond what a session policy allows.
 
 - **Principals**: `"*"` (everyone, including requests without credentials), a
   user ARN `arn:aws:iam:::user/<name>`, a tenant as an account
@@ -653,7 +656,7 @@ Custom ACLs with grant-based permissions (READ, WRITE, READ_ACP, WRITE_ACP, FULL
 
 An object ACL belongs to the version it was set on. The next object written at the key, by overwrite, as a new version or after a delete, starts `private`.
 
-A request without credentials is decided as in AWS: the bucket policy first (a Deny refuses it, an Allow to `"*"` grants it), then the ACLs, unless the PublicAccessBlock ignores public ACLs. READ on the bucket (`public-read`) lists it; WRITE on the bucket (`public-read-write`) writes and deletes its objects. Reading an object (GET, HEAD) takes READ on that object, of the version read: its own ACL, or a bucket policy allowing `s3:GetObject` to `"*"` (the console's rule *Everyone can download*). A key that does not exist answers `404` where the bucket can be listed, `403` elsewhere. Share links and presigned URLs need neither. A signed request is decided by its IAM policies and the bucket policy; the ACL plays no part.
+A request without credentials is decided as in AWS: the bucket policy first (a Deny refuses it, an Allow to `"*"` grants it), then the ACLs, unless the PublicAccessBlock ignores public ACLs. READ on the bucket (`public-read`) lists it; WRITE on the bucket (`public-read-write`) writes and deletes its objects. Reading an object (GET, HEAD) takes READ on that object, of the version read: its own ACL, or a bucket policy allowing `s3:GetObject` to `"*"` (the console's rule *Everyone can download*). A key that does not exist answers `404` where the bucket can be listed, `403` elsewhere. Share links and presigned URLs need neither. A signed request is decided by its IAM policies and the bucket policy, and it also gets what a request without credentials gets; the ACL plays no other part. A user of another tenant gets only that, for these reads, writes and deletes, and only with a permission of its own.
 
 A read without credentials, a share link's included, cannot choose the headers it is sent: a GET with `response-content-type` or another `response-*` parameter is refused (`400 InvalidRequest`), as in S3, so a public object cannot be served as a page of another type.
 
@@ -666,9 +669,9 @@ Per-bucket public access controls that override ACLs. Configure via the S3 API o
 | Flag | Effect |
 |------|--------|
 | `BlockPublicAcls` | Refuses a request carrying an ACL that grants anything to `AllUsers` or `AuthenticatedUsers` (`403 AccessDenied`): PutBucketAcl, PutObjectAcl, and `x-amz-acl` on PutObject, CopyObject and CreateMultipartUpload. Nothing is stored. ACLs already set are kept |
-| `IgnorePublicAcls` | Public ACLs, set before or after, grant nothing to requests without credentials |
+| `IgnorePublicAcls` | Public ACLs, set before or after, grant nothing to requests without credentials, nor to users of other tenants |
 | `BlockPublicPolicy` | Refuses a public bucket policy (`403 AccessDenied`). A policy already set is kept |
-| `RestrictPublicBuckets` | A public bucket policy grants nothing to requests without credentials |
+| `RestrictPublicBuckets` | A public bucket policy grants nothing to requests without credentials, nor to users of other tenants |
 
 A bucket policy is public when an `Allow` names `"*"` and no `aws:SourceIp` condition limits it to ranges of /8 or narrower (IPv4) or /32 or narrower (IPv6), as AWS defines it. Share links, presigned URLs and static website hosting are not affected.
 

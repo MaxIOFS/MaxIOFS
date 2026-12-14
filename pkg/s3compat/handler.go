@@ -1127,9 +1127,12 @@ func (h *Handler) HeadBucket(w http.ResponseWriter, r *http.Request) {
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 
 	user, userExists := auth.GetUserFromContext(r.Context())
+	publicRead := func() bool {
+		return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionRead)
+	}
 
 	if userExists {
-		if !h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, auth.ActionListBucket, bucketARN(bucketName)) {
+		if !h.userMayDo(r.Context(), user, tenantID, auth.ActionListBucket, bucketARN(bucketName), publicRead) {
 			logrus.WithFields(logrus.Fields{
 				"bucket":       bucketName,
 				"userID":       user.ID,
@@ -1140,11 +1143,7 @@ func (h *Handler) HeadBucket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		hasPublicAccess := h.anonymousAllowed(r.Context(), tenantID, auth.ActionListBucket, bucketARN(bucketName), func() bool {
-			return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionRead)
-		})
-
-		if !hasPublicAccess {
+		if !h.anonymousAllowed(r.Context(), tenantID, auth.ActionListBucket, bucketARN(bucketName), publicRead) {
 			logrus.WithFields(logrus.Fields{
 				"bucket": bucketName,
 			}).Warn("Public access denied for HeadBucket - bucket not publicly readable")
@@ -1172,8 +1171,11 @@ func (h *Handler) HeadBucket(w http.ResponseWriter, r *http.Request) {
 // otherwise, with the log line of its kind.
 func (h *Handler) mayListBucket(w http.ResponseWriter, r *http.Request, tenantID, bucketName, userRefused, publicRefused string) bool {
 	user, userExists := auth.GetUserFromContext(r.Context())
+	publicRead := func() bool {
+		return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionRead)
+	}
 	if userExists {
-		if h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, auth.ActionListBucket, bucketARN(bucketName)) {
+		if h.userMayDo(r.Context(), user, tenantID, auth.ActionListBucket, bucketARN(bucketName), publicRead) {
 			return true
 		}
 		logrus.WithFields(logrus.Fields{
@@ -1181,9 +1183,7 @@ func (h *Handler) mayListBucket(w http.ResponseWriter, r *http.Request, tenantID
 			"userID": user.ID,
 		}).Warn(userRefused)
 	} else {
-		if h.anonymousAllowed(r.Context(), tenantID, auth.ActionListBucket, bucketARN(bucketName), func() bool {
-			return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionRead)
-		}) {
+		if h.anonymousAllowed(r.Context(), tenantID, auth.ActionListBucket, bucketARN(bucketName), publicRead) {
 			return true
 		}
 		logrus.WithField("bucket", bucketName).Warn(publicRefused)
@@ -2850,25 +2850,20 @@ func (h *Handler) sendFullResponse(ctx context.Context, w http.ResponseWriter, r
 
 // checkDeleteObjectPermission checks if user/anonymous has permission to delete object
 func (h *Handler) checkDeleteObjectPermission(ctx context.Context, user *auth.User, userExists bool, tenantID, bucketName, objectKey, versionID string) bool {
-	hasPermission := false
-
 	action := auth.ActionDeleteObject
 	if versionID != "" {
 		action = auth.ActionDeleteObjectVersion
 	}
-	if userExists {
-		hasPermission = h.userCanPerformS3ActionInTenant(ctx, user, tenantID, action,
-			objectARN(bucketName, objectKey))
-	} else {
-		hasPermission = h.anonymousAllowed(ctx, tenantID, action, objectARN(bucketName, objectKey), func() bool {
-			// The bucket's public WRITE grant deletes an object, not one of its
-			// versions: that is the owner's, or a bucket policy's to give, as in
-			// AWS S3. The object's own ACL decides no delete.
-			return versionID == "" && h.checkPublicBucketAccess(ctx, tenantID, bucketName, acl.PermissionWrite)
-		})
+	publicWrite := func() bool {
+		// The bucket's public WRITE grant deletes an object, not one of its
+		// versions: that is the owner's, or a bucket policy's to give, as in
+		// AWS S3. The object's own ACL decides no delete.
+		return versionID == "" && h.checkPublicBucketAccess(ctx, tenantID, bucketName, acl.PermissionWrite)
 	}
-
-	return hasPermission
+	if userExists {
+		return h.userMayDo(ctx, user, tenantID, action, objectARN(bucketName, objectKey), publicWrite)
+	}
+	return h.anonymousAllowed(ctx, tenantID, action, objectARN(bucketName, objectKey), publicWrite)
 }
 
 // validateBypassGovernance authorizes deleting an object that is still under
@@ -3061,22 +3056,18 @@ func (h *Handler) validateBucketReadPermission(
 		return true
 	}
 
+	publicRead := func() bool {
+		return h.publicObjectRead(r.Context(), tenantID, bucketName, objectKey, r.URL.Query().Get("versionId"))
+	}
 	if userExists {
-		action := auth.ActionGetObject
-		if r.URL.Query().Get("versionId") != "" {
-			action = auth.ActionGetObjectVersion
-		}
-
-		if h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, action, objectARN(bucketName, objectKey)) {
+		if h.userMayDo(r.Context(), user, tenantID, readObjectAction(r), objectARN(bucketName, objectKey), publicRead) {
 			return true
 		}
 		h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
 		return false
 	}
 
-	if h.anonymousAllowed(r.Context(), tenantID, readObjectAction(r), objectARN(bucketName, objectKey), func() bool {
-		return h.publicObjectRead(r.Context(), tenantID, bucketName, objectKey, r.URL.Query().Get("versionId"))
-	}) {
+	if h.anonymousAllowed(r.Context(), tenantID, readObjectAction(r), objectARN(bucketName, objectKey), publicRead) {
 		return true
 	}
 
@@ -3413,17 +3404,13 @@ func (h *Handler) validateBucketWritePermission(
 	bucketName string,
 	objectKey string,
 ) bool {
+	publicWrite := func() bool {
+		return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionWrite)
+	}
 	if !userExists {
-		return h.anonymousAllowed(r.Context(), tenantID, auth.ActionPutObject, objectARN(bucketName, objectKey), func() bool {
-			return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionWrite)
-		})
+		return h.anonymousAllowed(r.Context(), tenantID, auth.ActionPutObject, objectARN(bucketName, objectKey), publicWrite)
 	}
-
-	if h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, auth.ActionPutObject, objectARN(bucketName, objectKey)) {
-		return true
-	}
-
-	return false
+	return h.userMayDo(r.Context(), user, tenantID, auth.ActionPutObject, objectARN(bucketName, objectKey), publicWrite)
 }
 
 // detectAndDecodeAwsChunked detects AWS chunked encoding and returns appropriate body reader
@@ -3957,12 +3944,27 @@ func (h *Handler) tenantName(ctx context.Context, tenantID string) string {
 }
 
 func (h *Handler) userCanPerformS3ActionInTenant(ctx context.Context, user *auth.User, bucketTenantID, action, resource string) bool {
+	return h.userAllowed(ctx, user, bucketTenantID, action, resource, nil)
+}
+
+// userMayDo decides a signed request for an action a request without
+// credentials may be granted: what the bucket grants everyone, decided as
+// anonymousAllowed decides it, counts too.
+func (h *Handler) userMayDo(ctx context.Context, user *auth.User, bucketTenantID, action, resource string, aclAllows func() bool) bool {
+	return h.userAllowed(ctx, user, bucketTenantID, action, resource, func() bool {
+		allowed, _ := h.publicAllows(ctx, bucketTenantID, action, resource, aclAllows)
+		return allowed
+	})
+}
+
+func (h *Handler) userAllowed(ctx context.Context, user *auth.User, bucketTenantID, action, resource string, public func() bool) bool {
 	refusal := h.policySetFor(ctx, user).Refusal(auth.AccessRequest{
 		Action:   action,
 		Resource: resource,
 		Owner:    auth.OwnedBy(bucketTenantID),
 		BucketPolicy: bucket.DecideBucketPolicy(ctx, h.bucketManager, bucketTenantID, action, resource,
 			bucket.PolicyPrincipals(user, h.tenantName(ctx, user.TenantID))),
+		Public: public,
 	})
 	if refusal != "" {
 		name := user.Username
@@ -3978,21 +3980,28 @@ func (h *Handler) userCanPerformS3ActionInTenant(ctx context.Context, user *auth
 // Deny refuses it, a bucket policy Allow to everyone grants it, and otherwise
 // the public ACL decides.
 func (h *Handler) anonymousAllowed(ctx context.Context, tenantID, action, resource string, aclAllows func() bool) bool {
+	allowed, refusal := h.publicAllows(ctx, tenantID, action, resource, aclAllows)
+	if !allowed {
+		auth.NoteRefusal(ctx, "anonymous", action, resource, refusal)
+	}
+	return allowed
+}
+
+// publicAllows reports whether a bucket grants a request to everyone, or why
+// it does not.
+func (h *Handler) publicAllows(ctx context.Context, tenantID, action, resource string, aclAllows func() bool) (bool, string) {
 	// Nothing of an inactive tenant is served, whatever its buckets allow.
 	if h.authManager != nil && !h.authManager.TenantActive(ctx, tenantID) {
-		auth.NoteRefusal(ctx, "anonymous", action, resource, "the tenant is inactive")
-		return false
+		return false, "the tenant is inactive"
 	}
 	switch bucket.DecideAnonymousBucketPolicy(ctx, h.bucketManager, tenantID, action, resource) {
 	case auth.BucketPolicyDeny:
-		auth.NoteRefusal(ctx, "anonymous", action, resource, "the bucket policy denies it")
-		return false
+		return false, "the bucket policy denies it"
 	case auth.BucketPolicyAllow:
-		return true
+		return true, ""
 	}
 	if !aclAllows() {
-		auth.NoteRefusal(ctx, "anonymous", action, resource, "neither the bucket policy nor an ACL allows it")
-		return false
+		return false, "neither the bucket policy nor an ACL allows it"
 	}
-	return true
+	return true, ""
 }

@@ -35,6 +35,14 @@ type AccessRequest struct {
 	// BucketPolicy is the answer of the policy of the bucket the resource is
 	// in, decided by the caller: this package cannot read buckets.
 	BucketPolicy BucketPolicyDecision
+	// Public reports whether the bucket grants the request to everyone, as a
+	// request without credentials is decided; nil when it cannot. Called only
+	// when the caller's own permissions refuse.
+	Public func() bool
+}
+
+func (r AccessRequest) public() bool {
+	return r.Public != nil && r.Public()
 }
 
 // BucketPolicyDecision is a bucket policy's answer to a request.
@@ -90,8 +98,11 @@ func (p *PolicySet) Refusal(req AccessRequest) string {
 	if !req.Owner.stated {
 		return "the tenant of the bucket is not known"
 	}
-	if refusal := p.accountRefusal(req); refusal != "" {
-		return refusal
+	// Another account reaches only what the bucket grants everyone, and only
+	// with a permission of its own, as AWS decides a request between accounts.
+	crossing := p.accountRefusal(req)
+	if crossing != "" && !req.public() {
+		return crossing
 	}
 	if req.BucketPolicy == BucketPolicyDeny {
 		return "the bucket policy denies it"
@@ -100,10 +111,14 @@ func (p *PolicySet) Refusal(req AccessRequest) string {
 		return "the session policy does not allow it"
 	}
 	allowed, denied := evaluateIAMDocuments(p.Documents, req.Action, req.Resource)
-	if denied {
+	switch {
+	case denied:
 		return "a policy of the caller denies it"
-	}
-	if !allowed && req.BucketPolicy != BucketPolicyAllow {
+	case allowed:
+		return ""
+	case crossing != "":
+		return crossing + ", and no policy of the caller allows it"
+	case req.BucketPolicy != BucketPolicyAllow && !req.public():
 		return "no policy of the caller or of the bucket allows it"
 	}
 	return ""
