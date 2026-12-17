@@ -201,6 +201,31 @@ func TestProxyClient_CopyResponseToWriter(t *testing.T) {
 	assert.Empty(t, w.Header().Get("Connection"))
 }
 
+// Issue #24: the relaying node's own headers are replaced by the answering node's, not doubled.
+func TestProxyClient_CopyResponseToWriter_ReplacesTheRelayingNodesHeaders(t *testing.T) {
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"X-Amz-Request-Id":            []string{"remote-id"},
+			"Access-Control-Allow-Origin": []string{"https://app.example"},
+			"Vary":                        []string{"Origin"},
+		},
+		Body: io.NopCloser(bytes.NewBufferString("")),
+	}
+	w := httptest.NewRecorder()
+	w.Header().Set("X-Amz-Request-Id", "local-id")
+	w.Header().Set("Access-Control-Allow-Origin", "https://app.example")
+	w.Header().Set("Vary", "Origin")
+	w.Header().Set("Server", "MaxIOFS")
+
+	require.NoError(t, NewProxyClient(nil).CopyResponseToWriter(w, resp))
+
+	assert.Equal(t, []string{"remote-id"}, w.Header().Values("X-Amz-Request-Id"))
+	assert.Equal(t, []string{"https://app.example"}, w.Header().Values("Access-Control-Allow-Origin"))
+	assert.Equal(t, []string{"Origin"}, w.Header().Values("Vary"))
+	assert.Equal(t, []string{"MaxIOFS"}, w.Header().Values("Server"))
+}
+
 func TestProxyClient_ProxyAndWrite(t *testing.T) {
 	// Create mock target server
 	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

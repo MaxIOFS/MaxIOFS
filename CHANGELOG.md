@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A bucket created through the S3 API blocks all public access, as in AWS, and a public ACL on creation is refused with `InvalidBucketAclWithBlockPublicAccessError`. Existing buckets keep their setting.
 
 ### Fixed
+- A request relayed to another node of a cluster, such as an `UploadPart` of an upload started there, returns each header once; browsers refused the doubled `Access-Control-Allow-Origin` (#24).
 - Realtime replication sends every write and delete: multipart uploads, copies, form uploads, batch deletes and what the console does were left out.
 - Deleting an old version of an object no longer deletes the object at the destination of a realtime replication rule.
 - Form uploads, batch deletes and what the console writes and deletes send the bucket's notifications.

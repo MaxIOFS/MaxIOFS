@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -97,13 +98,7 @@ func (s *Server) forwardToCoordinator(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	for key, values := range resp.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	_ = proxy.CopyResponseToWriter(w, resp)
 }
 
 // handleCoordinatorWrite executes a configuration write forwarded by another
@@ -150,11 +145,7 @@ func (s *Server) handleCoordinatorWrite(w http.ResponseWriter, r *http.Request) 
 	recorder := httptest.NewRecorder()
 	s.consoleRouter.ServeHTTP(recorder, replay)
 
-	for key, values := range recorder.Header() {
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
+	maps.Copy(w.Header(), recorder.Header())
 	w.WriteHeader(recorder.Code)
 	_, _ = w.Write(recorder.Body.Bytes())
 }

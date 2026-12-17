@@ -230,13 +230,14 @@ func (p *ProxyClient) ProxyAndWrite(ctx context.Context, w http.ResponseWriter, 
 	return p.CopyResponseToWriter(w, resp)
 }
 
-// copyHeaders copies HTTP headers from src to dst
+// copyHeaders copies src's headers to dst, replacing the ones dst already has.
 func copyHeaders(dst, src http.Header) {
 	for key, values := range src {
 		// Skip hop-by-hop headers
 		if isHopByHopHeader(key) {
 			continue
 		}
+		dst.Del(key)
 		for _, value := range values {
 			dst.Add(key, value)
 		}
