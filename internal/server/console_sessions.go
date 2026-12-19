@@ -200,7 +200,7 @@ func (s *Server) sessionRenewer(ctx context.Context, id string) (renewer *cluste
 
 // renewOnNode asks node to renew the session of refreshToken and copies its
 // answer back. It reports false when node does not answer.
-func (s *Server) renewOnNode(ctx context.Context, w http.ResponseWriter, node *cluster.Node, refreshToken string) bool {
+func (s *Server) renewOnNode(ctx context.Context, w http.ResponseWriter, r *http.Request, node *cluster.Node, refreshToken string) bool {
 	localNodeID, err := s.clusterManager.GetLocalNodeID(ctx)
 	if err != nil {
 		return false
@@ -234,6 +234,10 @@ func (s *Server) renewOnNode(ctx context.Context, w http.ResponseWriter, node *c
 		log.WithField("status", resp.StatusCode).Warn("Session renewal: the node that renews the session did not answer; it is kept without asking its provider")
 		return false
 	}
+	if wantsSessionCookie(r) {
+		s.relayWithCookie(w, r, resp, true)
+		return true
+	}
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
@@ -251,7 +255,7 @@ func (s *Server) handleClusterSessionRenew(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	user, sess, err := s.authManager.RefreshSession(r.Context(), req.RefreshToken)
-	s.renewHere(r.Context(), w, req.RefreshToken, user, sess, err, true)
+	s.renewHere(r.Context(), w, r, req.RefreshToken, user, sess, err, true)
 }
 
 // sessionRenewals lets the renewals of one session that arrive together share

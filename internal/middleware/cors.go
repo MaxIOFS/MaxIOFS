@@ -45,6 +45,7 @@ func DefaultCORSConfig() *CORSConfig {
 			"Content-Language",
 			"Content-Type",
 			"Authorization",
+			"X-MaxIOFS-Session-Cookie",
 			// AWS S3 request headers — listed explicitly because browsers do not expand globs
 			"X-Amz-Date",
 			"X-Amz-Content-Sha256",

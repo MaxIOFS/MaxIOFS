@@ -101,14 +101,15 @@ const API_CONFIG = {
   withCredentials: false, // Changed to false for development CORS
 };
 
+// The server keeps the refresh token in an HttpOnly cookie when a request carries this header.
+const SESSION_HEADERS = { 'Content-Type': 'application/json', 'X-MaxIOFS-Session-Cookie': '1' };
+
 // Create axios instances
 const apiClient: AxiosInstance = axios.create({
   baseURL: API_CONFIG.baseURL,
   timeout: API_CONFIG.timeout,
   withCredentials: false, // CORS support for development
-  headers: {
-    'Content-Type': 'application/json',
-  },
+  headers: { ...SESSION_HEADERS },
 });
 
 const s3Client: AxiosInstance = axios.create({
@@ -170,22 +171,20 @@ export function extractTokenPair(payload: TokenPairResponse | APIResponse<TokenP
   return unwrapAPIData<TokenPairResponse>(payload) ?? {};
 }
 
-// Token management
+// Token management: the access token lives in memory only, out of any storage a script could read.
 class TokenManager {
   private static instance: TokenManager;
   private token: string | null = null;
-  private refreshToken: string | null = null;
+  // A refresh token an earlier console kept in localStorage: handed to the server once for the cookie.
+  private storedRefreshToken: string | null = null;
   private proactiveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   private constructor() {
-    // Load tokens from localStorage if available
     if (typeof window !== 'undefined') {
-      this.token = localStorage.getItem('auth_token');
-      this.refreshToken = localStorage.getItem('refresh_token');
-      // Reschedule proactive refresh if we already have a token (e.g. page reload)
-      if (this.token) {
-        this.scheduleProactiveRefresh(this.token);
-      }
+      this.storedRefreshToken = localStorage.getItem('refresh_token');
+      ['auth_token', 'refresh_token', 'notifications_token'].forEach((key) => localStorage.removeItem(key));
+      document.cookie = 'auth_token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict';
+      document.cookie = 'refresh_token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict';
     }
   }
 
@@ -200,44 +199,13 @@ class TokenManager {
     return this.token;
   }
 
-  getRefreshToken(): string | null {
-    if (this.refreshToken) return this.refreshToken;
-    // Fallback: re-sync from localStorage in case in-memory was not set
-    // (e.g. after a setTokens call with a missing refresh_token argument).
-    if (typeof window !== 'undefined') {
-      const stored = localStorage.getItem('refresh_token');
-      if (stored) {
-        this.refreshToken = stored;
-        return stored;
-      }
-    }
-    return null;
+  getStoredRefreshToken(): string | null {
+    return this.storedRefreshToken;
   }
 
-  setTokens(token: string, refreshToken?: string): void {
+  setToken(token: string): void {
     this.token = token;
-    // Only update the refresh token if a new one is explicitly provided.
-    // Never clear it to null just because the caller omitted the argument —
-    // that would silently break all future refresh attempts.
-    if (refreshToken) {
-      this.refreshToken = refreshToken;
-    }
-
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('auth_token', token);
-      if (refreshToken) {
-        localStorage.setItem('refresh_token', refreshToken);
-      }
-
-      // Also set in cookies for middleware (24 hours max)
-      // Only add Secure flag when the page is served over HTTPS
-      const secureFlag = window.location.protocol === 'https:' ? '; Secure' : '';
-      document.cookie = `auth_token=${token}; path=/; max-age=${24 * 60 * 60}${secureFlag}; SameSite=Strict`;
-      if (refreshToken) {
-        document.cookie = `refresh_token=${refreshToken}; path=/; max-age=${24 * 60 * 60}${secureFlag}; SameSite=Strict`;
-      }
-    }
-
+    this.storedRefreshToken = null;
     // Schedule a proactive refresh 2 min before the access token expires
     this.scheduleProactiveRefresh(token);
 
@@ -248,21 +216,11 @@ class TokenManager {
 
   clearTokens(): void {
     this.token = null;
-    this.refreshToken = null;
+    this.storedRefreshToken = null;
 
     if (this.proactiveRefreshTimer !== null) {
       clearTimeout(this.proactiveRefreshTimer);
       this.proactiveRefreshTimer = null;
-    }
-
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('auth_token');
-      localStorage.removeItem('refresh_token');
-
-      // Also clear cookies
-      const secureFlag = window.location.protocol === 'https:' ? '; Secure' : '';
-      document.cookie = `auth_token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT${secureFlag}; SameSite=Strict`;
-      document.cookie = `refresh_token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT${secureFlag}; SameSite=Strict`;
     }
   }
 
@@ -299,16 +257,15 @@ class TokenManager {
         : Math.min(30_000, Math.max((ttl - 5) * 1000, 1000));
 
       this.proactiveRefreshTimer = setTimeout(async () => {
-        const rt = this.refreshToken;
-        if (!rt) return;
+        if (!this.token) return;
         // One renewal at a time: the one in flight reschedules this on success.
         if (isRefreshing) {
           this.scheduleProactiveRefresh(token, retryAttempt + 1);
           return;
         }
         try {
-          // Success: setTokens reschedules with retryAttempt = 0 on the new token.
-          await backgroundRefresh(rt);
+          // Success: setToken reschedules with retryAttempt = 0 on the new token.
+          await backgroundRefresh();
         } catch (err: unknown) {
           // Transient failure (network, 5xx): retry in 30 s while token still lives.
           // Auth rejection (401/403): the refresh token is gone — don't retry,
@@ -367,36 +324,43 @@ let lastActivityRefreshAt = 0;
 // most once per minute). This turns the session into a true sliding window:
 // any action in the UI resets the 15-minute expiry from that moment.
 const handleResponse = (response: AxiosResponse): AxiosResponse => {
-  const rt = tokenManager.getRefreshToken();
   const now = Date.now();
   // Debounce: skip if we already refreshed within the last 60 seconds,
-  // or if a refresh is already in flight, or if there is no refresh token.
-  if (rt && !isRefreshing && now - lastActivityRefreshAt > 60_000) {
+  // or if a refresh is already in flight, or if there is no session.
+  if (tokenManager.getToken() && !isRefreshing && now - lastActivityRefreshAt > 60_000) {
     lastActivityRefreshAt = now;
     // Do NOT call doLogout() on failure: this is a best-effort background
     // refresh. If the refresh token is genuinely expired, the next real API
     // call's 401 interceptor will detect it and trigger the proper logout flow.
-    backgroundRefresh(rt).catch(() => {});
+    backgroundRefresh().catch(() => {});
   }
   return response;
 };
 
-// backgroundRefresh renews the tokens with rt while no other renewal is in
+// refreshSession gets a new access token with the session cookie, or once with an earlier console's stored token.
+async function refreshSession(): Promise<string> {
+  const stored = tokenManager.getStoredRefreshToken();
+  const resp = await axios.post(
+    `${API_CONFIG.baseURL}/auth/refresh`,
+    stored ? { refresh_token: stored } : {},
+    { headers: SESSION_HEADERS }
+  );
+  const { access_token } = extractTokenPair(resp.data);
+  if (!access_token) {
+    throw new Error('Refresh response did not include an access token');
+  }
+  tokenManager.setToken(access_token);
+  return access_token;
+}
+
+// backgroundRefresh renews the access token while no other renewal is in
 // flight; requests that get a 401 meanwhile wait for it. It rejects with the
 // refresh request's error.
-function backgroundRefresh(rt: string): Promise<void> {
+function backgroundRefresh(): Promise<void> {
   isRefreshing = true;
-  return axios.post(
-    `${API_CONFIG.baseURL}/auth/refresh`,
-    { refresh_token: rt },
-    { headers: { 'Content-Type': 'application/json' } }
-  ).then((resp) => {
-    const { access_token, refresh_token } = extractTokenPair(resp.data);
-    if (access_token) {
-      tokenManager.setTokens(access_token, refresh_token);
-      pendingRefreshCallbacks.forEach(cb => cb(access_token));
-      pendingRefreshCallbacks = [];
-    }
+  return refreshSession().then((access_token) => {
+    pendingRefreshCallbacks.forEach(cb => cb(access_token));
+    pendingRefreshCallbacks = [];
   }).catch((err: unknown) => {
     // Release any requests queued while this refresh was in flight so they
     // don't hang forever. Pass an empty token — they'll get 401 and the
@@ -451,26 +415,7 @@ const handleError = async (error: AxiosError): Promise<unknown> => {
         isRefreshing = true;
 
         try {
-          const rt = tokenManager.getRefreshToken();
-          if (!rt) {
-            // No refresh token at all — hard logout, nothing to recover
-            isRefreshing = false;
-            pendingRefreshCallbacks = [];
-            doLogout();
-            return Promise.reject(error);
-          }
-
-          const resp = await axios.post(
-            `${API_CONFIG.baseURL}/auth/refresh`,
-            { refresh_token: rt },
-            { headers: { 'Content-Type': 'application/json' } }
-          );
-
-          const { access_token, refresh_token } = extractTokenPair(resp.data);
-          if (!access_token) {
-            throw new Error('Refresh response did not include an access token');
-          }
-          tokenManager.setTokens(access_token, refresh_token);
+          const access_token = await refreshSession();
           isRefreshing = false;
           // Resume queued requests with the new token
           pendingRefreshCallbacks.forEach(cb => cb(access_token));
@@ -568,7 +513,6 @@ export class APIClient {
       const result: LoginResponse = {
         success: response.data.success,
         token: response.data.token,
-        refreshToken: response.data.refresh_token ?? response.data.refreshToken,
         user: response.data.user,
         error: response.data.error,
         requires_2fa: response.data.requires_2fa,
@@ -580,7 +524,7 @@ export class APIClient {
       };
 
       if (result.success && result.token) {
-        tokenManager.setTokens(result.token, result.refreshToken);
+        tokenManager.setToken(result.token);
         // Track default password warning
         if (result.default_password) {
           localStorage.setItem('default_password_warning', 'true');
@@ -610,10 +554,34 @@ export class APIClient {
     } finally {
       tokenManager.clearTokens();
       setPasswordChangePending(false);
-      // Clear auth cookie
-      if (typeof document !== 'undefined') {
-        document.cookie = 'auth_token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+    }
+  }
+
+  // restoreSession gets an access token from the session cookie, as on a reload or in a new tab.
+  static async restoreSession(): Promise<boolean> {
+    for (let attempt = 1; !tokenManager.isAuthenticated(); attempt++) {
+      try {
+        await refreshSession();
+      } catch (err: unknown) {
+        // Only the server saying there is no session ends it; a node restarting is waited for.
+        const status = (err as any)?.response?.status;
+        if (status === 401 || status === 403 || attempt === 3) return false;
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
       }
+    }
+    return true;
+  }
+
+  // endSession signs out on the server too, or the cookie would bring the session back.
+  static async endSession(): Promise<void> {
+    try {
+      if (await APIClient.restoreSession()) {
+        await APIClient.logout();
+      }
+    } catch {
+      // best effort: the session still expires on the server
+    } finally {
+      tokenManager.clearTokens();
     }
   }
 
@@ -1769,14 +1737,13 @@ export class APIClient {
     const result: LoginResponse = {
       success: response.data.success,
       token: response.data.token,
-      refreshToken: response.data.refresh_token,
       user: response.data.user,
       error: response.data.error,
       must_change_password: response.data.must_change_password,
     };
 
     if (result.success && result.token) {
-      tokenManager.setTokens(result.token, result.refreshToken);
+      tokenManager.setToken(result.token);
       setPasswordChangePending(Boolean(result.must_change_password));
     }
 

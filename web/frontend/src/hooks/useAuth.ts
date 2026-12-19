@@ -66,24 +66,23 @@ export function useAuthProvider(): AuthContextType {
         return;
       }
 
-      // If the user has no token at all, nothing to restore
-      if (!APIClient.isAuthenticated()) {
-        setUser(null);
-        setIsLoading(false);
-        return;
-      }
-
       // Check if the user was inactive for too long while the tab was closed.
       // last_activity is written to localStorage on every UI interaction by useIdleTimer.
       const lastActivity = getLastActivityTimestamp();
       if (lastActivity > 0 && Date.now() - lastActivity > IDLE_TIMEOUT_MS) {
-        APIClient.clearAuth();
+        await APIClient.endSession();
         clearLastActivityTimestamp();
         setUser(null);
         setIsLoading(false);
         if (!isLoginPath()) {
           window.location.href = `${getBasePath()}/login`;
         }
+        return;
+      }
+
+      if (!(await APIClient.restoreSession())) {
+        setUser(null);
+        setIsLoading(false);
         return;
       }
 
@@ -174,7 +173,6 @@ export function useAuthProvider(): AuthContextType {
   // Blocked during active uploads so the session doesn't die mid-transfer.
   const handleIdle = useCallback(() => {
     if (isAuthenticated && typeof window !== 'undefined') {
-      APIClient.clearAuth();
       clearLastActivityTimestamp();
       setUser(null);
       setError({
@@ -182,7 +180,9 @@ export function useAuthProvider(): AuthContextType {
         message: 'Your session has expired due to inactivity. Please log in again.',
         details: null,
       });
-      window.location.href = `${getBasePath()}/login`;
+      APIClient.endSession().finally(() => {
+        window.location.href = `${getBasePath()}/login`;
+      });
     }
   }, [isAuthenticated]);
 

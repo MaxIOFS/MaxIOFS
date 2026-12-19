@@ -211,13 +211,10 @@ func (s *Server) answerConsoleSession(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 	logrus.WithFields(logrus.Fields{"user_id": user.ID, "username": user.Username, "ip": clientIP}).Info("Successful login")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{ //nolint:errcheck
+	body := map[string]any{
 		"success":          true,
 		"token":            pair.AccessToken, // kept for backward compat
 		"access_token":     pair.AccessToken,
-		"refresh_token":    pair.RefreshToken,
 		"expires_in":       pair.ExpiresIn,
 		"token_type":       pair.TokenType,
 		"default_password": defaultPassword,
@@ -225,5 +222,9 @@ func (s *Server) answerConsoleSession(w http.ResponseWriter, r *http.Request, us
 		// password form; the API refuses everything else until they do.
 		"must_change_password": user.MustChangePassword,
 		"user":                 s.sessionUser(user),
-	})
+	}
+	s.putRefreshToken(w, r, body, pair.RefreshToken)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(body) //nolint:errcheck
 }

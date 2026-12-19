@@ -5,11 +5,9 @@ import { getBasePath } from '@/lib/basePath';
 import { getErrorMessage } from '@/lib/utils';
 import { TwoFactorInput } from '@/components/TwoFactorInput';
 
-// What the exchange of the single-use code answers: the session, or the token
-// of the second step for a user with two-factor authentication.
+// What the exchange of the single-use code answers: the session (refresh token in a cookie) or a second step's token.
 interface ExchangeAnswer {
   access_token?: string;
-  refresh_token?: string;
   requires_2fa?: boolean;
   two_factor_token?: string;
 }
@@ -36,24 +34,22 @@ export default function OAuthCompletePage() {
       return;
     }
 
-    fetch(`${getBasePath()}/api/v1/auth/oauth/exchange-code?code=${encodeURIComponent(code)}`)
+    fetch(`${getBasePath()}/api/v1/auth/oauth/exchange-code?code=${encodeURIComponent(code)}`, {
+      headers: { 'X-MaxIOFS-Session-Cookie': '1' },
+    })
       .then((res) => {
         if (!res.ok) throw new Error(`Exchange failed: ${res.status}`);
         return res.json() as Promise<ExchangeAnswer>;
       })
-      .then(({ access_token, refresh_token, requires_2fa, two_factor_token }) => {
+      .then(({ access_token, requires_2fa, two_factor_token }) => {
         if (requires_2fa && two_factor_token) {
           setTwoFactorToken(two_factor_token);
           return;
         }
-        if (!access_token || !refresh_token) {
+        if (!access_token) {
           throw new Error('Authentication failed');
         }
-        const secureFlag = window.location.protocol === 'https:' ? '; Secure' : '';
-        localStorage.setItem('auth_token', access_token);
-        localStorage.setItem('refresh_token', refresh_token);
-        document.cookie = `auth_token=${access_token}; path=/; max-age=${24 * 60 * 60}${secureFlag}; SameSite=Strict`;
-        document.cookie = `refresh_token=${refresh_token}; path=/; max-age=${24 * 60 * 60}${secureFlag}; SameSite=Strict`;
+        // The console restores the session from the cookie once it loads.
         window.location.href = getBasePath() || '/';
       })
       .catch((err: unknown) => {

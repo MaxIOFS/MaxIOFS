@@ -47,14 +47,22 @@ export function useIdleTimer({
       try { localStorage.setItem(LAST_ACTIVITY_KEY, String(now)); } catch { /* storage unavailable */ }
     }
 
-    timeoutId.current = setTimeout(() => {
-      // If blocked (e.g. active upload in progress), postpone instead of firing
+    const check = () => {
+      // An upload in progress counts as activity, every minute, for this tab and the others.
       if (isBlockedRef.current?.()) {
-        resetTimerRef.current();
+        try { localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now())); } catch { /* storage unavailable */ }
+        timeoutId.current = setTimeout(check, Math.min(timeout, 60_000));
         return;
       }
-      onIdleRef.current();
-    }, timeout);
+      // Going idle ends the session for every tab: activity in another one keeps it.
+      const idleFor = Date.now() - getLastActivityTimestamp();
+      if (idleFor >= timeout) {
+        onIdleRef.current();
+        return;
+      }
+      timeoutId.current = setTimeout(check, Math.min(timeout - idleFor, 60_000));
+    };
+    timeoutId.current = setTimeout(check, Math.min(timeout, 60_000));
   }, [timeout]);
 
   // Keep resetTimerRef in sync

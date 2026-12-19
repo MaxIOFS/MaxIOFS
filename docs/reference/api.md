@@ -236,7 +236,7 @@ REST API for web console management. All endpoints prefixed with `/api/v1` unles
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
 | POST | `/api/v1/auth/login` | Login (username + password). With 2FA, answers `requires_2fa` and a `two_factor_token` valid for 5 minutes instead of a session | None |
-| POST | `/api/v1/auth/refresh` | Exchange a refresh token for a new token pair; an identity provider's session is asked about again. `401` for a session that was ended | Refresh token |
+| POST | `/api/v1/auth/refresh` | Exchange a refresh token (`refresh_token` in the body) for a new token pair; an identity provider's session is asked about again. `401` for a session that was ended. With the `X-MaxIOFS-Session-Cookie` header, as the console sends it, the refresh token travels in an `HttpOnly` cookie instead, here and in the sign-in answers | Refresh token |
 | POST | `/api/v1/auth/logout` | Logout: ends the session of the token on every node | JWT |
 | GET | `/api/v1/auth/me` | Get current user info | JWT |
 

@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { getBasePath } from '@/lib/basePath';
+import APIClient, { decodeJWTPayload } from '@/lib/api';
 
 export interface Notification {
   id: string;
@@ -40,8 +41,7 @@ export function useNotifications(enabled = true) {
   // Check for token changes periodically
   useEffect(() => {
     const checkToken = () => {
-      const currentToken = localStorage.getItem('auth_token');
-      setToken(currentToken);
+      setToken(APIClient.getToken());
     };
 
     // Check immediately
@@ -55,12 +55,13 @@ export function useNotifications(enabled = true) {
 
   useEffect(() => {
     // Load notifications from localStorage, but only for the current session.
-    // If the token changed (new login), discard stale notifications from a
+    // If the session changed (new login), discard stale notifications from a
     // previous session or installation to avoid showing outdated alerts.
-    const storedToken = localStorage.getItem('notifications_token');
-    if (token && storedToken !== token) {
+    const claims = token ? decodeJWTPayload(token) : null;
+    const session: string | null = claims?.sess || claims?.sub || null;
+    if (session && localStorage.getItem('notifications_session') !== session) {
       localStorage.removeItem('notifications');
-      localStorage.setItem('notifications_token', token);
+      localStorage.setItem('notifications_session', session);
       setNotifications([]);
     } else {
       const stored = localStorage.getItem('notifications');

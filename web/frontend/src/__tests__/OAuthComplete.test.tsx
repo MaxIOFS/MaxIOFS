@@ -31,12 +31,15 @@ describe('OAuth sign-in completion', () => {
     location.search = '';
   });
 
-  it('keeps the session the exchange gives', async () => {
-    exchangeAnswers({ access_token: 'access', refresh_token: 'refresh' });
+  it('leaves the session to the cookie the exchange sets', async () => {
+    exchangeAnswers({ access_token: 'access' });
     render(<OAuthCompletePage />);
     await waitFor(() => {
-      expect(localStorage.getItem('auth_token')).toBe('access');
+      expect(location.href).toBe('/');
     });
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/auth/oauth/exchange-code?code=single-use'),
+      { headers: { 'X-MaxIOFS-Session-Cookie': '1' } });
+    expect(localStorage.getItem('auth_token')).toBeNull();
     expect(APIClient.verify2FA).not.toHaveBeenCalled();
   });
 

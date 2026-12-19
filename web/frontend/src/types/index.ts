@@ -141,7 +141,6 @@ export interface LoginRequest {
 export interface LoginResponse {
   success: boolean;
   token?: string;
-  refreshToken?: string;
   user?: User;
   error?: string;
   requires_2fa?: boolean;

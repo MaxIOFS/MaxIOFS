@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multipart uploads are authorized as in AWS: writing one as a PutObject, the copied source as a GET, the uploads listed by a public READ, and abort and ListParts by whoever started the upload and its tenant. `Initiator` names that user's ARN.
 
 ### Security
+- The console no longer keeps its tokens in `localStorage` or in cookies its scripts can read: the access token lives in memory and the refresh token in an `HttpOnly` cookie, so a script injected in the page cannot take the session away. The idle timeout now ends the session on the server too, and activity in any tab of the console, or an upload in progress, keeps it. API clients keep getting the refresh token in the body.
 - A request without credentials no longer deletes an object because the object's own ACL grants WRITE to everyone, not even with Block Public Access on: only the bucket's policy and ACL decide it, as in AWS.
 - The versioning of a bucket with Object Lock can no longer be suspended while the bucket's configuration cannot be read.
 - In the IAM API a user of another tenant answers `NoSuchEntity`, as in AWS, instead of `AccessDenied`, which told that the name exists.

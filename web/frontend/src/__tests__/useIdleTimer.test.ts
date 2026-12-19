@@ -53,4 +53,40 @@ describe('useIdleTimer', () => {
 
     expect(onIdle).toHaveBeenCalledTimes(1);
   });
+
+  // Going idle ends the session on the server, for every tab: a tab left in the background must not.
+  it('does not go idle while the user is active in another tab', () => {
+    const onIdle = vi.fn();
+    renderHook(() => useIdleTimer({ timeout: 1000, onIdle, events: ['click'] }));
+
+    act(() => {
+      vi.advanceTimersByTime(900);
+      localStorage.setItem('last_activity', String(Date.now()));
+      vi.advanceTimersByTime(100);
+    });
+    expect(onIdle).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(899);
+    });
+    expect(onIdle).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(onIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the other tabs active during an upload', () => {
+    const onIdle = vi.fn();
+    renderHook(() => useIdleTimer({ timeout: 15 * 60_000, onIdle, events: ['click'], isBlocked: () => true }));
+
+    for (let minute = 1; minute <= 40; minute++) {
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(Date.now() - Number(localStorage.getItem('last_activity'))).toBeLessThan(15 * 60_000 - 60_000);
+    }
+    expect(onIdle).not.toHaveBeenCalled();
+  });
 });

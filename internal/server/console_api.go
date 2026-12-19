@@ -759,13 +759,22 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RefreshToken string `json:"refresh_token"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RefreshToken == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		s.writeError(w, "refresh_token is required", http.StatusBadRequest)
+		return
+	}
+	refreshToken := refreshTokenOf(r, req.RefreshToken)
+	if refreshToken == "" {
+		if wantsSessionCookie(r) {
+			s.writeError(w, "No session. Sign in again.", http.StatusUnauthorized)
+			return
+		}
 		s.writeError(w, "refresh_token is required", http.StatusBadRequest)
 		return
 	}
 
 	ctx := r.Context()
-	user, sess, err := s.authManager.RefreshSession(ctx, req.RefreshToken)
+	user, sess, err := s.authManager.RefreshSession(ctx, refreshToken)
 	// One node only uses a session's provider refresh token, so a provider
 	// that rotates them never sees one twice: the other nodes pass the renewal
 	// there, and that of a session or a user that has not reached them yet. An
@@ -773,8 +782,8 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	unknown := err != nil && !errors.Is(err, auth.ErrSessionEnded) && !errors.Is(err, auth.ErrTokenExpired)
 	askProvider := true
 	if unknown || (err == nil && sess != nil && sess.IdPRefreshToken != "") {
-		renewer, keep := s.sessionRenewer(ctx, s.authManager.SessionIDOf(req.RefreshToken))
-		if renewer != nil && s.renewOnNode(ctx, w, renewer, req.RefreshToken) {
+		renewer, keep := s.sessionRenewer(ctx, s.authManager.SessionIDOf(refreshToken))
+		if renewer != nil && s.renewOnNode(ctx, w, r, renewer, refreshToken) {
 			return
 		}
 		if renewer != nil || keep {
@@ -789,13 +798,13 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 			askProvider = false
 		}
 	}
-	s.renewHere(ctx, w, req.RefreshToken, user, sess, err, askProvider)
+	s.renewHere(ctx, w, r, refreshToken, user, sess, err, askProvider)
 }
 
 // renewHere renews on this node the session of refreshToken, which
 // RefreshSession resolved to user and sess, or failed with err; askProvider
 // false renews an identity provider's session without asking the provider.
-func (s *Server) renewHere(ctx context.Context, w http.ResponseWriter, refreshToken string, user *auth.User, sess *auth.ConsoleSession, err error, askProvider bool) {
+func (s *Server) renewHere(ctx context.Context, w http.ResponseWriter, r *http.Request, refreshToken string, user *auth.User, sess *auth.ConsoleSession, err error, askProvider bool) {
 	var pair *auth.TokenPair
 	switch {
 	case err != nil:
@@ -816,6 +825,9 @@ func (s *Server) renewHere(ctx context.Context, w http.ResponseWriter, refreshTo
 	}
 
 	if err != nil {
+		if wantsSessionCookie(r) && !errors.Is(err, errTokenIssue) {
+			s.clearRefreshCookie(w, r)
+		}
 		var ended *errSessionEnded
 		switch {
 		case errors.Is(err, auth.ErrTokenExpired):
@@ -832,12 +844,13 @@ func (s *Server) renewHere(ctx context.Context, w http.ResponseWriter, refreshTo
 		return
 	}
 
-	s.writeJSON(w, map[string]interface{}{
-		"access_token":  pair.AccessToken,
-		"refresh_token": pair.RefreshToken,
-		"expires_in":    pair.ExpiresIn,
-		"token_type":    pair.TokenType,
-	})
+	body := map[string]any{
+		"access_token": pair.AccessToken,
+		"expires_in":   pair.ExpiresIn,
+		"token_type":   pair.TokenType,
+	}
+	s.putRefreshToken(w, r, body, pair.RefreshToken)
+	s.writeJSON(w, body)
 }
 
 // privateIPNets are the loopback and private ranges trust_private_networks
@@ -956,6 +969,7 @@ func getClientIP(r *http.Request, trust proxyTrust) string {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	s.clearRefreshCookie(w, r)
 	if token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); found {
 		if err := s.authManager.EndSession(r.Context(), token, "signed out"); err != nil {
 			logrus.WithError(err).Warn("Failed to end the console session")
@@ -4799,18 +4813,19 @@ func (s *Server) handleVerify2FA(w http.ResponseWriter, r *http.Request) {
 		"username": user.Username,
 	}).Info("2FA verification successful")
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	body := map[string]any{
 		"success":              true,
 		"token":                pair.AccessToken, // kept for backward compat
 		"access_token":         pair.AccessToken,
-		"refresh_token":        pair.RefreshToken,
 		"expires_in":           pair.ExpiresIn,
 		"token_type":           pair.TokenType,
 		"must_change_password": user.MustChangePassword,
 		"user":                 s.sessionUser(user),
-	})
+	}
+	s.putRefreshToken(w, r, body, pair.RefreshToken)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(body) //nolint:errcheck
 }
 
 // handleRegenerateBackupCodes generates new backup codes for the user

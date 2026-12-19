@@ -34,9 +34,9 @@
 
 1. User submits username + password
 2. If 2FA enabled: the server answers with a `two_factor_token` valid for 5 minutes instead of a session; the console sends it with the TOTP or backup code to `/api/v1/auth/2fa/verify`. The token is not a credential.
-3. Server validates credentials → issues JWT token
-4. Token stored in browser localStorage
-5. Included in all API requests via `Authorization: Bearer <token>`
+3. Server validates credentials → issues an access token and a refresh token
+4. The console keeps the access token in memory only; the refresh token is an `HttpOnly`, `SameSite=Strict` cookie limited to `/api/v1/auth`, which no script can read. The server reads that cookie only from requests with the `X-MaxIOFS-Session-Cookie` header, which another site cannot send.
+5. The access token goes in all API requests via `Authorization: Bearer <token>`. A reload or a new tab gets a new one from the cookie; signing out or the idle timeout ends the session on the server.
 
 In a cluster any node serves a sign-in, with or without a coordinator.
 

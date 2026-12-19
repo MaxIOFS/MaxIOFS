@@ -1076,13 +1076,13 @@ func (s *Server) handleOAuthExchangeCode(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	s.exchangeOAuthCode(w, code)
+	s.exchangeOAuthCode(w, r, code)
 }
 
 // handleClusterOAuthExchange exchanges, for another node of the cluster, a
 // code this node issued.
 func (s *Server) handleClusterOAuthExchange(w http.ResponseWriter, r *http.Request) {
-	s.exchangeOAuthCode(w, r.URL.Query().Get("code"))
+	s.exchangeOAuthCode(w, r, r.URL.Query().Get("code"))
 }
 
 // forwardOAuthExchange asks the node that issued code to exchange it.
@@ -1121,6 +1121,10 @@ func (s *Server) forwardOAuthExchange(w http.ResponseWriter, r *http.Request, no
 	defer resp.Body.Close()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
+	if wantsSessionCookie(r) {
+		s.relayWithCookie(w, r, resp, false)
+		return
+	}
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
@@ -1128,7 +1132,7 @@ func (s *Server) forwardOAuthExchange(w http.ResponseWriter, r *http.Request, no
 
 // exchangeOAuthCode answers the session or second-step token stored under
 // code, once.
-func (s *Server) exchangeOAuthCode(w http.ResponseWriter, code string) {
+func (s *Server) exchangeOAuthCode(w http.ResponseWriter, r *http.Request, code string) {
 	now := time.Now()
 	s.pruneExpiredOAuthCodes(now)
 
@@ -1159,10 +1163,9 @@ func (s *Server) exchangeOAuthCode(w http.ResponseWriter, code string) {
 		})
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]string{
-		"access_token":  entry.pair.AccessToken,
-		"refresh_token": entry.pair.RefreshToken,
-	})
+	body := map[string]any{"access_token": entry.pair.AccessToken}
+	s.putRefreshToken(w, r, body, entry.pair.RefreshToken)
+	json.NewEncoder(w).Encode(body) //nolint:errcheck
 }
 
 func (s *Server) handleListOAuthProviders(w http.ResponseWriter, r *http.Request) {

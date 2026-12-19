@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 // Methods a console session was signed in with.
@@ -184,6 +186,15 @@ func (am *authManager) SessionIDOf(token string) string {
 		return ""
 	}
 	return claims.SessionID
+}
+
+// ExpiresAt is when a token issued by a node of this cluster expires; zero if it cannot be read.
+func ExpiresAt(token string) time.Time {
+	claims := &jwt.RegisteredClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil || claims.ExpiresAt == nil {
+		return time.Time{}
+	}
+	return claims.ExpiresAt.Time
 }
 
 func (am *authManager) sessionsChanged() {
