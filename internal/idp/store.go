@@ -76,7 +76,7 @@ func (s *Store) UpdateProvider(idp *IdentityProvider) error {
 
 	result, err := s.db.Exec(`
 		UPDATE identity_providers
-		SET name = ?, type = ?, tenant_id = ?, status = ?, config = ?, updated_at = ?
+		SET name = ?, type = ?, tenant_id = ?, status = ?, config = ?, updated_at = MAX(?, updated_at + 1)
 		WHERE id = ?
 	`, idp.Name, idp.Type, nullStr(idp.TenantID), idp.Status, string(configJSON),
 		idp.UpdatedAt, idp.ID)
@@ -255,7 +255,7 @@ func (s *Store) GetGroupMapping(id string) (*GroupMapping, error) {
 func (s *Store) UpdateGroupMapping(mapping *GroupMapping) error {
 	result, err := s.db.Exec(`
 		UPDATE idp_group_mappings
-		SET external_group = ?, external_group_name = ?, role = ?, tenant_id = ?, auto_sync = ?, updated_at = ?
+		SET external_group = ?, external_group_name = ?, role = ?, tenant_id = ?, auto_sync = ?, updated_at = MAX(?, updated_at + 1)
 		WHERE id = ?
 	`, mapping.ExternalGroup, mapping.ExternalGroupName, mapping.Role,
 		nullStr(mapping.TenantID), mapping.AutoSync, mapping.UpdatedAt, mapping.ID)
@@ -336,7 +336,7 @@ func (s *Store) ListGroupMappings(providerID string) ([]*GroupMapping, error) {
 func (s *Store) UpdateGroupMappingSyncTime(id string) error {
 	now := time.Now().Unix()
 	_, err := s.db.Exec(`
-		UPDATE idp_group_mappings SET last_synced_at = ?, updated_at = ? WHERE id = ?
+		UPDATE idp_group_mappings SET last_synced_at = ?, updated_at = MAX(?, updated_at + 1) WHERE id = ?
 	`, now, now, id)
 	return err
 }

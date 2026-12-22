@@ -89,7 +89,7 @@ func (s *SQLiteStore) UpdateGroup(group *Group) error {
 	defer tx.Rollback()
 
 	_, err = tx.Exec(`
-		UPDATE groups SET display_name = ?, description = ?, updated_at = ?
+		UPDATE groups SET display_name = ?, description = ?, updated_at = MAX(?, updated_at + 1)
 		WHERE id = ?
 	`, group.DisplayName, group.Description, group.UpdatedAt, group.ID)
 	if err != nil {

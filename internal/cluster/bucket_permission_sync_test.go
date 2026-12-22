@@ -47,6 +47,7 @@ func TestBucketPermissionSyncManager_ListLocalBucketPermissions(t *testing.T) {
 			bucket_tenant_id TEXT NOT NULL DEFAULT '',
 			user_id TEXT,
 			tenant_id TEXT,
+			group_id TEXT,
 			permission_level TEXT NOT NULL,
 			granted_by TEXT NOT NULL,
 			granted_at INTEGER NOT NULL,
@@ -732,6 +733,7 @@ func TestBucketPermissionSyncManager_SyncLoop(t *testing.T) {
 			bucket_tenant_id TEXT NOT NULL DEFAULT '',
 			user_id TEXT,
 			tenant_id TEXT,
+			group_id TEXT,
 			permission_level TEXT,
 			granted_by TEXT,
 			granted_at INTEGER,
@@ -750,7 +752,8 @@ func TestBucketPermissionSyncManager_SyncLoop(t *testing.T) {
 	}
 
 	_, err = db.ExecContext(ctx, `
-		INSERT INTO bucket_permissions VALUES ('perm-1', 'bucket-1', '', 'user-1', NULL, 'read', 'admin', ?, NULL)
+		INSERT INTO bucket_permissions (id, bucket_name, user_id, permission_level, granted_by, granted_at)
+		VALUES ('perm-1', 'bucket-1', 'user-1', 'read', 'admin', ?)
 	`, now)
 	if err != nil {
 		t.Fatalf("Failed to insert permission: %v", err)

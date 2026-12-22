@@ -27,6 +27,7 @@ func InitReplicationSchema(db *sql.DB) error {
 		{"cluster_group_sync", createClusterGroupSyncTable},
 		{"cluster_global_config", createClusterGlobalConfigTable},
 		{"cluster_deletion_log", createClusterDeletionLogTable},
+		{"IAM", createRemadeIAMTriggers},
 		{"ha_scrub_runs", createHAScrubRunsTable},
 	} {
 		if err := t.create(ctx, db); err != nil {
@@ -409,6 +410,33 @@ func createClusterDeletionLogTable(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	return applyDeletionSeqCounterMigration(ctx, db)
+}
+
+// createRemadeIAMTriggers dates an IAM entity made again under the name of one
+// deleted no earlier than that deletion, or the other nodes would take it for
+// what was deleted. A database without the IAM tables needs none.
+func createRemadeIAMTriggers(ctx context.Context, db *sql.DB) error {
+	for _, t := range []struct{ table, entityType, id, changed string }{
+		{"iam_policies", EntityTypeIAMPolicy, "NEW.name", "updated_at"},
+		{"iam_roles", EntityTypeIAMRole, "NEW.name", "updated_at"},
+		{"iam_inline_policies", EntityTypeIAMInlinePolicy, "NEW.target_type || '/' || NEW.target_id || '/' || NEW.name", "updated_at"},
+		{"iam_policy_attachments", EntityTypeIAMAttachment, "NEW.policy_name || '/' || NEW.target_type || '/' || NEW.target_id", "attached_at"},
+	} {
+		var held int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, t.table).Scan(&held); err != nil {
+			return err
+		}
+		if held == 0 {
+			continue
+		}
+		deletedAt := fmt.Sprintf(`(SELECT deleted_at FROM cluster_deletion_log WHERE entity_type = '%s' AND entity_id = %s)`, t.entityType, t.id)
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`
+			CREATE TRIGGER IF NOT EXISTS remade_%[1]s AFTER INSERT ON %[1]s WHEN %[3]s > NEW.%[2]s
+			BEGIN UPDATE %[1]s SET %[2]s = %[3]s WHERE rowid = NEW.rowid; END`, t.table, t.changed, deletedAt)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // applyDeletionSeqCounterMigration gives the deletion log a sequence that never

@@ -223,11 +223,12 @@ func (s *Server) insertSyncedUser(ctx context.Context, user *cluster.UserData) e
 }
 
 // takeLocalUserNamed gives the local user named as user the ID of user, and
-// reports whether there was one under another ID.
+// reports whether there is one: it has that ID already when two nodes sent a
+// new user at once.
 func (s *Server) takeLocalUserNamed(ctx context.Context, user *cluster.UserData) (bool, error) {
 	var localID string
 	if err := s.db.QueryRowContext(ctx, `SELECT id FROM users WHERE username = ?`, user.Username).Scan(&localID); err != nil || localID == user.ID {
-		return false, nil
+		return err == nil, nil
 	}
 	logrus.WithFields(logrus.Fields{
 		"incoming_id": user.ID,

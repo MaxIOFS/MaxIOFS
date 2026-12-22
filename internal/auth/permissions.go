@@ -66,7 +66,7 @@ func (s *SQLiteStore) GrantBucketAccessScoped(bucketName, bucketTenantID, userID
 		// Permission exists, update it
 		_, err = tx.Exec(`
 			UPDATE bucket_permissions
-			SET permission_level = ?, granted_by = ?, granted_at = ?, expires_at = ?
+			SET permission_level = ?, granted_by = ?, granted_at = MAX(?, granted_at + 1), expires_at = ?
 			WHERE id = ?
 		`, permissionLevel, grantedBy, now, nullInt64(expiresAt), existingID)
 	} else if err == sql.ErrNoRows {
@@ -315,7 +315,7 @@ func (s *SQLiteStore) GrantGroupBucketAccessScoped(bucketName, bucketTenantID, g
 		bucketName, bucketTenantID, groupID).Scan(&existingID)
 
 	if err == nil {
-		_, err = tx.Exec(`UPDATE bucket_permissions SET permission_level = ?, granted_by = ?, granted_at = ?, expires_at = ? WHERE id = ?`,
+		_, err = tx.Exec(`UPDATE bucket_permissions SET permission_level = ?, granted_by = ?, granted_at = MAX(?, granted_at + 1), expires_at = ? WHERE id = ?`,
 			permissionLevel, grantedBy, now, nullInt64(expiresAt), existingID)
 	} else if err == sql.ErrNoRows {
 		_, err = tx.Exec(`

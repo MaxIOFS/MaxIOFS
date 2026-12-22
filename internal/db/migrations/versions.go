@@ -36,6 +36,7 @@ func getAllMigrations() []Migration {
 		migration23_v1110_AccountUnlockedAt(),
 		migration24_v1120_AuthGeneration(),
 		migration25_v1130_AccessKeyUpdatedAt(),
+		migration26_v1130_GroupBucketPermissions(),
 	}
 }
 
@@ -66,6 +67,30 @@ func migration25_v1130_AccessKeyUpdatedAt() Migration {
 		Description: "v1.13.0 - Add updated_at to access_keys",
 		Up: func(tx *sql.Tx) error {
 			_, err := tx.Exec(`ALTER TABLE access_keys ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
+			return err
+		},
+	}
+}
+
+// migration26_v1130_GroupBucketPermissions gives back its group to a
+// permission on a bucket the cluster sync stored without it: the group that
+// has the bucket's policy and no permission, when there is only one of each.
+func migration26_v1130_GroupBucketPermissions() Migration {
+	const lost = `user_id IS NULL AND tenant_id IS NULL AND group_id IS NULL`
+	const candidates = `FROM iam_inline_policies p JOIN groups g ON g.id = p.target_id
+		WHERE p.target_type = 'group' AND p.name = 'bucket-' || bucket_permissions.bucket_name
+		  AND COALESCE(g.tenant_id, '') = bucket_permissions.bucket_tenant_id
+		  AND NOT EXISTS (SELECT 1 FROM bucket_permissions held WHERE held.group_id = g.id
+			AND held.bucket_name = bucket_permissions.bucket_name AND held.bucket_tenant_id = bucket_permissions.bucket_tenant_id)`
+	return Migration{
+		Version:     26,
+		Description: "v1.13.0 - Restore the group of bucket permissions",
+		Up: func(tx *sql.Tx) error {
+			_, err := tx.Exec(`
+				UPDATE bucket_permissions SET group_id = (SELECT g.id ` + candidates + `)
+				WHERE ` + lost + ` AND (SELECT COUNT(*) ` + candidates + `) = 1
+				  AND id IN (SELECT MIN(id) FROM bucket_permissions WHERE ` + lost + `
+					GROUP BY bucket_name, bucket_tenant_id HAVING COUNT(*) = 1)`)
 			return err
 		},
 	}

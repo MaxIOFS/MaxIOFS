@@ -3287,8 +3287,12 @@ func (s *Server) grantScopedGroupBucketAccess(r *http.Request, bucketName, bucke
 }
 
 func (s *Server) revokeScopedBucketAccess(r *http.Request, bucketName, bucketTenantID, userID, tenantID string) error {
+	target, targetID := auth.IAMTargetUser, userID
+	if userID == "" {
+		target, targetID = auth.IAMTargetTenant, tenantID
+	}
 	gone := s.iamAboutToDelete(r.Context(), cluster.EntityTypeIAMInlinePolicy,
-		cluster.IAMInlinePolicyID(auth.IAMTargetUser, userID, "bucket-"+bucketName))
+		cluster.IAMInlinePolicyID(target, targetID, "bucket-"+bucketName))
 	err := s.revokeScopedBucketAccessRow(r, bucketName, bucketTenantID, userID, tenantID)
 	if err == nil {
 		s.recordIAMDeletions(r.Context(), gone)

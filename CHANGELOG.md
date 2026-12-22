@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - The console no longer keeps its tokens in `localStorage` or in cookies its scripts can read: the access token lives in memory and the refresh token in an `HttpOnly` cookie, so a script injected in the page cannot take the session away. The idle timeout now ends the session on the server too, and activity in any tab of the console, or an upload in progress, keeps it. API clients keep getting the refresh token in the body.
 - A request without credentials no longer deletes an object because the object's own ACL grants WRITE to everyone, not even with Block Public Access on: only the bucket's policy and ACL decide it, as in AWS.
+- In a cluster a change to a tenant, group, setting, logging target, identity provider, group mapping, role or policy is no longer undone by another node's older copy when made within the same second as the last one, or on a node whose clock is behind; a suspended tenant or a reduced permission could come back.
+- In a cluster, taking a tenant's access to a bucket away reaches every node; another node could give it back.
 - The versioning of a bucket with Object Lock can no longer be suspended while the bucket's configuration cannot be read.
 - In the IAM API a user of another tenant answers `NoSuchEntity`, as in AWS, instead of `AccessDenied`, which told that the name exists.
 - A bucket created through the S3 API blocks all public access, as in AWS, and a public ACL on creation is refused with `InvalidBucketAclWithBlockPublicAccessError`. Existing buckets keep their setting.
@@ -26,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Realtime replication sends every write and delete: multipart uploads, copies, form uploads, batch deletes and what the console does were left out.
 - Deleting an old version of an object no longer deletes the object at the destination of a realtime replication rule.
 - Form uploads, batch deletes and what the console writes and deletes send the bucket's notifications.
+- In a cluster a group's permission on a bucket keeps its group: the console stopped showing it on every node, while the access stayed. Permissions that lost their group get it back on upgrade where only one group can be meant; grant the others again.
+- In a cluster an IAM role, policy or attachment deleted and made again at once is kept; every node dropped it.
 - A bucket with more than 1,000 multipart uploads in progress lists all of them, page by page, and its lifecycle rule aborts all the old ones; those past the first 1,000 were left out.
 - `HEAD` of an object honours `Range`, as `GET` does.
 - A bucket's static website or inventory configuration that could not be deleted is answered `500`, not as deleted or missing.

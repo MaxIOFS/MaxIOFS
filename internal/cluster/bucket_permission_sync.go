@@ -23,6 +23,7 @@ type BucketPermissionData struct {
 	BucketTenantID  string  `json:"bucket_tenant_id"`
 	UserID          *string `json:"user_id,omitempty"`
 	TenantID        *string `json:"tenant_id,omitempty"`
+	GroupID         *string `json:"group_id,omitempty"`
 	PermissionLevel string  `json:"permission_level"`
 	GrantedBy       string  `json:"granted_by"`
 	GrantedAt       int64   `json:"granted_at"`
@@ -229,7 +230,7 @@ func (m *BucketPermissionSyncManager) sendPermissionToNode(ctx context.Context, 
 // listLocalBucketPermissions retrieves all bucket permissions from the local database
 func (m *BucketPermissionSyncManager) listLocalBucketPermissions(ctx context.Context) ([]*BucketPermissionData, error) {
 	query := `
-		SELECT id, bucket_name, bucket_tenant_id, user_id, tenant_id, permission_level, granted_by, granted_at, expires_at
+		SELECT id, bucket_name, bucket_tenant_id, user_id, tenant_id, group_id, permission_level, granted_by, granted_at, expires_at
 		FROM bucket_permissions
 	`
 
@@ -242,7 +243,7 @@ func (m *BucketPermissionSyncManager) listLocalBucketPermissions(ctx context.Con
 	var permissions []*BucketPermissionData
 	for rows.Next() {
 		permission := &BucketPermissionData{}
-		var userID, tenantID sql.NullString
+		var userID, tenantID, groupID sql.NullString
 		var expiresAt sql.NullInt64
 
 		err := rows.Scan(
@@ -251,6 +252,7 @@ func (m *BucketPermissionSyncManager) listLocalBucketPermissions(ctx context.Con
 			&permission.BucketTenantID,
 			&userID,
 			&tenantID,
+			&groupID,
 			&permission.PermissionLevel,
 			&permission.GrantedBy,
 			&permission.GrantedAt,
@@ -265,6 +267,9 @@ func (m *BucketPermissionSyncManager) listLocalBucketPermissions(ctx context.Con
 		}
 		if tenantID.Valid {
 			permission.TenantID = &tenantID.String
+		}
+		if groupID.Valid {
+			permission.GroupID = &groupID.String
 		}
 		if expiresAt.Valid {
 			permission.ExpiresAt = &expiresAt.Int64
@@ -287,17 +292,22 @@ func (m *BucketPermissionSyncManager) computePermissionChecksum(permission *Buck
 	if permission.TenantID != nil {
 		tenantID = *permission.TenantID
 	}
+	groupID := ""
+	if permission.GroupID != nil {
+		groupID = *permission.GroupID
+	}
 	expiresAt := int64(0)
 	if permission.ExpiresAt != nil {
 		expiresAt = *permission.ExpiresAt
 	}
 
-	data := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%d|%d",
+	data := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%d|%d",
 		permission.ID,
 		permission.BucketName,
 		permission.BucketTenantID,
 		userID,
 		tenantID,
+		groupID,
 		permission.PermissionLevel,
 		permission.GrantedBy,
 		permission.GrantedAt,

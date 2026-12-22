@@ -207,7 +207,7 @@ func (s *TargetStore) Update(cfg *TargetConfig) error {
 		tag = ?, format = ?, tls_enabled = ?, tls_cert = ?, tls_key = ?,
 		tls_ca = ?, tls_skip_verify = ?, filter_level = ?,
 		auth_token = ?, url = ?, batch_size = ?, flush_interval = ?,
-		updated_at = ?
+		updated_at = MAX(?, updated_at + 1)
 	WHERE id = ?
 	`
 

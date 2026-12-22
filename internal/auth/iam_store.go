@@ -261,10 +261,12 @@ func (s *SQLiteStore) CreateIAMPolicyVersion(policyName, document string, setDef
 	}
 
 	if setDefault {
-		if _, err := tx.Exec(`UPDATE iam_policies SET default_version_id = ?, updated_at = ? WHERE name = ?`,
+		if _, err := tx.Exec(`UPDATE iam_policies SET default_version_id = ?, updated_at = MAX(?, updated_at + 1) WHERE name = ?`,
 			version.VersionID, now, policyName); err != nil {
 			return nil, err
 		}
+	} else if err := touchIAMPolicy(tx, policyName); err != nil {
+		return nil, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -327,6 +329,13 @@ func (s *SQLiteStore) ListIAMPolicyVersions(policyName string) ([]*IAMPolicyVers
 	return out, rows.Err()
 }
 
+// touchIAMPolicy dates a change to the versions of a policy: a node takes a
+// policy with its versions, by the time of its last change.
+func touchIAMPolicy(tx *sql.Tx, policyName string) error {
+	_, err := tx.Exec(`UPDATE iam_policies SET updated_at = MAX(?, updated_at + 1) WHERE name = ?`, time.Now().Unix(), policyName)
+	return err
+}
+
 // DeleteIAMPolicyVersion removes a non-default version.
 func (s *SQLiteStore) DeleteIAMPolicyVersion(policyName, versionID string) error {
 	var defaultVersion string
@@ -341,14 +350,22 @@ func (s *SQLiteStore) DeleteIAMPolicyVersion(policyName, versionID string) error
 		return fmt.Errorf("%w: cannot delete the default version of %q", ErrIAMDeleteConflict, policyName)
 	}
 
-	res, err := s.db.Exec(`DELETE FROM iam_policy_versions WHERE policy_name = ? AND version_id = ?`, policyName, versionID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM iam_policy_versions WHERE policy_name = ? AND version_id = ?`, policyName, versionID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("%w: policy %q version %q", ErrIAMNoSuchEntity, policyName, versionID)
 	}
-	return nil
+	if err := touchIAMPolicy(tx, policyName); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetDefaultIAMPolicyVersion points a policy at an existing version.
@@ -362,7 +379,7 @@ func (s *SQLiteStore) SetDefaultIAMPolicyVersion(policyName, versionID string) e
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE iam_policies SET default_version_id = ?, updated_at = ? WHERE name = ?`,
+	_, err = s.db.Exec(`UPDATE iam_policies SET default_version_id = ?, updated_at = MAX(?, updated_at + 1) WHERE name = ?`,
 		versionID, time.Now().Unix(), policyName)
 	return err
 }
@@ -442,7 +459,7 @@ func (s *SQLiteStore) PutIAMInlinePolicy(targetType, targetID, name, document st
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(target_type, target_id, name) DO UPDATE SET
 			document   = excluded.document,
-			updated_at = excluded.updated_at
+			updated_at = MAX(excluded.updated_at, iam_inline_policies.updated_at + 1)
 	`, targetType, targetID, name, document, now, now)
 	return err
 }
@@ -618,7 +635,7 @@ func (s *SQLiteStore) ListIAMRoles() ([]*IAMRole, error) {
 func (s *SQLiteStore) UpdateIAMRole(role *IAMRole) error {
 	res, err := s.db.Exec(`
 		UPDATE iam_roles
-		SET description = ?, assume_role_policy = ?, max_session_duration = ?, updated_at = ?
+		SET description = ?, assume_role_policy = ?, max_session_duration = ?, updated_at = MAX(?, updated_at + 1)
 		WHERE name = ?
 	`, nullString(role.Description), role.AssumeRolePolicy, role.MaxSessionDuration,
 		time.Now().Unix(), role.Name)

@@ -67,12 +67,24 @@ var bucketPermissionSyncs = syncedRow[cluster.BucketPermissionData]{
 	store:  (*Server).storeSyncedBucketPermission,
 }
 
+// storeSyncedBucketPermission stores a permission unless this node holds a
+// later one, the same or another of the same subject; of two as late, the
+// smaller ID stays. One of nobody is a group's, from a node that does not
+// send the group.
 func (s *Server) storeSyncedBucketPermission(ctx context.Context, p *cluster.BucketPermissionData) error {
+	if p.UserID == nil && p.TenantID == nil && p.GroupID == nil {
+		return nil
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT OR REPLACE INTO bucket_permissions
-		(id, bucket_name, bucket_tenant_id, user_id, tenant_id, permission_level, granted_by, granted_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, p.ID, p.BucketName, p.BucketTenantID, p.UserID, p.TenantID, p.PermissionLevel, p.GrantedBy, p.GrantedAt, p.ExpiresAt)
+		(id, bucket_name, bucket_tenant_id, user_id, tenant_id, group_id, permission_level, granted_by, granted_at, expires_at)
+		SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+		WHERE NOT EXISTS (
+			SELECT 1 FROM bucket_permissions
+			WHERE (id = ?1 OR (bucket_name = ?2 AND bucket_tenant_id = ?3 AND user_id IS ?4 AND tenant_id IS ?5 AND group_id IS ?6))
+			  AND (granted_at > ?9 OR (granted_at = ?9 AND id < ?1))
+		)
+	`, p.ID, p.BucketName, p.BucketTenantID, p.UserID, p.TenantID, p.GroupID, p.PermissionLevel, p.GrantedBy, p.GrantedAt, p.ExpiresAt)
 	return err
 }
 

@@ -694,7 +694,7 @@ func (m *Manager) Set(key, value string) error {
 	}
 
 	// Update the setting
-	query := `UPDATE system_settings SET value = ?, updated_at = ? WHERE key = ?`
+	query := `UPDATE system_settings SET value = ?, updated_at = MAX(?, updated_at + 1) WHERE key = ?`
 	now := time.Now().Unix()
 
 	_, err = m.db.Exec(query, value, now, key)
@@ -859,7 +859,7 @@ func (m *Manager) BulkUpdate(updates map[string]string) error {
 		}
 
 		// Update
-		query := `UPDATE system_settings SET value = ?, updated_at = ? WHERE key = ?`
+		query := `UPDATE system_settings SET value = ?, updated_at = MAX(?, updated_at + 1) WHERE key = ?`
 		_, err = tx.Exec(query, value, now, key)
 		if err != nil {
 			return fmt.Errorf("failed to update %s: %w", key, err)

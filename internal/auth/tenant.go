@@ -250,7 +250,7 @@ func (s *SQLiteStore) UpdateTenant(tenant *Tenant) error {
 
 	_, err = tx.Exec(`
 		UPDATE tenants
-		SET display_name = ?, description = ?, status = ?, max_access_keys = ?, max_storage_bytes = ?, max_bandwidth_bytes_per_sec = ?, max_buckets = ?, metadata = ?, updated_at = ?
+		SET display_name = ?, description = ?, status = ?, max_access_keys = ?, max_storage_bytes = ?, max_bandwidth_bytes_per_sec = ?, max_buckets = ?, metadata = ?, updated_at = MAX(?, updated_at + 1)
 		WHERE id = ?
 	`, tenant.DisplayName, tenant.Description, tenant.Status, tenant.MaxAccessKeys, tenant.MaxStorageBytes, tenant.MaxBandwidthBytesPerSec, tenant.MaxBuckets, string(metadataJSON), tenant.UpdatedAt, tenant.ID)
 
