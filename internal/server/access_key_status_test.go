@@ -313,3 +313,25 @@ func TestAKeysStatusFromAnotherNodeIsTakenWhenChangedLater(t *testing.T) {
 	assert.Equal(t, int64(500), stored.LastUsed, "the last use known here")
 	assert.Equal(t, key.SecretAccessKey, stored.SecretAccessKey)
 }
+
+// A key turned here is newer than the copy it changes, even one another node
+// stamped with a clock ahead of this one: every node takes the change.
+func TestAKeyTurnedHereIsNewerThanTheCopyItChanges(t *testing.T) {
+	s := newClusterTestNode(t)
+	ctx := context.Background()
+	user := consoleUserOf(t, s, "svc", "", auth.RoleUser)
+	key, err := s.authManager.GenerateAccessKey(ctx, user.ID)
+	require.NoError(t, err)
+	ahead := time.Now().Add(time.Minute).Unix()
+	_, err = s.db.ExecContext(ctx, `UPDATE access_keys SET updated_at = ? WHERE access_key_id = ?`, ahead, key.AccessKeyID)
+	require.NoError(t, err)
+
+	last := ahead
+	for _, status := range []string{auth.AccessKeyStatusInactive, auth.AccessKeyStatusActive} {
+		require.NoError(t, s.authManager.SetAccessKeyStatus(ctx, key.AccessKeyID, status))
+		var at int64
+		require.NoError(t, s.db.QueryRowContext(ctx, `SELECT updated_at FROM access_keys WHERE access_key_id = ?`, key.AccessKeyID).Scan(&at))
+		assert.Greater(t, at, last, status)
+		last = at
+	}
+}

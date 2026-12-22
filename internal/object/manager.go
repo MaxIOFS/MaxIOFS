@@ -11,6 +11,7 @@ import (
 	"hash"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"slices"
@@ -2894,8 +2895,8 @@ func (om *objectManager) retainBackup(
 }
 
 func (om *objectManager) ListMultipartUploads(ctx context.Context, bucket string) ([]MultipartUpload, error) {
-	// List multipart uploads from the metadata store with prefix matching on bucket.
-	metaUploads, err := om.metadataStore.ListMultipartUploads(ctx, bucket, "", 1000)
+	// All of them: the S3 API makes its pages of these, and the lifecycle aborts the old ones.
+	metaUploads, err := om.metadataStore.ListMultipartUploads(ctx, bucket, "", math.MaxInt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list multipart uploads: %w", err)
 	}

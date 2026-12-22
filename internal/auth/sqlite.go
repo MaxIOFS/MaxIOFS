@@ -751,9 +751,9 @@ func (s *SQLiteStore) DeleteAccessKey(accessKeyID string) error {
 	return tx.Commit()
 }
 
-// SetAccessKeyStatus turns a key on or off, as changed at.
+// SetAccessKeyStatus turns a key on or off, as changed at, or just after its last change if that is later.
 func (s *SQLiteStore) SetAccessKeyStatus(accessKeyID, status string, at int64) error {
-	result, err := s.db.Exec(`UPDATE access_keys SET status = ?, updated_at = ? WHERE access_key_id = ? AND status != 'deleted'`,
+	result, err := s.db.Exec(`UPDATE access_keys SET status = ?, updated_at = MAX(?, updated_at + 1) WHERE access_key_id = ? AND status != 'deleted'`,
 		status, at, accessKeyID)
 	if err != nil {
 		return fmt.Errorf("failed to set the access key's status: %w", err)

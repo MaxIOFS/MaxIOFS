@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Realtime replication sends every write and delete: multipart uploads, copies, form uploads, batch deletes and what the console does were left out.
 - Deleting an old version of an object no longer deletes the object at the destination of a realtime replication rule.
 - Form uploads, batch deletes and what the console writes and deletes send the bucket's notifications.
+- A bucket with more than 1,000 multipart uploads in progress lists all of them, page by page, and its lifecycle rule aborts all the old ones; those past the first 1,000 were left out.
 - `HEAD` of an object honours `Range`, as `GET` does.
 - A bucket's static website or inventory configuration that could not be deleted is answered `500`, not as deleted or missing.
 - A bucket that cannot be read is answered `500`, not `NoSuchBucket`, and one whose access logs cannot be read is not shown without them.
