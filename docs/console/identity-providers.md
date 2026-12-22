@@ -59,8 +59,8 @@ directory; **Import** creates the accounts of the people you pick. They then
 sign in directly.
 
 **Group mappings.** The provider's **tree icon** opens its group mappings.
-**Add Mapping** maps a directory group to a MaxIOFS role (`admin`, `user` or
-`readonly`). Anyone in the group can sign in; their account is created on
+**Add Mapping** maps a directory group to a role of IAM (**IAM → Roles**).
+Someone in several mapped groups holds the role of each. Anyone in a group can sign in; their account is created on
 the first sign-in, named by their email, in the provider's tenant. Anyone
 else is refused.
 

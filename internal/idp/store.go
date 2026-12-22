@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -215,7 +216,7 @@ func (s *Store) CreateGroupMapping(mapping *GroupMapping) error {
 	`, mapping.ID, mapping.ProviderID, mapping.ExternalGroup, mapping.ExternalGroupName,
 		mapping.Role, nullStr(mapping.TenantID), mapping.AutoSync, mapping.CreatedAt, mapping.UpdatedAt)
 	if err != nil {
-		return fmt.Errorf("failed to create group mapping: %w", err)
+		return mappingWriteError("create", mapping, err)
 	}
 
 	return nil
@@ -259,7 +260,7 @@ func (s *Store) UpdateGroupMapping(mapping *GroupMapping) error {
 	`, mapping.ExternalGroup, mapping.ExternalGroupName, mapping.Role,
 		nullStr(mapping.TenantID), mapping.AutoSync, mapping.UpdatedAt, mapping.ID)
 	if err != nil {
-		return fmt.Errorf("failed to update group mapping: %w", err)
+		return mappingWriteError("update", mapping, err)
 	}
 
 	rows, _ := result.RowsAffected()
@@ -268,6 +269,15 @@ func (s *Store) UpdateGroupMapping(mapping *GroupMapping) error {
 	}
 
 	return nil
+}
+
+// mappingWriteError is the error of writing mapping: ErrGroupAlreadyMapped when
+// its group has another mapping of the provider.
+func mappingWriteError(action string, mapping *GroupMapping, err error) error {
+	if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return fmt.Errorf("%w: %s", ErrGroupAlreadyMapped, mapping.ExternalGroup)
+	}
+	return fmt.Errorf("failed to %s group mapping: %w", action, err)
 }
 
 // DeleteGroupMapping removes a group mapping

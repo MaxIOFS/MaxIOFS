@@ -132,3 +132,6 @@ func NewProvider(idp *IdentityProvider, cryptoSecret string) (Provider, error) {
 	}
 	return factory(idp, cryptoSecret)
 }
+
+// ErrGroupAlreadyMapped is the error of a second mapping of a provider's group.
+var ErrGroupAlreadyMapped = errors.New("the group already has a mapping")

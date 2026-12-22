@@ -378,6 +378,18 @@ deps:
 	$(GOMOD) download
 	$(GOMOD) tidy
 
+# Update Go dependencies; libc goes back to the version sqlite's go.mod asks for
+.PHONY: deps-update
+deps-update:
+	$(GOGET) -u ./...
+	$(MAKE) deps-pin-libc
+
+SQLITE_VERSION=$(shell $(GOCMD) list -m -f "{{.Version}}" modernc.org/sqlite)
+.PHONY: deps-pin-libc
+deps-pin-libc:
+	$(GOGET) modernc.org/libc@$(patsubst LIBC%,%,$(filter LIBC%,$(subst modernc.org/sqlite@$(SQLITE_VERSION) modernc.org/libc@,LIBC,$(shell $(GOMOD) graph))))
+	$(GOMOD) tidy
+
 # Build for all platforms
 .PHONY: build-all
 build-all: kill-processes clean build-web
@@ -991,6 +1003,7 @@ help:
 	@echo "  fmt                - Format code"
 	@echo "  clean              - Clean build artifacts"
 	@echo "  deps               - Download dependencies"
+	@echo "  deps-update        - Update dependencies (libc stays on sqlite's version)"
 	@echo "  docker-build       - Build Docker image"
 	@echo "  docker-run         - Run in Docker"
 	@echo "  release            - Create release build"

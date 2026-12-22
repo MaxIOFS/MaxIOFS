@@ -470,3 +470,16 @@ func TestCreateGroupMapping_UniqueConstraint(t *testing.T) {
 	err := store.CreateGroupMapping(dup)
 	assert.Error(t, err, "duplicate provider+group should fail unique constraint")
 }
+
+// A group has one mapping per provider: a second one, made or edited into it, is
+// ErrGroupAlreadyMapped.
+func TestAGroupHasOneMapping(t *testing.T) {
+	store, cleanup := setupTestStore(t)
+	defer cleanup()
+	require.NoError(t, store.CreateProvider(makeTestProvider("p1", "p1", TypeLDAP, "")))
+	require.NoError(t, store.CreateGroupMapping(&GroupMapping{ID: "m1", ProviderID: "p1", ExternalGroup: "staff", Role: "read"}))
+	require.NoError(t, store.CreateGroupMapping(&GroupMapping{ID: "m2", ProviderID: "p1", ExternalGroup: "dev", Role: "user"}))
+
+	assert.ErrorIs(t, store.CreateGroupMapping(&GroupMapping{ID: "m3", ProviderID: "p1", ExternalGroup: "staff", Role: "user"}), ErrGroupAlreadyMapped)
+	assert.ErrorIs(t, store.UpdateGroupMapping(&GroupMapping{ID: "m2", ProviderID: "p1", ExternalGroup: "staff", Role: "user"}), ErrGroupAlreadyMapped)
+}

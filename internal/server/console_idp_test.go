@@ -17,125 +17,59 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// =============================================================================
-// resolveRoleFromMappings Tests
-// =============================================================================
+// A user's groups give it every role they are mapped to, IAM roles as any
+// other, each once: an identity holds what each of its groups gives.
+func TestResolveRolesFromMappings(t *testing.T) {
+	mappings := []*idp.GroupMapping{
+		{ExternalGroup: "cn=readers,dc=example,dc=com", Role: "read"},
+		{ExternalGroupName: "Engineering", Role: "acme-writer"},
+		{ExternalGroup: "admins", Role: auth.RoleAdmin},
+		{ExternalGroup: "all", Role: "read"},
+	}
+	for _, c := range []struct {
+		name         string
+		groups, want []string
+	}{
+		{"no group mapped", []string{"cn=other"}, nil},
+		{"no groups", nil, nil},
+		{"by the group, in any case", []string{"CN=Readers,DC=example,DC=com"}, []string{"read"}},
+		{"by the group's name, to an IAM role", []string{"engineering"}, []string{"acme-writer"}},
+		{"every role of every group, once", []string{"all", "admins", "Engineering", "cn=readers,dc=example,dc=com"}, []string{"acme-writer", "admin", "read"}},
+	} {
+		assert.Equal(t, c.want, resolveRolesFromMappings(c.groups, mappings), c.name)
+	}
+	assert.Nil(t, resolveRolesFromMappings([]string{"admins"}, nil), "no mappings")
+}
 
-func TestResolveRoleFromMappings(t *testing.T) {
-	t.Run("no matching groups returns false", func(t *testing.T) {
-		userGroups := []string{"cn=team-a,dc=example,dc=com"}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroup: "cn=team-b,dc=example,dc=com", Role: auth.RoleUser},
-		}
+// A role given to a user, by hand, by a group mapping or by an import, is a
+// role of IAM: one that does not exist is refused, even to a global
+// administrator.
+func TestARoleThatDoesNotExistIsRefused(t *testing.T) {
+	server := getSharedServer()
+	ctx := context.Background()
+	im := server.authManager.(auth.IAMManager)
+	_, err := im.CreateIAMRole(ctx, "mapping-reader", "/", "", "", 0, "")
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, im.DeleteIAMRole(ctx, "mapping-reader"), "free once its mapping is gone") }()
+	provider := idp.IdentityProvider{Name: "Unknown Role LDAP", Type: idp.TypeLDAP,
+		Config: idp.ProviderConfig{LDAP: &idp.LDAPConfig{Host: "ldap.test.com", Port: 389, BaseDN: "dc=test,dc=com", Security: "none"}}}
+	require.NoError(t, server.idpManager.CreateProvider(ctx, &provider))
+	defer server.idpManager.DeleteProvider(ctx, provider.ID)
 
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.False(t, matched)
-		assert.Equal(t, "", role)
-	})
-
-	t.Run("matches by ExternalGroup", func(t *testing.T) {
-		userGroups := []string{"cn=developers,dc=example,dc=com"}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroup: "cn=developers,dc=example,dc=com", Role: auth.RoleUser},
-		}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.True(t, matched)
-		assert.Equal(t, auth.RoleUser, role)
-	})
-
-	t.Run("matches by ExternalGroupName", func(t *testing.T) {
-		userGroups := []string{"Engineering"}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroupName: "Engineering", Role: auth.RoleUser},
-		}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.True(t, matched)
-		assert.Equal(t, auth.RoleUser, role)
-	})
-
-	t.Run("admin role takes highest priority", func(t *testing.T) {
-		userGroups := []string{"team-a", "team-b", "team-c"}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroup: "team-a", Role: auth.RoleReadOnly},
-			{ExternalGroup: "team-b", Role: auth.RoleAdmin},
-			{ExternalGroup: "team-c", Role: auth.RoleUser},
-		}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.True(t, matched)
-		assert.Equal(t, auth.RoleAdmin, role)
-	})
-
-	t.Run("user role beats readonly", func(t *testing.T) {
-		userGroups := []string{"readers", "writers"}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroup: "readers", Role: auth.RoleReadOnly},
-			{ExternalGroup: "writers", Role: auth.RoleUser},
-		}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.True(t, matched)
-		assert.Equal(t, auth.RoleUser, role)
-	})
-
-	t.Run("readonly role works alone", func(t *testing.T) {
-		userGroups := []string{"viewers"}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroup: "viewers", Role: auth.RoleReadOnly},
-		}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.True(t, matched)
-		assert.Equal(t, auth.RoleReadOnly, role)
-	})
-
-	t.Run("empty user groups returns false", func(t *testing.T) {
-		userGroups := []string{}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroup: "admins", Role: auth.RoleAdmin},
-		}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.False(t, matched)
-		assert.Equal(t, "", role)
-	})
-
-	t.Run("empty mappings returns false", func(t *testing.T) {
-		userGroups := []string{"admins"}
-		mappings := []*idp.GroupMapping{}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.False(t, matched)
-		assert.Equal(t, "", role)
-	})
-
-	t.Run("admin returns immediately without checking remaining mappings", func(t *testing.T) {
-		userGroups := []string{"superadmins"}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroup: "superadmins", Role: auth.RoleAdmin},
-			{ExternalGroup: "other", Role: auth.RoleUser}, // should not matter
-		}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.True(t, matched)
-		assert.Equal(t, auth.RoleAdmin, role)
-	})
-
-	t.Run("multiple groups multiple mappings complex scenario", func(t *testing.T) {
-		userGroups := []string{"engineering", "qa-team", "all-employees"}
-		mappings := []*idp.GroupMapping{
-			{ExternalGroup: "hr-team", Role: auth.RoleReadOnly},
-			{ExternalGroup: "all-employees", Role: auth.RoleReadOnly},
-			{ExternalGroup: "engineering", Role: auth.RoleUser},
-			// qa-team has no mapping
-		}
-
-		role, matched := resolveRoleFromMappings(userGroups, mappings)
-		assert.True(t, matched)
-		assert.Equal(t, auth.RoleUser, role)
-	})
+	call := func(handler http.HandlerFunc, path, body string) int {
+		req := createAuthenticatedRequest("POST", path, strings.NewReader(body), "", "admin-1", true)
+		rr := httptest.NewRecorder()
+		handler(rr, mux.SetURLVars(req, map[string]string{"id": provider.ID}))
+		return rr.Code
+	}
+	mappings := "/api/v1/identity-providers/" + provider.ID + "/group-mappings"
+	assert.Equal(t, http.StatusBadRequest, call(server.handleCreateGroupMapping, mappings, `{"externalGroup":"staff","role":"no-such-role"}`))
+	assert.Equal(t, http.StatusCreated, call(server.handleCreateGroupMapping, mappings, `{"externalGroup":"staff","role":"mapping-reader"}`))
+	assert.Equal(t, http.StatusConflict, call(server.handleCreateGroupMapping, mappings, `{"externalGroup":"staff","role":"read"}`), "a group has one mapping")
+	assert.Equal(t, http.StatusBadRequest, call(server.handleIDPImportUsers, "/api/v1/identity-providers/"+provider.ID+"/import-users",
+		`{"users":[{"external_id":"uid=x","username":"unknown-role-x"}],"role":"no-such-role"}`))
+	assert.Equal(t, http.StatusBadRequest, call(server.handleCreateUser, "/api/v1/users",
+		`{"username":"unknown-role-y","password":"Unknown-Role-9!","roles":["no-such-role"]}`))
 }
 
 // =============================================================================

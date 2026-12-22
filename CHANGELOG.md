@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ListObjectsV2` answers an empty `continuation-token` with an empty `ContinuationToken`, as in AWS.
 - User metadata that is not US-ASCII is read and returned as in AWS: an RFC 2047 value is decoded, raw bytes are read as ISO-8859-1, and a value that is not US-ASCII is returned RFC 2047 encoded, Q or B and split in words as AWS does.
 - On a bucket with ACLs off, `PutBucketAcl` and `PutObjectAcl` refuse any ACL with `AccessControlListNotSupported`, as AWS; a public one gets Block Public Access's `AccessDenied` first.
+- A user created, deactivated or given another role with nobody signed in, by the directory sync or by the provider's groups at sign-in, is recorded in the audit log as the system's doing; it was left out.
+- A group mapping or an LDAP import gives any role of IAM, as a user made by hand takes; a mapping to a role other than admin, user or readonly let nobody sign in. Someone in several mapped groups holds the role of each.
+- A role that does not exist is refused for a user, a group mapping or an import; a role a user holds or a mapping gives is not deleted (409).
+- A second mapping of a group that already has one answers 409; it was a 500.
 
 ## [1.12.0] - 2026-12-11
 

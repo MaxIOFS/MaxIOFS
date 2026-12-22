@@ -88,7 +88,7 @@ type GroupMapping struct {
 	ProviderID        string `json:"providerId"`
 	ExternalGroup     string `json:"externalGroup"`
 	ExternalGroupName string `json:"externalGroupName"`
-	Role              string `json:"role"`     // "admin" | "user" | "readonly"
+	Role              string `json:"role"`     // a role of IAM
 	TenantID          string `json:"tenantId"` // target tenant
 	AutoSync          bool   `json:"autoSync"`
 	LastSyncedAt      int64  `json:"lastSyncedAt"`

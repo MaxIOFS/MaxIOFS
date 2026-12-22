@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/cluster"
 	"github.com/maxiofs/maxiofs/internal/idp"
@@ -89,7 +91,7 @@ func (s *Server) openIdPToken(sealed string) string {
 	return token
 }
 
-// applyProviderGroups gives a group-managed user the role the groups its
+// applyProviderGroups gives a group-managed user the roles the groups its
 // provider gives now map to, and reports false when they map to none: it may
 // no longer sign in. Any other user is left as it is.
 func (s *Server) applyProviderGroups(ctx context.Context, user *auth.User, external *idp.ExternalUser) (*auth.User, bool) {
@@ -102,20 +104,37 @@ func (s *Server) applyProviderGroups(ctx context.Context, user *auth.User, exter
 		logrus.WithError(err).WithField("provider_id", providerID).Warn("Failed to read the group mappings of a sign-in")
 		return user, true
 	}
-	role, matched := resolveRoleFromMappings(external.Groups, mappings)
-	if !matched {
+	roles := resolveRolesFromMappings(external.Groups, mappings)
+	if len(roles) == 0 {
 		return user, false
 	}
-	if len(user.Roles) == 1 && user.Roles[0] == role {
+	if slices.Equal(slices.Sorted(slices.Values(user.Roles)), roles) {
 		return user, true
 	}
-	logrus.WithFields(logrus.Fields{"user": user.Username, "from": user.Roles, "to": role}).
+	logrus.WithFields(logrus.Fields{"user": user.Username, "from": user.Roles, "to": roles}).
 		Info("Role changed by the identity provider's groups")
-	user.Roles = []string{role}
+	user.Roles = roles
 	if err := s.authManager.UpdateUser(ctx, user); err != nil {
 		logrus.WithError(err).WithField("user", user.Username).Warn("Failed to store the role the provider's groups give")
+	} else {
+		s.auditSystemUserChange(ctx, audit.EventTypeUserUpdated, user, "the identity provider's groups")
 	}
 	return user, true
+}
+
+// auditSystemUserChange records a change to user made with nobody signed in; the
+// auth manager leaves it out, having no one to name.
+func (s *Server) auditSystemUserChange(ctx context.Context, eventType string, user *auth.User, reason string) {
+	action := audit.ActionUpdate
+	if eventType == audit.EventTypeUserCreated {
+		action = audit.ActionCreate
+	}
+	s.logAuditEvent(ctx, &audit.AuditEvent{
+		TenantID: user.TenantID, UserID: "system", Username: "system",
+		EventType: eventType, ResourceType: audit.ResourceTypeUser, ResourceID: user.ID, ResourceName: user.Username,
+		Action: action, Status: audit.StatusSuccess,
+		Details: map[string]interface{}{"roles": user.Roles, "status": user.Status, "reason": reason},
+	})
 }
 
 // errSessionEnded is the error of a revalidation that ends the session, with

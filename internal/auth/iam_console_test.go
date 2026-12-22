@@ -118,3 +118,41 @@ func TestConsole_AssignableRolesHealAnOldDatabase(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEmpty(t, roles, "the roles come back without touching anything else")
 }
+
+// A role a user holds or a group mapping gives is not deleted: they would be
+// left with one that does not exist.
+func TestARoleInUseIsNotDeleted(t *testing.T) {
+	am, _, cleanup := setupSTSTest(t)
+	defer cleanup()
+	for _, role := range []string{"held-role", "mapped-role", "free-role"} {
+		require.NoError(t, am.store.ensureAssignableRole(role))
+	}
+	require.NoError(t, am.store.CreateUser(&User{ID: "holder", Username: "holder", Status: UserStatusActive, Roles: []string{"read", "held-role"}}))
+	_, err := am.store.db.Exec(`INSERT INTO identity_providers (id, name, type, status, config, created_by, created_at, updated_at) VALUES ('p1', 'p1', 'ldap', 'active', '{}', 'admin', 0, 0)`)
+	require.NoError(t, err)
+	_, err = am.store.db.Exec(`INSERT INTO idp_group_mappings (id, provider_id, external_group, role, auto_sync, created_at, updated_at) VALUES ('m1', 'p1', 'staff', 'mapped-role', 0, 0, 0)`)
+	require.NoError(t, err)
+
+	assert.ErrorIs(t, am.store.DeleteIAMRole("held-role"), ErrIAMDeleteConflict)
+	assert.ErrorIs(t, am.store.DeleteIAMRole("mapped-role"), ErrIAMDeleteConflict)
+	assert.NoError(t, am.store.DeleteIAMRole("free-role"))
+
+	_, err = am.store.db.Exec(`UPDATE users SET status = 'deleted' WHERE id = 'holder'`)
+	require.NoError(t, err)
+	assert.NoError(t, am.store.DeleteIAMRole("held-role"), "a deleted user holds nothing")
+}
+
+// A group mapping's role exists after a start, as a user's does: a mapping made
+// before roles were checked never gives one that does not exist.
+func TestAMappedRoleExistsAfterAStart(t *testing.T) {
+	am, _, cleanup := setupSTSTest(t)
+	defer cleanup()
+	_, err := am.store.db.Exec(`INSERT INTO identity_providers (id, name, type, status, config, created_by, created_at, updated_at) VALUES ('p1', 'p1', 'ldap', 'active', '{}', 'admin', 0, 0)`)
+	require.NoError(t, err)
+	_, err = am.store.db.Exec(`INSERT INTO idp_group_mappings (id, provider_id, external_group, role, auto_sync, created_at, updated_at) VALUES ('m1', 'p1', 'staff', 'legacy-typo', 0, 0, 0)`)
+	require.NoError(t, err)
+
+	require.NoError(t, am.store.EnsureAssignableRoles())
+	_, err = am.store.GetIAMRole("legacy-typo")
+	assert.NoError(t, err)
+}

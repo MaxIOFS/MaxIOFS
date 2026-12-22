@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/maxiofs/maxiofs/internal/auth"
@@ -120,6 +121,9 @@ func (s *Server) refuseRolesBeyondCaller(w http.ResponseWriter, r *http.Request,
 	if len(roles) == 0 {
 		return false
 	}
+	if s.refuseUnknownRoles(w, r, roles) {
+		return true
+	}
 	if caller := s.getAuthUser(r); caller != nil && s.isGlobalAdmin(caller) {
 		return false
 	}
@@ -137,6 +141,9 @@ func (s *Server) refuseRolesBeyondCaller(w http.ResponseWriter, r *http.Request,
 // within what the caller holds, as for a user created by hand. tenantID is the
 // tenant those users belong to.
 func (s *Server) refuseIDPRoleBeyondCaller(w http.ResponseWriter, r *http.Request, role, tenantID string) bool {
+	if s.refuseUnknownRoles(w, r, []string{role}) {
+		return true
+	}
 	if caller := s.getAuthUser(r); caller != nil && s.isGlobalAdmin(caller) {
 		return false
 	}
@@ -145,4 +152,25 @@ func (s *Server) refuseIDPRoleBeyondCaller(w http.ResponseWriter, r *http.Reques
 		return true
 	}
 	return s.refuseRolesBeyondCaller(w, r, []string{role}, tenantID)
+}
+
+// refuseUnknownRoles answers 400 when one of roles is not a role of IAM, to a
+// global administrator as well, and reports whether it did.
+func (s *Server) refuseUnknownRoles(w http.ResponseWriter, r *http.Request, roles []string) bool {
+	im, ok := s.authManager.(auth.IAMManager)
+	if !ok {
+		return false
+	}
+	for _, role := range roles {
+		_, err := im.GetIAMRole(r.Context(), role)
+		if errors.Is(err, auth.ErrIAMNoSuchEntity) {
+			s.writeError(w, "The role "+role+" does not exist", http.StatusBadRequest)
+			return true
+		}
+		if err != nil {
+			s.writeError(w, "The roles could not be read", http.StatusInternalServerError)
+			return true
+		}
+	}
+	return false
 }

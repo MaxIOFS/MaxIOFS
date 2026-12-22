@@ -569,7 +569,10 @@ func (s *Server) handleCreateGroupMapping(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if err := s.idpManager.CreateGroupMapping(r.Context(), &mapping); err != nil {
+	if err := s.idpManager.CreateGroupMapping(r.Context(), &mapping); errors.Is(err, idp.ErrGroupAlreadyMapped) {
+		s.writeError(w, "The group already has a mapping", http.StatusConflict)
+		return
+	} else if err != nil {
 		logrus.WithError(err).Error("Failed to create group mapping")
 		s.writeError(w, "Failed to create group mapping", http.StatusInternalServerError)
 		return
@@ -616,7 +619,10 @@ func (s *Server) handleUpdateGroupMapping(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if err := s.idpManager.UpdateGroupMapping(r.Context(), &mapping); err != nil {
+	if err := s.idpManager.UpdateGroupMapping(r.Context(), &mapping); errors.Is(err, idp.ErrGroupAlreadyMapped) {
+		s.writeError(w, "The group already has a mapping", http.StatusConflict)
+		return
+	} else if err != nil {
 		s.writeError(w, "Failed to update group mapping", http.StatusInternalServerError)
 		return
 	}
@@ -1352,8 +1358,8 @@ func (s *Server) tryAutoProvision(ctx context.Context, r *http.Request, provider
 		return nil, "provider_unavailable"
 	}
 	mappings, _ := s.idpManager.ListGroupMappings(ctx, provider.ID)
-	role, matched := resolveRoleFromMappings(externalUser.Groups, mappings)
-	if !matched {
+	roles := resolveRolesFromMappings(externalUser.Groups, mappings)
+	if len(roles) == 0 {
 		logrus.WithFields(logrus.Fields{
 			"email":       externalUser.Email,
 			"provider":    provider.ID,
@@ -1370,7 +1376,7 @@ func (s *Server) tryAutoProvision(ctx context.Context, r *http.Request, provider
 		Email:        externalUser.Email,
 		Status:       auth.UserStatusActive,
 		TenantID:     provider.TenantID,
-		Roles:        []string{role},
+		Roles:        roles,
 		AuthProvider: "oauth:" + provider.ID,
 		ExternalID:   externalUser.Email,
 		CreatedAt:    time.Now().Unix(),
@@ -1404,7 +1410,7 @@ func (s *Server) tryAutoProvision(ctx context.Context, r *http.Request, provider
 		UserAgent:    r.Header.Get("User-Agent"),
 		Details: map[string]interface{}{
 			"provider_id": provider.ID,
-			"role":        role,
+			"roles":       roles,
 		},
 	})
 
@@ -1412,41 +1418,29 @@ func (s *Server) tryAutoProvision(ctx context.Context, r *http.Request, provider
 		"user_id":  newUser.ID,
 		"username": newUser.Username,
 		"provider": provider.ID,
-		"role":     role,
+		"roles":    roles,
 	}).Info("Auto-provisioned OAuth user")
 
 	return newUser, ""
 }
 
-func resolveRoleFromMappings(userGroups []string, mappings []*idp.GroupMapping) (string, bool) {
-	// Group names and DNs are compared as directories compare them: in any
-	// case.
+// resolveRolesFromMappings are the roles userGroups are mapped to, sorted and
+// each once, as IAM gives an identity what each of its groups gives; none when
+// no group is mapped. Groups compare as directories compare them: in any case.
+func resolveRolesFromMappings(userGroups []string, mappings []*idp.GroupMapping) []string {
 	groupSet := make(map[string]bool, len(userGroups))
 	for _, g := range userGroups {
 		groupSet[strings.ToLower(g)] = true
 	}
-
-	bestRole := ""
+	var roles []string
 	for _, m := range mappings {
-		if !groupSet[strings.ToLower(m.ExternalGroup)] && !groupSet[strings.ToLower(m.ExternalGroupName)] {
-			continue
-		}
-		switch m.Role {
-		case auth.RoleAdmin:
-			return auth.RoleAdmin, true // highest possible, return immediately
-		case auth.RoleUser:
-			bestRole = auth.RoleUser
-		case auth.RoleReadOnly:
-			if bestRole == "" {
-				bestRole = auth.RoleReadOnly
-			}
+		mapped := groupSet[strings.ToLower(m.ExternalGroup)] || groupSet[strings.ToLower(m.ExternalGroupName)]
+		if mapped && m.Role != "" && !slices.Contains(roles, m.Role) {
+			roles = append(roles, m.Role)
 		}
 	}
-
-	if bestRole == "" {
-		return "", false
-	}
-	return bestRole, true
+	slices.Sort(roles)
+	return roles
 }
 
 // isHTTPS returns true when the request was received over a TLS connection

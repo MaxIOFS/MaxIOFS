@@ -196,7 +196,7 @@ func (s *SQLiteStore) convertUserDenies(user *User) error {
 
 // EnsureAssignableRoles makes sure every role users can hold exists as a role
 func (s *SQLiteStore) EnsureAssignableRoles() error {
-	rows, err := s.db.Query(`SELECT DISTINCT role FROM role_capabilities`)
+	rows, err := s.db.Query(`SELECT role FROM role_capabilities UNION SELECT role FROM idp_group_mappings WHERE role != ''`)
 	if err != nil {
 		return err
 	}

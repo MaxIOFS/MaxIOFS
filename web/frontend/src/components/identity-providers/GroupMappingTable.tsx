@@ -43,6 +43,10 @@ export function GroupMappingTable({ provider, onBack }: GroupMappingTableProps) 
     queryFn: () => APIClient.listGroupMappings(provider.id),
   });
 
+  // A group maps to a role of IAM; one others assume is not held by a person.
+  const { data: iamRoles } = useQuery({ queryKey: ['iamRoles'], queryFn: APIClient.listIAMRoles });
+  const assignableRoles = (iamRoles || []).filter((role) => !role.trustPolicy);
+
   const createMutation = useMutation({
     mutationFn: (data: any) => APIClient.createGroupMapping(provider.id, data),
     onSuccess: () => {
@@ -219,9 +223,11 @@ export function GroupMappingTable({ provider, onBack }: GroupMappingTableProps) 
                 onChange={(e) => setNewMapping({ ...newMapping, role: e.target.value })}
                 className="w-full px-3 py-2 border border-border rounded-lg bg-card text-sm text-foreground"
               >
-                <option value="user">{t('roleUserOption')}</option>
-                <option value="admin">{t('roleAdminOption')}</option>
-                <option value="readonly">{t('roleReadonlyOption')}</option>
+                {assignableRoles.map((role) => (
+                  <option key={role.name} value={role.name}>
+                    {role.description ? `${role.name} — ${role.description}` : role.name}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="flex items-center gap-2">

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { APIClient } from '@/lib/api';
 import { Button } from '@/components/ui/Button';
 import {
@@ -26,6 +26,8 @@ export function LDAPBrowser({ provider, onBack }: LDAPBrowserProps) {
   const [results, setResults] = useState<ExternalUser[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [importRole, setImportRole] = useState('user');
+  const { data: iamRoles } = useQuery({ queryKey: ['iamRoles'], queryFn: APIClient.listIAMRoles });
+  const assignableRoles = (iamRoles || []).filter((role) => !role.trustPolicy);
   const [hasSearched, setHasSearched] = useState(false);
 
   const searchMutation = useMutation({
@@ -114,9 +116,9 @@ export function LDAPBrowser({ provider, onBack }: LDAPBrowserProps) {
             onChange={(e) => setImportRole(e.target.value)}
             className="px-2 py-1 border border-blue-300 dark:border-blue-700 rounded bg-card text-sm text-foreground"
           >
-            <option value="user">{t('roleUser')}</option>
-            <option value="admin">{t('roleAdmin')}</option>
-            <option value="readonly">{t('roleReadonly')}</option>
+            {assignableRoles.map((role) => (
+              <option key={role.name} value={role.name}>{role.name}</option>
+            ))}
           </select>
           <Button size="sm" onClick={() => importMutation.mutate()} disabled={importMutation.isPending}>
             <Download className="h-3.5 w-3.5 mr-1.5" />

@@ -148,10 +148,7 @@ There are **two ways** to authorize which users can log in via SSO. You can use 
 3. Enter the external group identifier:
    - **Google**: Group email (e.g., `engineering@yourcompany.com`)
    - **Microsoft**: Group Object ID or display name
-4. Select the **MaxIOFS role** for members of this group:
-   - `admin` — Full access including user management
-   - `user` — Standard access to buckets and objects
-   - `readonly` — View-only access
+4. Select the **MaxIOFS role** for members of this group: any role of IAM (**IAM → Roles**), shipped or your own.
 5. Optionally enable **Auto Sync**: the provider's directory is then read every hour (see [Directory Sync](#directory-sync)). Membership is checked again at each sign-in and renewal (see [Sessions Follow the Provider](#sessions-follow-the-provider)).
 
 **How it works**: When a user authenticates via SSO, MaxIOFS checks if they belong to any mapped group. If they do, an account is automatically created with:
@@ -159,7 +156,7 @@ There are **two ways** to authorize which users can log in via SSO. You can use 
 - **Role** = the role from the matching group mapping
 - **Tenant** = the provider's tenant
 
-If the user belongs to multiple mapped groups, the highest-privilege role wins (admin > user > readonly).
+If the user belongs to several mapped groups, they hold the role of each.
 
 **Example:**
 ```
@@ -170,7 +167,7 @@ User: alice@company.com (member of engineering@company.com)
 → Auto-provisioned with role: user
 
 User: bob@company.com (member of both groups)
-→ Auto-provisioned with role: admin (highest privilege)
+→ Auto-provisioned with roles: admin and user
 
 User: stranger@gmail.com (not in any mapped group)
 → Rejected: "You are not authorized to access this system"
@@ -250,16 +247,6 @@ If a user types an email address in the username field and submits the login for
 
 If an existing SSO user tries to log in with username/password:
 - MaxIOFS returns a message directing them to use the SSO button
-
----
-
-## Role Priority
-
-When a user matches multiple authorization rules, the highest-privilege role is assigned:
-
-1. **admin** (highest)
-2. **user**
-3. **readonly** (lowest)
 
 ---
 

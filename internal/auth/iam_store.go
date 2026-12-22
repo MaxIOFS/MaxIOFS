@@ -631,7 +631,8 @@ func (s *SQLiteStore) UpdateIAMRole(role *IAMRole) error {
 	return nil
 }
 
-// DeleteIAMRole removes a role along with its policies.
+// DeleteIAMRole removes a role along with its policies; one a user holds or a
+// group mapping gives is refused.
 func (s *SQLiteStore) DeleteIAMRole(name string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -639,6 +640,14 @@ func (s *SQLiteStore) DeleteIAMRole(name string) error {
 	}
 	defer tx.Rollback()
 
+	var inUse bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM users, json_each(users.roles) WHERE users.status != 'deleted' AND json_each.value = ?)
+		OR EXISTS (SELECT 1 FROM idp_group_mappings WHERE role = ?)`, name, name).Scan(&inUse); err != nil {
+		return err
+	}
+	if inUse {
+		return fmt.Errorf("%w: role %q is held by users or given by a group mapping", ErrIAMDeleteConflict, name)
+	}
 	res, err := tx.Exec(`DELETE FROM iam_roles WHERE name = ?`, name)
 	if err != nil {
 		return err

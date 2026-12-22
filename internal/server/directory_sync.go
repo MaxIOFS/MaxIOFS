@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/idp"
 	"github.com/sirupsen/logrus"
@@ -210,6 +211,7 @@ func (s *Server) provisionMembers(ctx context.Context, provider *idp.IdentityPro
 			failed++
 			continue
 		}
+		s.auditSystemUserChange(ctx, audit.EventTypeUserCreated, newUser, "directory sync")
 		imported++
 	}
 	return imported, failed, nil
@@ -240,6 +242,7 @@ func (s *Server) deactivateForDirectory(ctx context.Context, user *auth.User, wh
 	}
 	logrus.WithFields(logrus.Fields{"user": user.Username, "provider": user.AuthProvider, "why": why}).
 		Info("Directory sync: user deactivated")
+	s.auditSystemUserChange(ctx, audit.EventTypeUserUpdated, user, "directory sync: "+why)
 	return true
 }
 
@@ -257,5 +260,6 @@ func (s *Server) reactivateForDirectory(ctx context.Context, user *auth.User) bo
 	}
 	logrus.WithFields(logrus.Fields{"user": user.Username, "provider": user.AuthProvider}).
 		Info("Directory sync: user activated again")
+	s.auditSystemUserChange(ctx, audit.EventTypeUserUpdated, user, "directory sync")
 	return true
 }
