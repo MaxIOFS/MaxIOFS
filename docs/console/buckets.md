@@ -111,7 +111,7 @@ limited to a prefix, tags or object sizes.
 
 | Action | Effect |
 |--------|--------|
-| **Expiration** | Deletes objects a number of days after they were written, or on a date |
+| **Expiration** | Deletes objects a number of days after they were written, or on a date and from then on, until the rule is disabled. Delete markers left with no version behind them go the same way |
 | **Noncurrent version expiration** | Deletes versions that stopped being the latest some days ago, optionally keeping the newest N |
 | **Expired delete markers** | Removes delete markers left with no version behind them |
 | **Abort incomplete multipart uploads** | Frees the parts of uploads never finished |

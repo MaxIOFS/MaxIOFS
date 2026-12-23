@@ -730,10 +730,11 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	headers := postFormHeaders(form, form.field("Content-Type"))
-	// The form's acl is what a PUT's x-amz-acl is, to a bucket policy too.
-	if acl, ok := form.Value["acl"]; ok && len(acl) > 0 {
-		r = r.WithContext(bucket.WithConditionKeys(r.Context(), map[string]string{"s3:x-amz-acl": acl[0]}))
-	}
+	// To a bucket policy the form's acl is what a PUT's x-amz-acl is; the
+	// request's own x-amz-* headers set nothing on the object, and do not count.
+	facts := bucket.RequestFactsFrom(r.Context())
+	facts.Keys = bucket.RequestConditionKeys(http.Header{"Referer": r.Header["Referer"], "X-Amz-Acl": form.Value["acl"]}, nil)
+	r = r.WithContext(bucket.WithRequestFacts(r.Context(), facts))
 	if !h.mayWritePostForm(r, anonymous, bucketName, objectKey) {
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
 		return

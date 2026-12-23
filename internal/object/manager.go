@@ -368,6 +368,25 @@ func isWriteRollback(ctx context.Context) bool {
 	return v
 }
 
+type listedWriteKey struct{}
+
+type listedWrite struct{ sec, writtenAt int64 }
+
+// WithDeleteOfWrite limits a delete to the write given: it fails with
+// ErrPreconditionFailed when the key holds a later one.
+func WithDeleteOfWrite(ctx context.Context, lastModified time.Time, writtenAt int64) context.Context {
+	return context.WithValue(ctx, listedWriteKey{}, listedWrite{lastModified.Unix(), writtenAt})
+}
+
+// writtenSince is the error of a delete limited to a write earlier than held.
+func writtenSince(ctx context.Context, held *metadata.ObjectMetadata) error {
+	w, limited := ctx.Value(listedWriteKey{}).(listedWrite)
+	if limited && held != nil && CompareWrites(held.LastModified.Unix(), held.WrittenAt, w.sec, w.writtenAt) > 0 {
+		return ErrPreconditionFailed
+	}
+	return nil
+}
+
 type replicatedLastModifiedKey struct{}
 
 // WithReplicatedLastModified pins the next write's LastModified to the
@@ -1271,6 +1290,9 @@ func (om *objectManager) removeCurrentWithoutVersion(ctx context.Context, bucket
 func (om *objectManager) createDeleteMarker(ctx context.Context, bucket, key, versionID string) (string, error) {
 	defer om.lockKey(bucket, key)()
 	existingLatest, _ := om.metadataStore.GetObject(ctx, bucket, key)
+	if err := writtenSince(ctx, existingLatest); err != nil {
+		return "", err
+	}
 	wasVisible := existingLatest != nil && !isMetadataDeleteMarker(existingLatest)
 
 	// The marker's version ID: the one it is given, or a new one.
@@ -1360,6 +1382,9 @@ func (om *objectManager) deleteSpecificVersion(ctx context.Context, bucket, key,
 		return fmt.Errorf("failed to get version metadata: %w", err)
 	}
 
+	if err := writtenSince(ctx, target); err != nil {
+		return err
+	}
 	if err := versionDeleteRefused(ctx, target, bypassGovernance, bucket, key, versionID); err != nil {
 		return err
 	}
@@ -1525,6 +1550,9 @@ func (om *objectManager) deletePermanently(ctx context.Context, bucket, key stri
 		return fmt.Errorf("failed to get object metadata: %w", err)
 	}
 
+	if err := writtenSince(ctx, metaObj); err != nil {
+		return err
+	}
 	objMetadata := fromMetadataObject(metaObj)
 	objectSize = objMetadata.Size
 

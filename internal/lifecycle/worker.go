@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -199,6 +200,9 @@ func (w *Worker) processBucket(ctx context.Context, bkt bucket.Bucket) {
 		}
 
 		w.processLifecycleRule(ctx, bkt.TenantID, bkt.Name, rule)
+		if bucketInfo.Versioning != nil && rule.Expiration != nil && (rule.Expiration.Days != nil || rule.Expiration.Date != nil) {
+			w.processExpiredDeleteMarkers(ctx, bucketPathOf(bkt.TenantID, bkt.Name), rule)
+		}
 	}
 	w.processTransitions(ctx, bucketPathOf(bkt.TenantID, bkt.Name), bucketInfo.Lifecycle.Rules)
 }
@@ -348,25 +352,25 @@ func (w *Worker) noncurrentTarget(ctx context.Context, bucketPath string, rules 
 }
 
 // expires reports whether an expiration has come for a write made at written.
+// One on a date goes on after it, as in AWS: it takes every write from then on.
 func expires(e *bucket.LifecycleExpiration, written, now time.Time) bool {
 	switch {
 	case e.Days != nil:
 		return written.Before(now.AddDate(0, 0, -*e.Days))
 	case e.Date != nil:
-		return !now.Before(*e.Date) && written.Before(*e.Date)
+		return !now.Before(*e.Date)
 	}
 	return false
 }
 
 // transitionDue reports whether a transition has come for a write made at
-// written: its days have passed, or its date has come and the write was made
-// before it.
+// written: its days have passed, or its date has come.
 func transitionDue(t bucket.LifecycleTransition, written, now time.Time) bool {
 	switch {
 	case t.Days != nil:
 		return written.Before(now.AddDate(0, 0, -*t.Days))
 	case t.Date != nil:
-		return !now.Before(*t.Date) && written.Before(*t.Date)
+		return !now.Before(*t.Date)
 	}
 	return false
 }
@@ -445,7 +449,10 @@ func (w *Worker) processNoncurrentVersionExpiration(ctx context.Context, bucketP
 			}
 
 			// Lifecycle rules don't support bypass governance
-			_, err := w.objectManager.DeleteObject(ctx, bucketPath, key, false, version.VersionID)
+			_, err := w.objectManager.DeleteObject(object.WithDeleteOfWrite(ctx, version.LastModified, version.WrittenAt), bucketPath, key, false, version.VersionID)
+			if errors.Is(err, object.ErrPreconditionFailed) {
+				continue // the null version, written again since it was listed
+			}
 			if err != nil {
 				logrus.WithError(err).WithFields(logrus.Fields{
 					"key":       key,
@@ -547,6 +554,7 @@ func (w *Worker) matches(ctx context.Context, bucketPath string, f bucket.Lifecy
 
 // processExpiredDeleteMarkers removes expired delete markers
 // An expired delete marker is a delete marker that is the only remaining version of an object
+// A rule that expires objects by days or date removes those it has come for, as in AWS.
 func (w *Worker) processExpiredDeleteMarkers(ctx context.Context, bucketPath string, rule bucket.LifecycleRule) {
 	logrus.WithFields(logrus.Fields{
 		"bucket": bucketPath,
@@ -560,13 +568,16 @@ func (w *Worker) processExpiredDeleteMarkers(ctx context.Context, bucketPath str
 	}
 
 	deletedCount := 0
+	now := w.now().UTC()
+	markersOnly := rule.Expiration.Days == nil && rule.Expiration.Date == nil
 
 	// For each key, check if it only has a delete marker
 	for key, versions := range versionsByKey {
 		if ctx.Err() != nil {
 			return
 		}
-		if len(versions) == 1 && isLifecycleDeleteMarker(versions[0]) && versions[0].IsLatest {
+		if len(versions) == 1 && isLifecycleDeleteMarker(versions[0]) && versions[0].IsLatest &&
+			(markersOnly || expires(rule.Expiration, versions[0].LastModified, now) && w.matches(ctx, bucketPath, rule.Filter, versions[0])) {
 			// Delete this expired delete marker
 			// Use the versionID to delete it permanently
 			_, err := w.objectManager.DeleteObject(ctx, bucketPath, key, false, versions[0].VersionID)
@@ -629,25 +640,18 @@ func isLifecycleDeleteMarker(version *metadata.ObjectVersion) bool {
 }
 
 // processObjectExpiration deletes the objects the rule's filter takes written
-// longer ago than its days, or, once its date has come, written before it.
+// longer ago than its days, or every one once its date has come.
 // On versioned buckets, DeleteObject without a versionId creates a delete
 // marker (correct S3 behavior).
 func (w *Worker) processObjectExpiration(ctx context.Context, bucketPath string, rule bucket.LifecycleRule) {
 	now := w.now().UTC()
-	var cutoff time.Time
-	if rule.Expiration.Days != nil {
-		cutoff = now.AddDate(0, 0, -*rule.Expiration.Days)
-	} else {
-		cutoff = rule.Expiration.Date.UTC()
-		if now.Before(cutoff) {
-			return
-		}
+	if rule.Expiration.Date != nil && now.Before(*rule.Expiration.Date) {
+		return
 	}
 
 	logrus.WithFields(logrus.Fields{
 		"bucket": bucketPath,
 		"rule":   rule.ID,
-		"cutoff": cutoff,
 	}).Debug("Processing object expiration")
 
 	prefix := rule.Filter.Prefix
@@ -666,8 +670,12 @@ func (w *Worker) processObjectExpiration(ctx context.Context, bucketPath string,
 		}
 
 		for _, obj := range result.Objects {
-			if obj.LastModified.UTC().Before(cutoff) && w.matches(ctx, bucketPath, rule.Filter, versionOf(&obj)) {
-				if _, err := w.objectManager.DeleteObject(ctx, bucketPath, obj.Key, false); err != nil {
+			if expires(rule.Expiration, obj.LastModified, now) && w.matches(ctx, bucketPath, rule.Filter, versionOf(&obj)) {
+				_, err := w.objectManager.DeleteObject(object.WithDeleteOfWrite(ctx, obj.LastModified, obj.WrittenAt), bucketPath, obj.Key, false)
+				if errors.Is(err, object.ErrPreconditionFailed) {
+					continue // written again since it was listed
+				}
+				if err != nil {
 					logrus.WithError(err).WithFields(logrus.Fields{
 						"bucket": bucketPath,
 						"key":    obj.Key,

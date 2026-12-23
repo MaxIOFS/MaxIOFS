@@ -69,8 +69,8 @@ func TestProcessObjectExpiration_DeletesExpiredByDays(t *testing.T) {
 func TestProcessObjectExpiration_DeletesByDate(t *testing.T) {
 	cutoffDate := time.Now().UTC().AddDate(0, 0, -1) // yesterday
 
-	old := time.Now().UTC().AddDate(0, 0, -10) // 10 days ago — before cutoff
-	fresh := time.Now().UTC().AddDate(0, 0, 1) // tomorrow — after cutoff
+	old := time.Now().UTC().AddDate(0, 0, -10) // before the date
+	fresh := time.Now().UTC()                  // after the date
 
 	objMgr := &mockObjectMgr{
 		listResult: &object.ListObjectsResult{
@@ -96,7 +96,7 @@ func TestProcessObjectExpiration_DeletesByDate(t *testing.T) {
 
 	worker.processObjectExpiration(ctx, "test-bucket", rule)
 
-	assert.Equal(t, 1, objMgr.deleteCount, "Only the object before the cutoff date should be deleted")
+	assert.Equal(t, 2, objMgr.deleteCount, "once its date has come, a rule takes every object")
 }
 
 // TestProcessObjectExpiration_PrefixFilter ensures the rule prefix is applied.

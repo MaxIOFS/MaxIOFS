@@ -991,6 +991,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// Start disk space alert monitor (checks every 5 minutes)
 	s.startDiskAlertMonitor(ctx)
+	s.startPermissionExpiry(ctx)
 	logrus.Info("Disk alert monitor started")
 
 	// Start data integrity scrubber (runs every 24 hours)

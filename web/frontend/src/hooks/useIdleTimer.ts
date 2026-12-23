@@ -2,6 +2,13 @@ import { useEffect, useRef, useCallback } from 'react';
 
 const LAST_ACTIVITY_KEY = 'last_activity';
 
+// The last activity a browser that refuses storage could not keep.
+let unsavedActivity = 0;
+
+function saveActivity(at: number): void {
+  try { localStorage.setItem(LAST_ACTIVITY_KEY, String(at)); } catch { unsavedActivity = at; }
+}
+
 interface UseIdleTimerOptions {
   timeout: number; // Timeout in milliseconds
   onIdle: () => void; // Callback when user becomes idle
@@ -44,13 +51,13 @@ export function useIdleTimer({
     const now = Date.now();
     if (now - lastPersistRef.current >= 1000) {
       lastPersistRef.current = now;
-      try { localStorage.setItem(LAST_ACTIVITY_KEY, String(now)); } catch { /* storage unavailable */ }
+      saveActivity(now);
     }
 
     const check = () => {
       // An upload in progress counts as activity, every minute, for this tab and the others.
       if (isBlockedRef.current?.()) {
-        try { localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now())); } catch { /* storage unavailable */ }
+        saveActivity(Date.now());
         timeoutId.current = setTimeout(check, Math.min(timeout, 60_000));
         return;
       }
@@ -92,13 +99,14 @@ export function useIdleTimer({
 /** Returns the timestamp of the last recorded user activity (ms since epoch), or 0 if unknown. */
 export function getLastActivityTimestamp(): number {
   try {
-    return parseInt(localStorage.getItem(LAST_ACTIVITY_KEY) ?? '0', 10) || 0;
+    return Math.max(parseInt(localStorage.getItem(LAST_ACTIVITY_KEY) ?? '0', 10) || 0, unsavedActivity);
   } catch {
-    return 0;
+    return unsavedActivity;
   }
 }
 
 /** Clears the stored last-activity timestamp (call on logout). */
 export function clearLastActivityTimestamp(): void {
+  unsavedActivity = 0;
   try { localStorage.removeItem(LAST_ACTIVITY_KEY); } catch { /* ignore */ }
 }

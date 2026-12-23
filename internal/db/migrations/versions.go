@@ -73,25 +73,48 @@ func migration25_v1130_AccessKeyUpdatedAt() Migration {
 }
 
 // migration26_v1130_GroupBucketPermissions gives back its group to a
-// permission on a bucket the cluster sync stored without it: the group that
-// has the bucket's policy and no permission, when there is only one of each.
+// permission on a bucket the cluster sync stored without it: a group with the
+// bucket's policy of that level and no permission, the one whose policy was
+// written closest to it, as a grant writes both.
 func migration26_v1130_GroupBucketPermissions() Migration {
-	const lost = `user_id IS NULL AND tenant_id IS NULL AND group_id IS NULL`
-	const candidates = `FROM iam_inline_policies p JOIN groups g ON g.id = p.target_id
-		WHERE p.target_type = 'group' AND p.name = 'bucket-' || bucket_permissions.bucket_name
-		  AND COALESCE(g.tenant_id, '') = bucket_permissions.bucket_tenant_id
-		  AND NOT EXISTS (SELECT 1 FROM bucket_permissions held WHERE held.group_id = g.id
-			AND held.bucket_name = bucket_permissions.bucket_name AND held.bucket_tenant_id = bucket_permissions.bucket_tenant_id)`
 	return Migration{
 		Version:     26,
 		Description: "v1.13.0 - Restore the group of bucket permissions",
 		Up: func(tx *sql.Tx) error {
-			_, err := tx.Exec(`
-				UPDATE bucket_permissions SET group_id = (SELECT g.id ` + candidates + `)
-				WHERE ` + lost + ` AND (SELECT COUNT(*) ` + candidates + `) = 1
-				  AND id IN (SELECT MIN(id) FROM bucket_permissions WHERE ` + lost + `
-					GROUP BY bucket_name, bucket_tenant_id HAVING COUNT(*) = 1)`)
-			return err
+			rows, err := tx.Query(`
+				SELECT lost.id, lost.bucket_name, g.id
+				FROM bucket_permissions lost
+				JOIN iam_inline_policies p ON p.target_type = 'group' AND p.name = 'bucket-' || lost.bucket_name
+				JOIN groups g ON g.id = p.target_id AND COALESCE(g.tenant_id, '') = lost.bucket_tenant_id
+				WHERE lost.user_id IS NULL AND lost.tenant_id IS NULL AND lost.group_id IS NULL
+				  AND (lost.permission_level <> 'read') = (p.document LIKE '%"s3:PutObject"%')
+				  AND (lost.permission_level = 'admin') = (p.document LIKE '%"s3:DeleteBucket"%')
+				  AND NOT EXISTS (SELECT 1 FROM bucket_permissions held WHERE held.group_id = g.id
+					AND held.bucket_name = lost.bucket_name AND held.bucket_tenant_id = lost.bucket_tenant_id)
+				ORDER BY ABS(p.updated_at - lost.granted_at), lost.id, g.id`)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			groupOf, given := map[string]string{}, map[string]bool{}
+			for rows.Next() {
+				var permission, bucket, group string
+				if err := rows.Scan(&permission, &bucket, &group); err != nil {
+					return err
+				}
+				if groupOf[permission] == "" && !given[bucket+"/"+group] {
+					groupOf[permission], given[bucket+"/"+group] = group, true
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for permission, group := range groupOf {
+				if _, err := tx.Exec(`UPDATE bucket_permissions SET group_id = ? WHERE id = ?`, group, permission); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}
 }

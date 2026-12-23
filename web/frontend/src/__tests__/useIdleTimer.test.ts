@@ -77,6 +77,23 @@ describe('useIdleTimer', () => {
     expect(onIdle).toHaveBeenCalledTimes(1);
   });
 
+  it.each([['setItem'], ['getItem', 'setItem']] as const)('counts the activity of a browser whose storage refuses %s %s', (...refused) => {
+    const spies = refused.map((method) => vi.spyOn(localStorage, method).mockImplementation(() => { throw new Error('denied'); }));
+    const onIdle = vi.fn();
+    renderHook(() => useIdleTimer({ timeout: 15 * 60_000, onIdle, events: ['click'] }));
+
+    act(() => { vi.advanceTimersByTime(14 * 60_000); });
+    expect(onIdle).not.toHaveBeenCalled();
+    act(() => {
+      window.dispatchEvent(new Event('click'));
+      vi.advanceTimersByTime(14 * 60_000);
+    });
+    expect(onIdle).not.toHaveBeenCalled();
+    act(() => { vi.advanceTimersByTime(60_000); });
+    expect(onIdle).toHaveBeenCalledTimes(1);
+    spies.forEach((spy) => spy.mockRestore());
+  });
+
   it('keeps the other tabs active during an upload', () => {
     const onIdle = vi.fn();
     renderHook(() => useIdleTimer({ timeout: 15 * 60_000, onIdle, events: ['click'], isBlocked: () => true }));

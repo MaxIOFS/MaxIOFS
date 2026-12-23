@@ -614,3 +614,23 @@ func TestAFormsACLIsTheBucketPolicysACLKey(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, post(map[string]string{"key": "b.txt", "acl": "private"}))
 	assert.Equal(t, http.StatusNoContent, post(map[string]string{"key": "c.txt"}), "no acl")
 }
+
+// What a form upload sends as headers sets nothing on the object, so a policy
+// that asks for an acl or a grant is not met by them.
+func TestAHeaderDoesNotMeetThePolicyOfAForm(t *testing.T) {
+	env := setupPresignedPostEnv(t)
+	defer env.cleanup()
+	require.Equal(t, http.StatusOK, env.sendSigned("PUT", "/forms", nil, map[string]string{"x-amz-object-ownership": "ObjectWriter"}).Code)
+	require.Equal(t, http.StatusNoContent, env.sendSigned("DELETE", "/forms?publicAccessBlock", nil, nil).Code)
+	for _, header := range []string{"x-amz-acl", "x-amz-grant-read"} {
+		policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:PutObject",` +
+			`"Resource":"arn:aws:s3:::forms/*","Condition":{"StringEquals":{"s3:` + header + `":"private"}}}]}`
+		require.Equal(t, http.StatusNoContent, env.sendSigned("PUT", "/forms?policy", []byte(policy), nil).Code)
+		req := anonymousForm(t, "forms", map[string]string{"key": "a.txt"}, "data")
+		req.Header.Set(header, "private")
+		req = req.WithContext(bucket.WithRequestFacts(req.Context(), bucket.RequestFacts{Keys: bucket.RequestConditionKeys(req.Header, nil)}))
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code, header)
+	}
+}
