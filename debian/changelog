@@ -1,3 +1,16 @@
+maxiofs (1:1.13.0) stable; urgency=high
+
+  * Release v1.13.0 — S3 closer to AWS, changes that stay in a cluster, a
+    console session its scripts cannot read, security fixes.
+  * Before upgrading: check the lifecycle rules whose date has passed, which go
+    on deleting; a bucket created through the S3 API blocks public access;
+    expired bucket permissions are removed.
+  * An access key can be deactivated and activated again.
+  * Bucket policies take more condition keys and wildcard resources.
+  * Realtime replication and notifications cover every write and delete.
+
+ -- Aluisco Ricardo <aluisco@maxiofs.com>  Mon, 28 Dec 2026 12:00:00 -0300
+
 maxiofs (1:1.12.0) stable; urgency=high
 
   * Release v1.12.0 — S3 closer to AWS, a faster S3 request, a fuller audit

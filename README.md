@@ -5,7 +5,7 @@
 **Self-hosted S3-compatible object storage — single binary, batteries included**
 
 [![Build](https://github.com/MaxioFS/MaxioFS/actions/workflows/main.yml/badge.svg)](https://github.com/MaxioFS/MaxioFS/actions/workflows/main.yml)
-[![Version](https://img.shields.io/badge/version-1.12.0-blue)](https://github.com/MaxioFS/MaxioFS/releases/tag/v1.12.0)
+[![Version](https://img.shields.io/badge/version-1.13.0-blue)](https://github.com/MaxioFS/MaxioFS/releases/tag/v1.13.0)
 [![Docker Pulls](https://img.shields.io/docker/pulls/maxiofs/maxiofs?logo=docker&logoColor=white)](https://hub.docker.com/r/maxiofs/maxiofs)
 [![Downloads](https://img.shields.io/github/downloads/MaxIOFS/MaxIOFS/total)](https://github.com/MaxIOFS/MaxIOFS/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -301,7 +301,7 @@ make docker-monitoring  # + Prometheus & Grafana
 
 ```bash
 # Linux x86-64; the other platforms are in the releases page
-curl -L https://github.com/MaxIOFS/MaxIOFS/releases/download/v1.12.0/maxiofs-linux-amd64-v1.12.0 -o maxiofs
+curl -L https://github.com/MaxIOFS/MaxIOFS/releases/download/v1.13.0/maxiofs-linux-amd64-v1.13.0 -o maxiofs
 chmod +x maxiofs
 ./maxiofs --data-dir ./data
 ```
@@ -329,13 +329,13 @@ aws --profile maxiofs --endpoint-url http://localhost:8080 s3 ls s3://my-bucket/
 
 **Debian / Ubuntu**
 ```bash
-sudo dpkg -i maxiofs_v1.12.0_amd64.deb
+sudo dpkg -i maxiofs_v1.13.0_amd64.deb
 sudo systemctl enable --now maxiofs
 ```
 
 **RHEL / Rocky / Alma / Fedora**
 ```bash
-sudo rpm -i maxiofs-1.12.0-1.x86_64.rpm
+sudo rpm -i maxiofs-1.13.0-1.x86_64.rpm
 sudo systemctl enable --now maxiofs
 ```
 
@@ -385,7 +385,7 @@ Reads are bound by CPU, not the disk: a physical server or faster cores raise th
 ## Testing
 
 ```bash
-go test ./...                          # 5,400+ backend tests (600 files)
+go test ./...                          # 5,400+ backend tests (620+ files)
 cd web/frontend && npm run test        # 188 frontend tests
 ```
 
@@ -405,11 +405,11 @@ cd web/frontend && npm run test        # 188 frontend tests
 
 ## Release History
 
-**v1.12.0** *(stable, 2026-12-11)*: S3 requests take half the CPU; presigned
-URLs work for any request; webhooks set in the console are sent; ACLs, public
-reads and Object Ownership as in AWS; bucket, IAM and cluster changes are
-audited. Read the changelog's *Before upgrading*: Microsoft identity providers
-and `public-read` buckets may need a change first.
+**v1.13.0** *(stable, 2026-12-28)*: bucket permissions with a date expire;
+changes made in a cluster are no longer undone by another node; the console's
+session is out of reach of scripts; access keys can be deactivated; bucket
+policies, lifecycle and multipart uploads closer to AWS. Read the changelog's
+*Before upgrading*: a lifecycle rule whose date has passed goes on deleting.
 
 Every release, and what to do before upgrading, is in the
 [changelog](CHANGELOG.md).

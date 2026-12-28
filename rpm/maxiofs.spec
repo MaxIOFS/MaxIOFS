@@ -8,7 +8,7 @@
 # Do NOT hardcode version here - it will be overridden during build
 
 %define name maxiofs
-%{!?version: %define version 1.12.0}
+%{!?version: %define version 1.13.0}
 %{!?release: %define release 1}
 %define debug_package %{nil}
 
@@ -200,6 +200,16 @@ fi
 %{_docdir}/%{name}/
 
 %changelog
+* Mon Dec 28 2026 Aluisco Ricardo <aluisco@maxiofs.com> - 1.13.0-1
+- Release v1.13.0 — S3 closer to AWS, changes that stay in a cluster, a console
+  session its scripts cannot read, security fixes
+- Before upgrading: check the lifecycle rules whose date has passed, which go on
+  deleting; a bucket created through the S3 API blocks public access; expired
+  bucket permissions are removed
+- An access key can be deactivated and activated again
+- Bucket policies take more condition keys and wildcard resources
+- Realtime replication and notifications cover every write and delete
+
 * Fri Dec 11 2026 Aluisco Ricardo <aluisco@maxiofs.com> - 1.12.0-1
 - Release v1.12.0 — S3 closer to AWS, a faster S3 request, a fuller audit log,
   security fixes

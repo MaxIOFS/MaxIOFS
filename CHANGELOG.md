@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-28
+
+### Before upgrading
+- A lifecycle rule on a `Date` that has passed goes on after it, as in AWS: it expires or moves what is written later too, until it is disabled. Disable the ones that were meant for once.
+- A bucket created through the S3 API blocks all public access, as in AWS: turn Block Public Access off on it before giving it a public policy or ACL. Existing buckets keep their setting.
+- Bucket permissions past their expiration date are removed at the first start: they still gave access. Grant again those that are needed.
+- In a cluster, until the last node is upgraded, a console session is renewed only by nodes of the version that opened it: whoever uses the console meanwhile may be asked to sign in again. S3 clients notice nothing.
+- Behind a proxy or a WAF, list its addresses in `trusted_proxies`, or the audit log records the proxy instead of the user: see [the guide](https://docs.maxiofs.com/deployment/reverse-proxy/#tell-maxiofs-who-the-proxy-is).
+
 ### Added
 - An access key can be deactivated and activated again, in the console or with IAM `UpdateAccessKey`, and IAM `GetAccessKeyLastUsed` tells when it was last used. In a cluster the latest change reaches every node; an inactive key still counts in its tenant's quota.
 - Bucket policies take the condition keys `s3:x-amz-acl`, `s3:x-amz-grant-*`, `s3:RequestObjectTag/<key>`, `s3:prefix` and `aws:Referer`, operators ending in `IfExists`, and a tenant as an account principal (`arn:aws:iam::<tenant name>:root`), as AWS documents them.
@@ -18,11 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The console no longer keeps its tokens in `localStorage` or in cookies its scripts can read: the access token lives in memory and the refresh token in an `HttpOnly` cookie, so a script injected in the page cannot take the session away. The idle timeout now ends the session on the server too, and activity in any tab of the console, or an upload in progress, keeps it. API clients keep getting the refresh token in the body.
 - A request without credentials no longer deletes an object because the object's own ACL grants WRITE to everyone, not even with Block Public Access on: only the bucket's policy and ACL decide it, as in AWS.
 - In a cluster a change to a tenant, group, setting, logging target, identity provider, group mapping, role or policy is no longer undone by another node's older copy when made within the same second as the last one, or on a node whose clock is behind; a suspended tenant or a reduced permission could come back.
-- A permission on a bucket ends on its expiration date, within a minute. It was shown as expiring and never did: on upgrade the ones already past their date are removed.
+- A permission on a bucket ends on its expiration date, within a minute. It was shown as expiring and never did.
 - In a cluster, taking a tenant's access to a bucket away reaches every node; another node could give it back.
 - The versioning of a bucket with Object Lock can no longer be suspended while the bucket's configuration cannot be read.
 - In the IAM API a user of another tenant answers `NoSuchEntity`, as in AWS, instead of `AccessDenied`, which told that the name exists.
-- A bucket created through the S3 API blocks all public access, as in AWS, and a public ACL on creation is refused with `InvalidBucketAclWithBlockPublicAccessError`. Existing buckets keep their setting.
+- A public ACL on the creation of a bucket through the S3 API is refused with `InvalidBucketAclWithBlockPublicAccessError`, as in AWS.
 
 ### Fixed
 - A request relayed to another node of a cluster, such as an `UploadPart` of an upload started there, returns each header once; browsers refused the doubled `Access-Control-Allow-Origin` (#24).
@@ -47,7 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A form upload's policy is read as in AWS: `expiration` and `conditions` only as written, a malformed policy or condition answered `400 InvalidPolicyDocument`, a form without its signature `400 InvalidArgument`, and field names in any case.
 - `GetBucketTagging` of a bucket without tags answers `404 NoSuchTagSet`, as in AWS, instead of an empty tag set.
 - An object written again while a lifecycle pass runs is kept: the pass could delete the new write.
-- A lifecycle rule on a `Date` goes on after it, as in AWS: it expires or moves what is written later too, until it is disabled. Check the rules whose date has passed before upgrading.
 - A lifecycle expiration by `Days` or `Date` also removes the delete markers left with no version behind them, as in AWS.
 - A lifecycle `Date` that is not midnight GMT is refused with `InvalidArgument`, as in AWS.
 - `ListObjectsV2` answers an empty `continuation-token` with an empty `ContinuationToken`, as in AWS.

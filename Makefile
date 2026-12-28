@@ -35,7 +35,7 @@ endif
 # Build variables
 BINARY_NAME=maxiofs$(BINARY_EXT)
 # Default version - update this when releasing new versions
-DEFAULT_VERSION=v1.12.0
+DEFAULT_VERSION=v1.13.0
 # Try to get VERSION from environment, fallback to DEFAULT_VERSION
 ifeq ($(DETECTED_OS),Windows)
 	VERSION?=$(if $(VERSION_ENV),$(VERSION_ENV),$(DEFAULT_VERSION))
@@ -381,7 +381,7 @@ deps:
 # Update Go dependencies; libc goes back to the version sqlite's go.mod asks for
 .PHONY: deps-update
 deps-update:
-	$(GOGET) -u ./...
+	$(GOGET) -t -u ./...
 	$(MAKE) deps-pin-libc
 
 SQLITE_VERSION=$(shell $(GOCMD) list -m -f "{{.Version}}" modernc.org/sqlite)

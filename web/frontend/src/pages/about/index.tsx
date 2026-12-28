@@ -328,85 +328,82 @@ export default function AboutPage() {
 
             <div className="border-l-4 border-blue-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Faster S3 Requests
+                Permissions That Expire
               </h3>
               <p className="text-sm text-muted-foreground">
-                An S3 request takes half the CPU it took: one node serves twice the GETs of small objects
-                and almost three times the HEADs.
+                A bucket permission with an expiration date ends on it, within a minute. It was shown as expiring and
+                still gave access.
               </p>
             </div>
 
             <div className="border-l-4 border-purple-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Presigned URLs
+                Console Sessions
               </h3>
               <p className="text-sm text-muted-foreground">
-                A presigned URL works for any request, the parts of a multipart upload too, and for a bucket
-                named in the host. Those made in the console open.
+                The console keeps its access token in memory and the refresh token in a cookie its scripts cannot
+                read. Fifteen minutes without activity in any of its tabs end the session on the server too.
               </p>
             </div>
 
             <div className="border-l-4 border-emerald-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                ACLs and Object Ownership
+                Access Keys
               </h3>
               <p className="text-sm text-muted-foreground">
-                A bucket created from now on has its ACLs off, as in AWS:{' '}
-                <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">BucketOwnerEnforced</code>. Object Ownership turns them on, when the
-                bucket is created or in its settings. A <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">public-read</code>{' '}
-                bucket lists its objects to everyone and no longer opens them: that takes a bucket policy or the
-                object's own ACL.
+                An access key can be deactivated and activated again, here or with the IAM API, and shows when it was
+                last used.
               </p>
             </div>
 
             <div className="border-l-4 border-amber-500 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Webhooks
+                Cluster
               </h3>
               <p className="text-sm text-muted-foreground">
-                The notifications set in a bucket's settings are sent, and the S3 API reads and sets the same
-                ones. A webhook that fails is tried three times.
+                A change to a tenant, group, setting, role or policy is no longer undone by another node's older copy,
+                and access taken away stays away on every node.
               </p>
             </div>
 
             <div className="border-l-4 border-red-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Object Lock on Existing Buckets
+                Lifecycle
               </h3>
               <p className="text-sm text-muted-foreground">
-                The S3 API turns Object Lock on for a bucket that exists, as in AWS, when its versioning is
-                enabled.
+                A rule on a date goes on after it, as in AWS, until it is disabled: check those whose date has passed.
+                Delete markers left alone are removed, and an object written again during a pass is kept.
               </p>
             </div>
 
             <div className="border-l-4 border-blue-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Audit Logs
+                Bucket Policies
               </h3>
               <p className="text-sm text-muted-foreground">
-                Changes to bucket settings, IAM roles, policies and permissions, groups, identity providers, the
-                cluster and log targets are recorded, with the address they came from. The page filters by every
-                event.
+                Policies take more of AWS's condition keys, <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">s3:x-amz-acl</code>,{' '}
+                <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">s3:prefix</code> and <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">aws:Referer</code> among them, and wildcard
+                resources. A signed user gets what a bucket grants everyone.
               </p>
             </div>
 
             <div className="border-l-4 border-purple-600 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Cluster
+                Replication and Notifications
               </h3>
               <p className="text-sm text-muted-foreground">
-                Multipart uploads work behind a load balancer. Every node adds nodes and renews its certificate,
-                and what is deleted through IAM is deleted on every node.
+                Realtime replication and bucket notifications cover every write and delete: multipart uploads, copies,
+                form uploads, batch deletes and what the console does.
               </p>
             </div>
 
             <div className="border-l-4 border-amber-500 pl-4">
               <h3 className="text-sm font-semibold text-foreground mb-1">
-                Sign-In
+                Audit Logs
               </h3>
               <p className="text-sm text-muted-foreground">
-                A Microsoft identity provider names its tenant, and only that tenant's users sign in. Console
-                sessions are signed with a key of this installation's own. Built with Go 1.27.5.
+                The page shows what just happened when it is opened and while it is. Behind a proxy or a WAF, list its
+                addresses in <code className="font-mono text-xs bg-gray-100 dark:bg-gray-700 px-1 rounded">trusted_proxies</code> to record who made each change.
               </p>
             </div>
 
