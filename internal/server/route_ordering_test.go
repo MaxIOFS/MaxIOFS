@@ -300,3 +300,22 @@ func TestRouteOrdering_WithoutCluster(t *testing.T) {
 	assert.NotEqual(t, http.StatusNotFound, resp2.StatusCode,
 		"S3 bucket endpoint should be registered when cluster is disabled")
 }
+
+// A console API path that does not exist, or a method it does not take, answers
+// a JSON 404, not the console's page; the page's own paths still answer it.
+func TestAnUnknownConsoleAPIPathIsNotFound(t *testing.T) {
+	s := newClusterTestNode(t)
+	for _, tt := range []struct{ method, path string }{
+		{"GET", "/api/v1/no-such-thing"},
+		{"DELETE", "/api/v1/buckets/b/permissions/no/such"},
+		{"PATCH", "/api/v1/buckets"},
+	} {
+		w := consoleRequest(t, s, "admin", tt.method, tt.path, "")
+		assert.Equal(t, http.StatusNotFound, w.Code, tt.path)
+		assert.Contains(t, w.Header().Get("Content-Type"), "application/json", tt.path)
+	}
+	assert.Equal(t, http.StatusOK, consoleRequest(t, s, "admin", "GET", "/api/v1/buckets", "").Code)
+	w := consoleRequest(t, s, "admin", "GET", "/buckets", "")
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
+}

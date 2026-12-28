@@ -189,6 +189,9 @@ func (h *Handler) CreateMultipartUpload(w http.ResponseWriter, r *http.Request) 
 	if !h.requireACLHeaderAllowed(w, r, bucketName, objectKey) {
 		return
 	}
+	if !h.requireTaggingAction(w, r, bucketName, objectKey) {
+		return
+	}
 	if _, err := parseS3TaggingHeader(r.Header.Get("x-amz-tagging")); err != nil {
 		h.writeError(w, "InvalidTag", err.Error(), objectKey, r)
 		return

@@ -76,6 +76,13 @@ MaxIOFS checks the policy's expiration and every condition, and refuses a
 file outside the size range. As in S3, the file is the last field read: the
 fields after it, such as a submit button, are ignored.
 
+The `tagging` field tags the object. Its value is the XML of
+`PutObjectTagging`, and the policy must have a condition for it:
+
+```xml
+<Tagging><TagSet><Tag><Key>team</Key><Value>red</Value></Tag></TagSet></Tagging>
+```
+
 A form without a policy or signature is anonymous, as in S3. It is taken
 where an upload without credentials is: a bucket policy that allows
 `s3:PutObject` to everyone, or a bucket ACL that grants WRITE to everyone,

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/mux"
@@ -362,7 +364,8 @@ func (h *Handler) GetBucketTagging(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	for key, value := range bucketData.Tags {
+	for _, key := range slices.Sorted(maps.Keys(bucketData.Tags)) {
+		value := bucketData.Tags[key]
 		response.TagSet.Tags = append(response.TagSet.Tags, Tag{Key: key, Value: value})
 	}
 

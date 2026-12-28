@@ -141,7 +141,11 @@ takes the same headers, validated when the upload is created and applied when it
 completes; without them the completed object gets the bucket default retention.
 CopyObject applies them to the copy. As in AWS S3, a mode or retain-until date
 needs `s3:PutObjectRetention` and a legal hold `s3:PutObjectLegalHold`, besides
-`s3:PutObject`; without them the request answers `403 AccessDenied`.
+`s3:PutObject`; without them the request answers `403 AccessDenied`. The same
+goes for `x-amz-tagging`, which needs `s3:PutObjectTagging` on PutObject,
+`CreateMultipartUpload` and a CopyObject that replaces the tags. The *write*
+permission on a bucket includes it; the `ObjectWrite` policy does not, and
+`ObjectManageTags` adds it.
 
 ### ACL Operations
 

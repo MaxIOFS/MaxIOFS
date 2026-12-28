@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -4024,7 +4025,8 @@ func (s *Server) handleGetBucketTagging(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if len(bucketInfo.Tags) > 0 {
-		for key, value := range bucketInfo.Tags {
+		for _, key := range slices.Sorted(maps.Keys(bucketInfo.Tags)) {
+			value := bucketInfo.Tags[key]
 			response.TagSet.Tags = append(response.TagSet.Tags, Tag{
 				Key:   key,
 				Value: value,

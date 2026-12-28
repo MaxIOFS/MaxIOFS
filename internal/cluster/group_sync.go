@@ -32,6 +32,7 @@ type GroupData struct {
 // GroupSyncManager handles automatic group synchronization between cluster nodes.
 type GroupSyncManager struct {
 	bgwork.Worker
+	Before         func(context.Context) // sends what these rows refer to
 	db             *sql.DB
 	clusterManager *Manager
 	proxyClient    *ProxyClient
@@ -312,7 +313,12 @@ func (m *GroupSyncManager) syncDeletions(ctx context.Context, targetNodes []*Nod
 
 // TriggerSync runs a full group sync immediately in a goroutine.
 func (m *GroupSyncManager) TriggerSync(ctx context.Context) {
-	runDetached(&m.Worker, ctx, m.syncAllGroups)
+	runDetached(&m.Worker, ctx, m.SyncNow)
+}
+
+// SyncNow sends the changed rows to every healthy node, after those they refer to.
+func (m *GroupSyncManager) SyncNow(ctx context.Context) {
+	syncAfter(ctx, m.Before, m.syncAllGroups)
 }
 
 // SyncToNode immediately pushes all local groups to the given node.
@@ -321,11 +327,6 @@ func (m *GroupSyncManager) SyncToNode(ctx context.Context, node *Node) {
 	if !m.clusterManager.IsClusterEnabled() {
 		return
 	}
-
-	pc := NewDynamicProxyClient(m.clusterManager.GetTLSConfig)
-	savedClient := m.proxyClient
-	m.proxyClient = pc
-	defer func() { m.proxyClient = savedClient }()
 
 	localNodeID, err := m.clusterManager.GetLocalNodeID(ctx)
 	if err != nil {

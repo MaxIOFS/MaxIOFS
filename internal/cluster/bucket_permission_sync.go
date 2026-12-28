@@ -33,6 +33,7 @@ type BucketPermissionData struct {
 // BucketPermissionSyncManager handles automatic bucket permission synchronization between cluster nodes
 type BucketPermissionSyncManager struct {
 	bgwork.Worker
+	Before         func(context.Context) // sends what these rows refer to
 	db             *sql.DB
 	clusterManager *Manager
 	proxyClient    *ProxyClient
@@ -373,5 +374,10 @@ func (m *BucketPermissionSyncManager) syncDeletions(ctx context.Context, targetN
 // TriggerSync immediately runs a full bucket permission sync to all healthy nodes without
 // waiting for the periodic ticker. Safe to call concurrently; runs in a goroutine.
 func (m *BucketPermissionSyncManager) TriggerSync(ctx context.Context) {
-	runDetached(&m.Worker, ctx, m.syncAllBucketPermissions)
+	runDetached(&m.Worker, ctx, m.SyncNow)
+}
+
+// SyncNow sends the changed rows to every healthy node, after those they refer to.
+func (m *BucketPermissionSyncManager) SyncNow(ctx context.Context) {
+	syncAfter(ctx, m.Before, m.syncAllBucketPermissions)
 }

@@ -48,6 +48,7 @@ type UserData struct {
 // UserSyncManager handles automatic user synchronization between cluster nodes
 type UserSyncManager struct {
 	bgwork.Worker
+	Before         func(context.Context) // sends what these rows refer to
 	db             *sql.DB
 	clusterManager *Manager
 	proxyClient    *ProxyClient
@@ -387,7 +388,12 @@ func (m *UserSyncManager) syncDeletions(ctx context.Context, targetNodes []*Node
 // TriggerSync immediately runs a full user sync to all healthy nodes without
 // waiting for the periodic ticker. Safe to call concurrently; runs in a goroutine.
 func (m *UserSyncManager) TriggerSync(ctx context.Context) {
-	runDetached(&m.Worker, ctx, m.syncAllUsers)
+	runDetached(&m.Worker, ctx, m.SyncNow)
+}
+
+// SyncNow sends the changed rows to every healthy node, after those they refer to.
+func (m *UserSyncManager) SyncNow(ctx context.Context) {
+	syncAfter(ctx, m.Before, m.syncAllUsers)
 }
 
 // SyncToNode immediately pushes all local users to the given node.
@@ -396,12 +402,6 @@ func (m *UserSyncManager) SyncToNode(ctx context.Context, node *Node) {
 	if !m.clusterManager.IsClusterEnabled() {
 		return
 	}
-
-	// Always use a fresh proxy client here to pick up the latest TLS config.
-	pc := NewDynamicProxyClient(m.clusterManager.GetTLSConfig)
-	savedClient := m.proxyClient
-	m.proxyClient = pc
-	defer func() { m.proxyClient = savedClient }()
 
 	localNodeID, err := m.clusterManager.GetLocalNodeID(ctx)
 	if err != nil {

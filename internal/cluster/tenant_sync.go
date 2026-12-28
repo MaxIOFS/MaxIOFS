@@ -372,7 +372,12 @@ func (m *TenantSyncManager) syncDeletions(ctx context.Context, targetNodes []*No
 // TriggerSync immediately runs a full tenant sync to all healthy nodes without
 // waiting for the periodic ticker. Safe to call concurrently; runs in a goroutine.
 func (m *TenantSyncManager) TriggerSync(ctx context.Context) {
-	runDetached(&m.Worker, ctx, m.syncAllTenants)
+	runDetached(&m.Worker, ctx, m.SyncNow)
+}
+
+// SyncNow sends the changed tenants to every healthy node.
+func (m *TenantSyncManager) SyncNow(ctx context.Context) {
+	m.syncAllTenants(ctx)
 }
 
 // SyncToNode immediately pushes all local tenants to the given node.
@@ -381,12 +386,6 @@ func (m *TenantSyncManager) SyncToNode(ctx context.Context, node *Node) {
 	if !m.clusterManager.IsClusterEnabled() {
 		return
 	}
-
-	// Always use a fresh proxy client here to pick up the latest TLS config.
-	pc := NewDynamicProxyClient(m.clusterManager.GetTLSConfig)
-	savedClient := m.proxyClient
-	m.proxyClient = pc
-	defer func() { m.proxyClient = savedClient }()
 
 	localNodeID, err := m.clusterManager.GetLocalNodeID(ctx)
 	if err != nil {

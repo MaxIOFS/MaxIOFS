@@ -734,12 +734,16 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 	// request's own x-amz-* headers set nothing on the object, and do not count.
 	facts := bucket.RequestFactsFrom(r.Context())
 	facts.Keys = bucket.RequestConditionKeys(http.Header{"Referer": r.Header["Referer"], "X-Amz-Acl": form.Value["acl"]}, nil)
+	if facts.Keys == nil {
+		facts.Keys = map[string]string{}
+	}
+	tagErr := form.readTags(facts.Keys)
 	r = r.WithContext(bucket.WithRequestFacts(r.Context(), facts))
 	if !h.mayWritePostForm(r, anonymous, bucketName, objectKey) {
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
 		return
 	}
-	if h.writeHeadersRefused(w, r, objectKey, headers, true) {
+	if h.postFormTagsRefused(w, r, objectKey, form.tags, tagErr) || h.writeHeadersRefused(w, r, objectKey, headers, true) {
 		return
 	}
 	cannedACL, ok := h.postFormACL(w, r, bucketName, objectKey, form.field("acl"))
@@ -759,6 +763,42 @@ func (f *postForm) field(name string) string {
 		return vs[0]
 	}
 	return ""
+}
+
+// readTags reads the form's tagging, the XML of PutObjectTagging, and adds its
+// tags to the condition keys of the request.
+func (f *postForm) readTags(keys map[string]string) error {
+	raw := f.field("tagging")
+	if raw == "" {
+		return nil
+	}
+	var tagging Tagging
+	//nolint:gosec // G709: XML read into plain strings
+	if err := xml.NewDecoder(strings.NewReader(raw)).Decode(&tagging); err != nil {
+		return err
+	}
+	f.tags = tagging.objectTags()
+	for _, tag := range f.tags.Tags {
+		keys[bucket.RequestObjectTagKey(tag.Key)] = tag.Value
+	}
+	return nil
+}
+
+// postFormTagsRefused answers a form whose tagging is not XML or whose tags
+// are not valid.
+func (h *Handler) postFormTagsRefused(w http.ResponseWriter, r *http.Request, objectKey string, tags *object.TagSet, readErr error) bool {
+	if readErr != nil {
+		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
+		return true
+	}
+	if tags == nil {
+		return false
+	}
+	if err := object.ValidateTags(tags.Tags); err != nil {
+		h.writeError(w, "InvalidTag", err.Error(), objectKey, r)
+		return true
+	}
+	return false
 }
 
 // withFileName puts the name of the file sent for ${filename} in the key.
@@ -807,7 +847,7 @@ func (h *Handler) mayWritePostForm(r *http.Request, anonymous bool, bucketName, 
 }
 
 // putPostFormObject writes the form's file as its object, with the customer
-// key of its SSE-C fields, then its canned ACL. It gives the object's ETag;
+// key of its SSE-C fields, then its canned ACL and its tags. It gives the object's ETag;
 // false when it answered the request.
 func (h *Handler) putPostFormObject(w http.ResponseWriter, r *http.Request, bucketName, objectKey string, form *postForm,
 	headers http.Header, cannedACL string) (string, bool) {
@@ -825,6 +865,12 @@ func (h *Handler) putPostFormObject(w http.ResponseWriter, r *http.Request, buck
 	}
 	if cannedACL != "" {
 		h.applyObjectCannedACLHeader(r.Context(), bucketPath, objectKey, cannedACL)
+	}
+	if form.tags != nil {
+		if err := h.objectManager.SetObjectTagging(r.Context(), bucketPath, objectKey, form.tags); err != nil {
+			h.writeError(w, "InternalError", err.Error(), objectKey, r)
+			return "", false
+		}
 	}
 	h.ObjectsChanged(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName,
 		ObjectChange{Key: objectKey, Event: "s3:ObjectCreated:Post", ETag: result.ETag, Size: result.Size})
@@ -1064,6 +1110,7 @@ type postForm struct {
 	file     *os.File
 	fileName string // the name the file was sent with
 	size     int64
+	tags     *object.TagSet // nil without a tagging field
 }
 
 // maxPostFields is the most the fields of a form other than its file take, as

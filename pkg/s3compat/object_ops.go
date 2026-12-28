@@ -281,6 +281,14 @@ type TagSet struct {
 	Tags []Tag `xml:"Tag"`
 }
 
+func (t Tagging) objectTags() *object.TagSet {
+	tags := &object.TagSet{Tags: make([]object.Tag, len(t.TagSet.Tags))}
+	for i, tag := range t.TagSet.Tags {
+		tags.Tags[i] = object.Tag{Key: tag.Key, Value: tag.Value}
+	}
+	return tags
+}
+
 type Tag struct {
 	Key   string `xml:"Key"`
 	Value string `xml:"Value"`
@@ -492,16 +500,7 @@ func (h *Handler) PutObjectTagging(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Convert to internal tags structure
-	tags := &object.TagSet{
-		Tags: make([]object.Tag, len(xmlTagging.TagSet.Tags)),
-	}
-	for i, tag := range xmlTagging.TagSet.Tags {
-		tags.Tags[i] = object.Tag{
-			Key:   tag.Key,
-			Value: tag.Value,
-		}
-	}
+	tags := xmlTagging.objectTags()
 	if err := object.ValidateTags(tags.Tags); err != nil {
 		h.writeError(w, "InvalidTag", err.Error(), objectKey, r)
 		return
@@ -748,6 +747,9 @@ func (h *Handler) CopyObject(w http.ResponseWriter, r *http.Request) {
 
 	directive, taggingDirective, replacementTags, ok := h.copyDirectives(w, r, c.destKey)
 	if !ok || h.writeHeadersRefused(w, r, c.destKey, r.Header, directive == "REPLACE") {
+		return
+	}
+	if taggingDirective == "REPLACE" && !h.requireTaggingAction(w, r, c.destBucket, c.destKey) {
 		return
 	}
 	c.sourcePath, c.destPath = h.getBucketPath(r, c.sourceBucket), h.getBucketPath(r, c.destBucket)

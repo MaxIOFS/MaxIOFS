@@ -33,6 +33,7 @@ type GroupMappingData struct {
 // GroupMappingSyncManager handles automatic IDP group mapping synchronization between cluster nodes
 type GroupMappingSyncManager struct {
 	bgwork.Worker
+	Before         func(context.Context) // sends what these rows refer to
 	db             *sql.DB
 	clusterManager *Manager
 	proxyClient    *ProxyClient
@@ -339,5 +340,10 @@ func (m *GroupMappingSyncManager) syncDeletions(ctx context.Context, targetNodes
 // TriggerSync immediately runs a full group mapping sync to all healthy nodes without
 // waiting for the periodic ticker. Safe to call concurrently; runs in a goroutine.
 func (m *GroupMappingSyncManager) TriggerSync(ctx context.Context) {
-	runDetached(&m.Worker, ctx, m.syncAllMappings)
+	runDetached(&m.Worker, ctx, m.SyncNow)
+}
+
+// SyncNow sends the changed rows to every healthy node, after those they refer to.
+func (m *GroupMappingSyncManager) SyncNow(ctx context.Context) {
+	syncAfter(ctx, m.Before, m.syncAllMappings)
 }

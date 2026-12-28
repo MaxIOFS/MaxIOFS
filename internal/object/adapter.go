@@ -1,7 +1,9 @@
 package object
 
 import (
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/maxiofs/maxiofs/internal/metadata"
@@ -160,8 +162,8 @@ func fromMetadataObject(mo *metadata.ObjectMetadata) *Object {
 	// Tags
 	if len(mo.Tags) > 0 {
 		tags := make([]Tag, 0, len(mo.Tags))
-		for k, v := range mo.Tags {
-			tags = append(tags, Tag{Key: k, Value: v})
+		for _, k := range slices.Sorted(maps.Keys(mo.Tags)) {
+			tags = append(tags, Tag{Key: k, Value: mo.Tags[k]})
 		}
 		obj.Tags = &TagSet{Tags: tags}
 	}

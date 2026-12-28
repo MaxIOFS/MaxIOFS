@@ -105,8 +105,7 @@ func TestAUserNamedAsOneHereTakesItsID(t *testing.T) {
 }
 
 // A group's row is taken when it changed after this node's copy; its members
-// are the ones it sends that this node knows, and in the same second only
-// they change.
+// are the ones it sends, and in the same second only they change.
 func TestAGroupFromAnotherNodeTakesItsMembers(t *testing.T) {
 	s := newClusterTestNode(t)
 	ctx := context.Background()
@@ -128,9 +127,9 @@ func TestAGroupFromAnotherNodeTakesItsMembers(t *testing.T) {
 	}
 	name := func() string { return column(t, s, `SELECT name FROM groups WHERE id = 'g'`) }
 
-	sendGroup(t, s, groupSyncPayload{ID: "g", Name: "ops", CreatedAt: 1, UpdatedAt: 10, MemberIDs: []string{"m1", "not-here-yet"}})
+	sendGroup(t, s, groupSyncPayload{ID: "g", Name: "ops", CreatedAt: 1, UpdatedAt: 10, MemberIDs: []string{"m1"}})
 	assert.Equal(t, "ops", name())
-	assert.Equal(t, []string{"m1"}, members(), "a member this node does not know yet is left out")
+	assert.Equal(t, []string{"m1"}, members())
 
 	sendGroup(t, s, groupSyncPayload{ID: "g", Name: "renamed", CreatedAt: 1, UpdatedAt: 10, MemberIDs: []string{"m2"}})
 	assert.Equal(t, "ops", name(), "the same second: the row stays")

@@ -332,6 +332,14 @@ func New(cfg *config.Config) (*Server, error) {
 	// Initialize internal group synchronization manager (groups + group_members)
 	groupSyncMgr := supervise(reg, "groupSync", cluster.NewGroupSyncManager(db, clusterManager))
 
+	// What a row refers to is sent before it: a peer refuses the row without it.
+	userSyncMgr.Before = tenantSyncMgr.SyncNow
+	idpProviderSyncMgr.Before = tenantSyncMgr.SyncNow
+	accessKeySyncMgr.Before = userSyncMgr.SyncNow
+	groupSyncMgr.Before = userSyncMgr.SyncNow
+	bucketPermissionSyncMgr.Before = groupSyncMgr.SyncNow
+	groupMappingSyncMgr.Before = idpProviderSyncMgr.SyncNow
+
 	// Initialize deletion log synchronization manager
 	deletionLogSyncMgr := supervise(reg, "deletionLogSync", cluster.NewDeletionLogSyncManager(db, clusterManager))
 
@@ -1762,6 +1770,10 @@ func (s *Server) setupConsoleRoutes(router *mux.Router) {
 	apiRouter := router.PathPrefix("/api/v1").Subrouter()
 	apiRouter.Use(middleware.TracingMiddleware)
 	s.setupConsoleAPIRoutes(apiRouter)
+	// Without it an unknown API path answers 200 with the console's page.
+	apiRouter.PathPrefix("/").HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		s.writeError(w, "Not found", http.StatusNotFound)
+	})
 
 	s.RegisterProfilingRoutes(router)
 

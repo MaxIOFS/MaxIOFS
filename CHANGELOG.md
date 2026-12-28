@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Before upgrading
+- An upload, a multipart upload or a copy that sends tags needs `s3:PutObjectTagging` besides `s3:PutObject`, as in AWS. The *write* permission on a bucket has it; add it, or `ObjectManageTags`, to users with `ObjectWrite` or a policy of their own whose clients send `x-amz-tagging`.
+
+### Added
+- Form uploads take the `tagging` field, which a bucket policy sees as `s3:RequestObjectTag/<key>`.
+
+### Fixed
+- In a cluster, a group sent to a node before one of its new members no longer loses that member on every node.
+- In a cluster, an access key or a permission made right after its user, group or tenant reaches the other nodes at once, without a `Failed to store` error first.
+- The tags of an object or a bucket are always listed in the same order, by key.
+- An unknown path of the console API answers `404`, not `200` with the console's page.
+
 ## [1.13.0] - 2026-12-28
 
 ### Before upgrading

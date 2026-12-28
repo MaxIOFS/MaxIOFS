@@ -83,8 +83,11 @@ func (s *Server) handleReceiveGroupSync(w http.ResponseWriter, r *http.Request) 
 
 // upsertGroupAndMembers takes a group another node sent, unless it is older
 // than this node's copy: its row when it changed in a later second, and its
-// members, the ones this node knows.
+// members but those deleted here.
 func (s *Server) upsertGroupAndMembers(ctx context.Context, g *groupSyncPayload) error {
+	if err := s.membersArrived(ctx, g); err != nil {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -106,6 +109,28 @@ func (s *Server) upsertGroupAndMembers(ctx context.Context, g *groupSyncPayload)
 		"group_id": g.ID,
 		"members":  len(g.MemberIDs),
 	}).Debug("Group upsert applied")
+	return nil
+}
+
+// membersArrived fails when g names a user this node lacks and has not deleted:
+// kept without it, the group would go back so to the node that sent it.
+func (s *Server) membersArrived(ctx context.Context, g *groupSyncPayload) error {
+	for _, userID := range g.MemberIDs {
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)`, userID).Scan(&exists); err != nil {
+			return fmt.Errorf("check user %s: %w", userID, err)
+		}
+		if exists {
+			continue
+		}
+		deleted, err := cluster.HasDeletion(ctx, s.db, cluster.EntityTypeUser, userID)
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			return fmt.Errorf("member %s has not arrived yet", userID)
+		}
+	}
 	return nil
 }
 
@@ -142,7 +167,7 @@ func upsertGroupRow(ctx context.Context, tx *sql.Tx, g *groupSyncPayload) (older
 }
 
 // replaceGroupMembers makes the members of g the ones it names that this node
-// has: a user not here yet is taken at a later sync of the group.
+// has.
 func replaceGroupMembers(ctx context.Context, tx *sql.Tx, g *groupSyncPayload) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM group_members WHERE group_id = ?`, g.ID); err != nil {
 		return fmt.Errorf("clear members: %w", err)
@@ -157,7 +182,7 @@ func replaceGroupMembers(ctx context.Context, tx *sql.Tx, g *groupSyncPayload) e
 			logrus.WithFields(logrus.Fields{
 				"group_id": g.ID,
 				"user_id":  userID,
-			}).Debug("Skipping group member: user not present locally yet")
+			}).Debug("Skipping group member: user deleted here")
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `

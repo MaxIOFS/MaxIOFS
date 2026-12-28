@@ -1701,6 +1701,7 @@ func (h *Handler) mayPutObject(w http.ResponseWriter, r *http.Request, tenantID,
 	}
 	if h.writeHeadersRefused(w, r, objectKey, r.Header, true) ||
 		!h.requireObjectLockHeaderActions(w, r, bucketName, objectKey) ||
+		!h.requireTaggingAction(w, r, bucketName, objectKey) ||
 		!h.requireACLHeaderAllowed(w, r, bucketName, objectKey) {
 		return false
 	}
@@ -3776,6 +3777,23 @@ func (h *Handler) requireObjectLockHeaderActions(w http.ResponseWriter, r *http.
 		}
 	}
 	return true
+}
+
+// requireTaggingAction asserts s3:PutObjectTagging for a write that sends tags,
+// as in AWS S3. An ACL never grants it.
+func (h *Handler) requireTaggingAction(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) bool {
+	if r.Header.Get("x-amz-tagging") == "" {
+		return true
+	}
+	tenantID, resource := h.resolveBucketTenantID(r, bucketName), objectARN(bucketName, objectKey)
+	byACL := func() bool { return false }
+	user, signed := auth.GetUserFromContext(r.Context())
+	if signed && h.userMayDo(r.Context(), user, tenantID, auth.ActionPutObjectTagging, resource, byACL) ||
+		!signed && h.anonymousAllowed(r.Context(), tenantID, auth.ActionPutObjectTagging, resource, byACL) {
+		return true
+	}
+	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
+	return false
 }
 
 // requirePublicACLAllowed answers AccessDenied for a public ACL when the

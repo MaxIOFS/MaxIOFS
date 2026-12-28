@@ -31,6 +31,7 @@ type AccessKeyData struct {
 // AccessKeySyncManager handles automatic access key synchronization between cluster nodes
 type AccessKeySyncManager struct {
 	bgwork.Worker
+	Before         func(context.Context) // sends what these rows refer to
 	db             *sql.DB
 	clusterManager *Manager
 	proxyClient    *ProxyClient
@@ -337,7 +338,12 @@ func (m *AccessKeySyncManager) syncDeletions(ctx context.Context, targetNodes []
 // TriggerSync immediately runs a full access key sync to all healthy nodes without
 // waiting for the periodic ticker. Safe to call concurrently; runs in a goroutine.
 func (m *AccessKeySyncManager) TriggerSync(ctx context.Context) {
-	runDetached(&m.Worker, ctx, m.syncAllAccessKeys)
+	runDetached(&m.Worker, ctx, m.SyncNow)
+}
+
+// SyncNow sends the changed rows to every healthy node, after those they refer to.
+func (m *AccessKeySyncManager) SyncNow(ctx context.Context) {
+	syncAfter(ctx, m.Before, m.syncAllAccessKeys)
 }
 
 // SyncToNode immediately pushes all local access keys to the given node.
@@ -346,12 +352,6 @@ func (m *AccessKeySyncManager) SyncToNode(ctx context.Context, node *Node) {
 	if !m.clusterManager.IsClusterEnabled() {
 		return
 	}
-
-	// Always use a fresh proxy client here to pick up the latest TLS config.
-	pc := NewDynamicProxyClient(m.clusterManager.GetTLSConfig)
-	savedClient := m.proxyClient
-	m.proxyClient = pc
-	defer func() { m.proxyClient = savedClient }()
 
 	localNodeID, err := m.clusterManager.GetLocalNodeID(ctx)
 	if err != nil {

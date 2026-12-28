@@ -615,7 +615,8 @@ user grants it nothing. Nothing goes beyond what a session policy allows.
 - **Condition keys**, as AWS documents them: `aws:Referer` (the `Referer`
   header, which the client sets), `s3:x-amz-acl` and `s3:x-amz-grant-*` on
   `PutObject`, `PutObjectAcl` and `PutBucketAcl` (a form upload's `acl` field
-  too), `s3:RequestObjectTag/<key>` on `PutObject` and `PutObjectTagging`, and
+  too), `s3:RequestObjectTag/<key>` on `PutObject` (a form upload's `tagging`
+  field too) and `PutObjectTagging`, and
   `s3:prefix` on `ListBucket` and `ListBucketVersions`. A key a request lacks
   matches no value: a negated operator holds, and so does one ending in
   `IfExists`.
