@@ -72,6 +72,9 @@ const formatTimestamp = (timestamp: number): string => {
   );
 };
 
+// Read again each time the page is opened, and while it is.
+const live = { staleTime: 0, refetchInterval: 30000 };
+
 export default function AuditLogsPage() {
   const { t, i18n } = useTranslation('auditLogs');
   const { isGlobalAdmin, isTenantAdmin } = useCurrentUser();
@@ -95,6 +98,7 @@ export default function AuditLogsPage() {
     queryKey: ['auditLogs', filters],
     queryFn: () => APIClient.getAuditLogs(filters),
     enabled: canViewAuditLogs,
+    ...live,
     placeholderData: keepPreviousData, // Keep previous data while fetching new data
   });
 
@@ -114,6 +118,7 @@ export default function AuditLogsPage() {
       pageSize: 1,
     }),
     enabled: canViewAuditLogs,
+    ...live,
   });
 
   const { data: failedStatsData } = useQuery<AuditLogsResponse>({
@@ -125,6 +130,7 @@ export default function AuditLogsPage() {
       pageSize: 1,
     }),
     enabled: canViewAuditLogs,
+    ...live,
   });
 
   const totalSuccessCount = successStatsData?.total ?? 0;
@@ -192,7 +198,7 @@ export default function AuditLogsPage() {
     setFilters((prev) => ({
       ...prev,
       startDate,
-      endDate: range === 'all' ? undefined : now,
+      endDate: undefined, // up to now, also when it is read again
       page: 1,
     }));
     setCurrentPage(1);

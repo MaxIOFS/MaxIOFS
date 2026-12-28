@@ -43,7 +43,7 @@ listen: 127.0.0.1:8080            # behind a reverse proxy on the same host
 console_listen: 127.0.0.1:8081
 public_api_url: https://s3.example.com
 public_console_url: https://console.example.com
-trusted_proxies: ["127.0.0.1"]    # the proxy's address: see TLS and Reverse Proxy
+trusted_proxies: ["127.0.0.1", "::1"]    # the proxy's address: see TLS and Reverse Proxy
 ```
 
 `public_api_url` is the address clients use for S3: presigned URLs and share

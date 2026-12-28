@@ -255,6 +255,7 @@ console_listen: "localhost:8081"
 public_api_url: "https://s3.mydomain.com"
 public_console_url: "https://console.mydomain.com"
 enable_tls: false  # nginx handles TLS
+trusted_proxies: ["127.0.0.1", "::1"]  # nginx on this host: logs show the client, not nginx
 ```
 
 Nginx configuration:

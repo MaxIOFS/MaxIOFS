@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A form upload no longer meets a bucket policy that asks for an ACL, a grant or a tag by sending it as a header, which sets nothing on the object.
 - The console no longer signs out after a minute without moving the mouse in a browser that refuses local storage; the 15 minutes of inactivity count there too.
 - A bucket with more than 1,000 multipart uploads in progress lists all of them, page by page, and its lifecycle rule aborts all the old ones; those past the first 1,000 were left out.
+- The console's audit log shows what just happened when it is opened, and every 30 seconds while it is; it kept what it had read for a minute. Its Today, 7 and 30 days filters no longer leave out what happens after they are chosen.
 - `HEAD` of an object honours `Range`, as `GET` does.
 - A bucket's static website or inventory configuration that could not be deleted is answered `500`, not as deleted or missing.
 - A bucket that cannot be read is answered `500`, not `NoSuchBucket`, and one whose access logs cannot be read is not shown without them.

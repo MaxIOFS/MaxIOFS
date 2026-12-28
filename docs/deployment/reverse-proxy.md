@@ -14,12 +14,37 @@ from `X-Forwarded-Proto`, only when the request comes from a proxy listed in
 `trusted_proxies`. List the address the proxy reaches MaxIOFS from:
 
 ```yaml title="config.yaml"
-trusted_proxies: ["127.0.0.1"]          # proxy on the same host
-# trusted_proxies: ["10.0.0.5", "10.0.1.0/24"]   # a WAF or load balancer
+# A proxy on the same host, over IPv4 or IPv6
+trusted_proxies: ["127.0.0.1", "::1"]
+
+# A WAF or load balancer: every one of its nodes
+# trusted_proxies: ["10.0.0.11", "10.0.0.12"]
+
+# A WAF in front of a proxy on the same host: both
+# trusted_proxies: ["127.0.0.1", "::1", "10.0.0.11", "10.0.0.12"]
 ```
 
-Without it, the audit log, the sign-in rate limits and the `aws:SourceIp`
-condition of bucket policies all see the proxy instead of the client.
+Restart MaxIOFS after the change. In a cluster, set it on every node.
+
+!!! warning "Without it, the audit log records the proxy"
+    Every event shows the address of the proxy or the WAF, not who made the
+    change. The sign-in rate limit counts everyone behind it as one client,
+    and the `aws:SourceIp` condition of bucket policies tests its address.
+    Events already recorded keep the address they have.
+
+To check it, sign in to the console and look at the address of that sign-in in
+**Audit Logs**:
+
+| The audit log shows | Do this |
+|---------------------|---------|
+| Your own address | Nothing: it is right |
+| `127.0.0.1` or `::1` | List both: the proxy is on the same host. If you opened the console on the server itself, it is your address |
+| The address of a WAF, load balancer or proxy | List it, and those of its other nodes |
+| Still the proxy's, once listed | Make the proxy send `X-Forwarded-For`. One that only passes TCP through cannot |
+
+Each proxy adds to `X-Forwarded-For` and keeps what the one before it wrote, as
+`$proxy_add_x_forwarded_for` does in nginx. List only addresses of proxies: a
+client whose address is in the list can write any address in the audit log.
 
 Set the public addresses too, so links and presigned URLs point at the proxy:
 

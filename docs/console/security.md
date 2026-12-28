@@ -36,6 +36,11 @@ the cluster, and what the console does with objects. See
 - The arrow at the end of a row shows its details.
 - **Export CSV** downloads what the filters show.
 
+!!! warning "Behind a proxy or a WAF"
+    List its addresses in `trusted_proxies`, or every entry shows the proxy's
+    instead of the user's: see
+    [Tell MaxIOFS who the proxy is](../deployment/reverse-proxy.md#tell-maxiofs-who-the-proxy-is).
+
 Entries are kept for `audit.retention_days` (90 by default, in
 **Settings → Audit**). Whether the operations on objects, and everything
 else, are recorded is set there too. To keep them longer or elsewhere, send them to

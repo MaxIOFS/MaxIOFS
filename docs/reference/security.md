@@ -495,6 +495,10 @@ CA — no manual configuration needed.
 
 SQLite-based immutable audit trail of 70+ event types.
 
+Each event records the address of the client. Behind a proxy or a WAF that
+needs `trusted_proxies`: see
+[Tell MaxIOFS who the proxy is](../deployment/reverse-proxy.md#tell-maxiofs-who-the-proxy-is).
+
 ### Event Categories
 
 | Category | Events |

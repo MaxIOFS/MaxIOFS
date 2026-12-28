@@ -35,6 +35,12 @@ curl -i http://127.0.0.1:8081/api/v1/health
 - **Through a proxy, blank page or errors**: check the proxy forwards to
   8081 and passes `Host` and `X-Forwarded-Proto`.
 
+## The audit log shows the address of the proxy
+
+`127.0.0.1`, `::1` or the address of a WAF on every entry: list the proxy in
+`trusted_proxies`. See
+[Tell MaxIOFS who the proxy is](../deployment/reverse-proxy.md#tell-maxiofs-who-the-proxy-is).
+
 ## Cannot sign in
 
 | Symptom | Cause |

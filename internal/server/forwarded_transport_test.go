@@ -54,6 +54,7 @@ func TestClientIPFromProxies(t *testing.T) {
 		"a chain through a listed proxy":            {"198.51.100.1:1", "203.0.113.9, 198.51.100.2", "https", listed, "203.0.113.9", true},
 		"a private peer with private trust off":     {"10.0.0.5:1", "203.0.113.9", "https", listed, "10.0.0.5", false},
 		"a listed public proxy":                     {"198.51.100.1:1", "203.0.113.9", "https", listed, "203.0.113.9", true},
+		"a proxy on this host, over IPv6":           {"[::1]:1", "203.0.113.9", "https", proxyTrust{proxies: []string{"127.0.0.1", "::1"}}, "203.0.113.9", true},
 		"a public peer that is no proxy":            {"203.0.113.50:1", "10.0.0.1", "https", private, "203.0.113.50", false},
 		"a private client of the LAN behind no one": {"10.0.0.6:1", "", "", private, "10.0.0.6", false},
 	} {
