@@ -7,7 +7,7 @@
 
 ## Overview
 
-MaxIOFS has **620+ Go test files**, **27 frontend test files** (Vitest), and **4 K6 performance scripts**. All Go tests run with the `-race` flag enabled by default. The project uses pure-Go SQLite (`modernc.org/sqlite`) and Pebble, so tests require no external dependencies — no Docker, no databases, no network services.
+MaxIOFS has **630+ Go test files**, **27 frontend test files** (Vitest), and **4 K6 performance scripts**. All Go tests run with the `-race` flag enabled by default. The project uses pure-Go SQLite (`modernc.org/sqlite`) and Pebble, so tests require no external dependencies — no Docker, no databases, no network services.
 
 ### Test Stack
 
@@ -414,6 +414,7 @@ npx vitest run --coverage
 | `multipart_part_replace_test.go` | Replacing an acknowledged part retains it until the new one commits, and restores it on failure |
 | `multipart_race_test.go` | Concurrent multipart upload race conditions |
 | `multipart_retention_test.go` | Default retention on multipart completion; a lookup failure preserves the upload |
+| `multipart_checksum_test.go` | A replica and the entry keep the checksum of an object written in parts, whole and of each part |
 | `multipart_stream_test.go` | A multipart completion failing at any stage of the stream (open, read, short part, close, cancel, encryption, commit, lookup) keeps the previous object, closes every part reader and stays retryable; empty parts complete |
 | `multipart_validation_test.go` | Multipart validation and failure handling |
 | `null_version_test.go` | The object written without a version is kept as the null version when a version replaces it or a delete marker goes over it; a suspended write replaces it; it is deleted by its ID, current or not; a suspended delete is a null delete marker, and an older copy of one keeps a null version written after it |
@@ -506,6 +507,11 @@ npx vitest run --coverage
 | `cluster_replica_lock_test.go` | The HA replica receive keeps the primary's lock state as sent: no bucket default added, no date refused; an older primary's transfer gets the bucket default. A copy served to a peer carries the lock state. A metadata change that cannot apply answers 404, 400 or 409. A replicated delete marker older than the latest version leaves the key visible; a copy sent with headers keeps the time its write was made, an object and a delete marker alike; a copy, whole or entry only, of a write before this node deleted the key is not stored, one of the second of the deletion or later is; an entry names the nodes holding its data; a copy's locations and their number are kept when received and sent when served |
 | `console_access_test.go` | Console access and capability checks |
 | `console_api_test.go` | Console REST API endpoint tests; a forced delete keeps a bucket whose objects COMPLIANCE protects, with or without the bucket's Object Lock setting; the user named owner of a new bucket gets it; signed in, a bucket owner neither lists, reads nor deletes another user's bucket, nor reads its settings, searches it or lists its versions |
+| `public_access_across_tenants_test.go` | What a bucket grants everyone, for requests without credentials and for users of another tenant: reads, writes, deletes; naming a tenant opens nothing |
+| `public_write_acl_test.go` | A public WRITE ACL only creates objects, also in parts and with one created meanwhile; tags and ACLs open only to what the owner grants everyone |
+| `header_grants_test.go` | The `x-amz-grant-*` headers on every operation that takes them, their refusals, with ACLs off and with Block Public Access |
+| `bucket_policy_conditions_test.go` | Bucket policy conditions through the whole S3 API: the tenant as an account, tags sent and tags the object has, copy source, encryption, prefix, Referer; a multipart upload decided by the headers of its creation |
+| `multipart_checksum_test.go` | The checksum of a multipart upload with the AWS SDK, `COMPOSITE` and `FULL_OBJECT`: creation, parts, listing, completion and its refusals, reads whole and by part, `GetObjectAttributes`, a copy |
 | `console_csp_test.go` | The inline script of the console's page is the one its Content-Security-Policy names by digest, at both console URLs |
 | `console_customer_key_test.go` | The console marks an SSE-C object and answers 409 to its download; an object of the same bucket without one downloads |
 | `console_idp_test.go` | Console IDP management endpoints; a provider made or changed is answered with its secrets masked; the connection test answers each check, and the first that failed as its message |

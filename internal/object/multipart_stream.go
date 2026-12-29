@@ -117,7 +117,7 @@ func (r *multipartCiphertextReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (om *objectManager) storeEncryptedMultipartObject(ctx context.Context, ref storage.ObjectRef, parts []Part, uploadID string, multipart *MultipartUpload, originalSize int64, multipartETag string) error {
+func (om *objectManager) storeEncryptedMultipartObject(ctx context.Context, ref storage.ObjectRef, parts []Part, uploadID string, multipart *MultipartUpload, originalSize int64, multipartETag string, content hash.Hash) error {
 	partKey, err := om.uploadKey(multipart)
 	if err != nil {
 		return fmt.Errorf("failed to open the upload's key: %w", err)
@@ -168,6 +168,10 @@ func (om *objectManager) storeEncryptedMultipartObject(ctx context.Context, ref 
 	done := make(chan struct{})
 	var producerErr error
 	hasher := md5.New()
+	hashes := io.Writer(hasher)
+	if content != nil {
+		hashes = io.MultiWriter(hasher, content)
+	}
 	stop := context.AfterFunc(ctx, func() { _ = pr.CloseWithError(ctx.Err()) })
 	defer stop()
 	defer func() {
@@ -176,7 +180,7 @@ func (om *objectManager) storeEncryptedMultipartObject(ctx context.Context, ref 
 	}()
 	go func() {
 		defer close(done)
-		_, err := om.encryptor.EncryptStream(io.TeeReader(source, hasher), pw, dek)
+		_, err := om.encryptor.EncryptStream(io.TeeReader(source, hashes), pw, dek)
 		err = errors.Join(err, source.Close())
 		if err == nil && source.size != originalSize {
 			err = fmt.Errorf("multipart size mismatch: expected %d, read %d", originalSize, source.size)

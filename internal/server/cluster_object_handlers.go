@@ -669,10 +669,7 @@ func setHAObjectHeaders(h http.Header, obj *object.Object) {
 		h.Set(cluster.HALastModifiedHeader, fmt.Sprintf("%d", obj.LastModified.Unix()))
 	}
 	cluster.SetHAWrittenAt(h, obj.WrittenAt)
-	if obj.ChecksumAlgorithm != "" && obj.ChecksumValue != "" {
-		h.Set("x-amz-checksum-algorithm", obj.ChecksumAlgorithm)
-		h.Set("x-amz-checksum-"+strings.ToLower(obj.ChecksumAlgorithm), obj.ChecksumValue)
-	}
+	cluster.SetHAChecksum(h, obj)
 	for k, v := range obj.Metadata {
 		h.Set("x-amz-meta-"+k, v)
 	}

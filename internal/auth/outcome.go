@@ -7,10 +7,17 @@ import (
 
 // Outcome is how an S3 request was answered, for its log line: the error it
 // was given and, when its authorization refused it, who asked for what and
-// why it was refused.
+// why it was refused. CopySource is the object a copy reads, if it is one.
 type Outcome struct {
 	Code, Message                  string
 	User, Action, Resource, Reason string
+	CopySource                     CopySource
+}
+
+// CopySource is the object a copy reads, and whether it was read.
+type CopySource struct {
+	Bucket, Key string
+	Read        bool
 }
 
 type outcomeKey struct{}
@@ -42,6 +49,11 @@ func NoteError(ctx context.Context, code, message string) {
 // user action on resource, and why.
 func NoteRefusal(ctx context.Context, user, action, resource, reason string) {
 	noteOutcome(ctx, func(o *Outcome) { o.User, o.Action, o.Resource, o.Reason = user, action, resource, reason })
+}
+
+// NoteCopySource records the object the copy of ctx reads.
+func NoteCopySource(ctx context.Context, source CopySource) {
+	noteOutcome(ctx, func(o *Outcome) { o.CopySource = source })
 }
 
 // OutcomeOf is what was recorded of the request of ctx.

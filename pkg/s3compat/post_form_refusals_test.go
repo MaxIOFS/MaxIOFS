@@ -93,3 +93,40 @@ func TestPresignedPost_MoreThan2KBOfMetadataIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, listing.Objects, "nothing written")
 }
+
+// The fields AWS documents for a form set on its object what a PUT's headers
+// do, a checksum is checked, and the answer carries what a PUT's does.
+func TestPresignedPost_TheFieldsOfAFormAreThoseOfAPut(t *testing.T) {
+	env := setupPresignedPostEnv(t)
+	defer env.cleanup()
+	ctx := context.Background()
+	require.NoError(t, env.bucketManager.CreateBucket(ctx, env.tenantID, "forms", env.userID))
+	post := func(key, checksum string) *httptest.ResponseRecorder {
+		fields := map[string]string{
+			"Cache-Control": "max-age=60", "Content-Disposition": "attachment", "x-amz-storage-class": "STANDARD_IA",
+			"x-amz-server-side-encryption": "AES256", "x-amz-checksum-sha256": checksum,
+		}
+		var conditions []interface{}
+		for name, value := range fields {
+			conditions = append(conditions, map[string]string{name: value})
+		}
+		w := httptest.NewRecorder()
+		env.router.ServeHTTP(w, buildPostPresignedRequest(t, "forms", key, []byte("data"), "", env.accessKey, env.secretKey, conditions, fields))
+		return w
+	}
+	const sum = "Om6weQ85rIfJTzhWst0sXREOaBFgImGpqSPTuyOtyLc="
+
+	refused := post("bad.txt", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	assert.Equal(t, http.StatusBadRequest, refused.Code)
+	assert.Contains(t, refused.Body.String(), "BadDigest")
+
+	w := post("up.txt", sum)
+	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+	assert.Equal(t, sum, w.Header().Get("x-amz-checksum-sha256"))
+	assert.Equal(t, "AES256", w.Header().Get("x-amz-server-side-encryption"))
+	obj, reader, err := env.objectManager.GetObject(ctx, env.tenantID+"/forms", "up.txt")
+	require.NoError(t, err)
+	reader.Close()
+	assert.Equal(t, []string{"max-age=60", "attachment", "STANDARD_IA", sum},
+		[]string{obj.CacheControl, obj.ContentDisposition, obj.StorageClass, obj.ChecksumValue})
+}

@@ -19,7 +19,7 @@ type PolicyEvaluationRequest struct {
 	SecureTransport bool   // Whether the request uses TLS (for aws:SecureTransport conditions)
 	// Keys are the request's other condition keys, by name in lower case; a
 	// key the request lacks is not there.
-	Keys map[string]string
+	Keys map[string][]string
 }
 
 // PolicyDecision represents the result of policy evaluation
@@ -191,8 +191,7 @@ func conditionMatches(condition map[string]interface{}, req PolicyEvaluationRequ
 			return false
 		}
 		for condKey, condExpected := range kvMap {
-			requestValue, present := resolveConditionKey(condKey, req)
-			if !evaluateOperator(operator, requestValue, present, condExpected) {
+			if !evaluateOperator(operator, resolveConditionKey(condKey, req), condExpected) {
 				return false
 			}
 		}
@@ -200,21 +199,20 @@ func conditionMatches(condition map[string]interface{}, req PolicyEvaluationRequ
 	return true
 }
 
-// resolveConditionKey is a condition key's value for the request, and whether
-// the request has it: aws:SourceIp and aws:SecureTransport always, another key
+// resolveConditionKey is a condition key's values for the request, none when
+// it lacks the key: it has aws:SourceIp and aws:SecureTransport always, another key
 // when the request carries it and AWS gives it to the request's action.
-func resolveConditionKey(key string, req PolicyEvaluationRequest) (string, bool) {
+func resolveConditionKey(key string, req PolicyEvaluationRequest) []string {
 	switch strings.ToLower(key) {
 	case "aws:sourceip":
-		return req.SourceIP, true
+		return []string{req.SourceIP}
 	case "aws:securetransport":
-		return strconv.FormatBool(req.SecureTransport), true
+		return []string{strconv.FormatBool(req.SecureTransport)}
 	}
 	if !conditionKeyApplies(key, req.Action) {
-		return "", false
+		return nil
 	}
-	value, ok := req.Keys[strings.ToLower(key)]
-	return value, ok
+	return req.Keys[strings.ToLower(key)]
 }
 
 // conditionOperator is how a condition operator compares the request's value
@@ -225,6 +223,7 @@ type conditionOperator struct {
 	matches func(requestValue, policyValue string) bool
 	negated bool
 	address bool
+	null    bool // tests whether the request lacks the key
 }
 
 // conditionOperators are the condition operators a policy may use, by their
@@ -245,14 +244,29 @@ var conditionOperators = map[string]conditionOperator{
 	"arnnotlike":                {matches: likeValue, negated: true},
 	"numericequals":             {matches: equalValue},
 	"numericnotequals":          {matches: equalValue, negated: true},
+	"null":                      {null: true},
 }
 
-// conditionOperatorNamed is the operator a condition names, and whether its
-// name ends in IfExists.
-func conditionOperatorNamed(name string) (op conditionOperator, ifExists, ok bool) {
-	base, ifExists := strings.CutSuffix(strings.ToLower(name), "ifexists")
+// conditionSet is the set operator before a condition operator's name.
+type conditionSet string
+
+const (
+	forAnyValue  conditionSet = "foranyvalue:"
+	forAllValues conditionSet = "forallvalues:"
+)
+
+// conditionOperatorNamed is the operator a condition names, its set operator
+// if it has one, and whether its name ends in IfExists.
+func conditionOperatorNamed(name string) (op conditionOperator, set conditionSet, ifExists, ok bool) {
+	base := strings.ToLower(name)
+	for _, s := range []conditionSet{forAnyValue, forAllValues} {
+		if rest, found := strings.CutPrefix(base, string(s)); found {
+			base, set = rest, s
+		}
+	}
+	base, ifExists = strings.CutSuffix(base, "ifexists")
 	op, ok = conditionOperators[base]
-	return op, ifExists, ok
+	return op, set, ifExists, ok && !(op.null && (ifExists || set != ""))
 }
 
 func equalValue(requestValue, policyValue string) bool { return requestValue == policyValue }
@@ -266,20 +280,33 @@ func inAddressRange(requestValue, cidr string) bool {
 
 // evaluateOperator decides one condition: an unknown operator, or one that
 // names no value, does not hold. A key the request lacks matches no value, as
-// AWS documents: a negated operator holds, and so does one ending in IfExists.
-func evaluateOperator(operator, requestValue string, present bool, expected interface{}) bool {
-	op, ifExists, known := conditionOperatorNamed(operator)
-	expectedValues := toStringSlice(expected)
-	if !known || len(expectedValues) == 0 {
+// AWS documents: a negated operator holds, and so do ForAllValues and one
+// ending in IfExists; ForAnyValue does not.
+func evaluateOperator(operator string, requestValues []string, expected interface{}) bool {
+	op, set, ifExists, known := conditionOperatorNamed(operator)
+	policyValues := toStringSlice(expected)
+	if !known || len(policyValues) == 0 {
 		return false
 	}
-	if !present {
-		return ifExists || op.negated
+	if op.null {
+		return slices.Contains(policyValues, strconv.FormatBool(len(requestValues) == 0))
 	}
+	if len(requestValues) == 0 {
+		return ifExists || set == forAllValues || op.negated && set == ""
+	}
+	holds := func(value string) bool { return op.holds(value, policyValues) }
+	if set == forAnyValue || set == "" && !op.negated {
+		return slices.ContainsFunc(requestValues, holds)
+	}
+	return !slices.ContainsFunc(requestValues, func(value string) bool { return !holds(value) })
+}
+
+// holds decides one of the request's values against those a policy names.
+func (op conditionOperator) holds(requestValue string, policyValues []string) bool {
 	if op.address && net.ParseIP(requestValue) == nil {
 		return false
 	}
-	return slices.ContainsFunc(expectedValues, func(policyValue string) bool {
+	return slices.ContainsFunc(policyValues, func(policyValue string) bool {
 		return op.matches(requestValue, policyValue)
 	}) != op.negated
 }

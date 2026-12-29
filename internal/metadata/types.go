@@ -56,6 +56,9 @@ type ObjectMetadata struct {
 	// Checksum (S3 additional integrity algorithms)
 	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty"` // CRC32, CRC32C, SHA1, SHA256
 	ChecksumValue     string `json:"checksum_value,omitempty"`     // base64-encoded checksum
+	ChecksumType      string `json:"checksum_type,omitempty"`      // COMPOSITE, or FULL_OBJECT when empty
+	// PartChecksums are the raw checksums of its parts, one after another.
+	PartChecksums []byte `json:"part_checksums,omitempty"`
 
 	// Parts are the parts an object written in parts was written in, in
 	// order, as runs of parts of one size; empty for one written whole or
@@ -418,6 +421,9 @@ type MultipartUploadMetadata struct {
 	PartKEKVersion int    `json:"part_kek_version,omitempty"`
 	CustomerDEK    string `json:"customer_dek,omitempty"`
 	CustomerDEKIV  string `json:"customer_dek_iv,omitempty"`
+	// The checksum the upload was created to have; empty for none.
+	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty"`
+	ChecksumType      string `json:"checksum_type,omitempty"`
 }
 
 // FinishedUpload is what is kept of a multipart upload once it is completed or
@@ -433,6 +439,10 @@ type FinishedUpload struct {
 	VersionID  string    `json:"version_id,omitempty"`
 	Parts      string    `json:"parts,omitempty"`
 	FinishedAt time.Time `json:"finished_at"`
+
+	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty"`
+	ChecksumValue     string `json:"checksum_value,omitempty"`
+	ChecksumType      string `json:"checksum_type,omitempty"`
 }
 
 // PartMetadata represents metadata for a multipart upload part
@@ -442,6 +452,9 @@ type PartMetadata struct {
 	Size         int64     `json:"size"`
 	ETag         string    `json:"etag"`
 	LastModified time.Time `json:"last_modified"`
+
+	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty"`
+	ChecksumValue     string `json:"checksum_value,omitempty"`
 }
 
 // ObjectVersion represents a version of an object

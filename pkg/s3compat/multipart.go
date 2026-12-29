@@ -18,6 +18,7 @@ import (
 	"github.com/maxiofs/maxiofs/internal/acl"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bandwidth"
+	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/maxiofs/maxiofs/internal/cluster"
 	"github.com/maxiofs/maxiofs/internal/metadata"
 	"github.com/maxiofs/maxiofs/internal/object"
@@ -54,6 +55,9 @@ type MultipartUpload struct {
 	Owner        Owner     `xml:"Owner"`
 	StorageClass string    `xml:"StorageClass"`
 	Initiated    s3Time    `xml:"Initiated"`
+
+	ChecksumAlgorithm string `xml:"ChecksumAlgorithm,omitempty"`
+	ChecksumType      string `xml:"ChecksumType,omitempty"`
 }
 
 type Initiator struct {
@@ -74,6 +78,9 @@ type ListPartsResult struct {
 	MaxParts             int       `xml:"MaxParts"`
 	IsTruncated          bool      `xml:"IsTruncated"`
 	Parts                []Part    `xml:"Part,omitempty"`
+
+	ChecksumAlgorithm string `xml:"ChecksumAlgorithm,omitempty"`
+	ChecksumType      string `xml:"ChecksumType,omitempty"`
 }
 
 type Part struct {
@@ -81,6 +88,7 @@ type Part struct {
 	LastModified s3Time `xml:"LastModified"`
 	ETag         string `xml:"ETag"`
 	Size         int64  `xml:"Size"`
+	Checksums
 }
 
 type CompleteMultipartUploadRequest struct {
@@ -91,6 +99,7 @@ type CompleteMultipartUploadRequest struct {
 type CompletePart struct {
 	PartNumber int    `xml:"PartNumber"`
 	ETag       string `xml:"ETag"`
+	Checksums
 }
 
 type CompleteMultipartUploadResult struct {
@@ -99,16 +108,35 @@ type CompleteMultipartUploadResult struct {
 	Bucket   string   `xml:"Bucket"`
 	Key      string   `xml:"Key"`
 	ETag     string   `xml:"ETag"`
+	Checksums
+	ChecksumType string `xml:"ChecksumType,omitempty"`
 }
 
 // requireUploadWrite decides a multipart write as a PutObject; never anonymous, as in AWS.
 func (h *Handler) requireUploadWrite(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) bool {
 	user, signed := auth.GetUserFromContext(r.Context())
-	if signed && h.validateBucketWritePermission(r, user, true, h.resolveBucketTenantID(r, bucketName), bucketName, objectKey) {
+	keyed := h.withUploadConditionKeys(r)
+	if signed && h.validateBucketWritePermission(keyed, user, true, h.resolveBucketTenantID(r, bucketName), bucketName, objectKey) {
+		*r = *keyed
 		return true
 	}
 	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
 	return false
+}
+
+// withUploadConditionKeys gives a part or a completion the condition keys its
+// upload was created with: clients send those headers only then.
+func (h *Handler) withUploadConditionKeys(r *http.Request) *http.Request {
+	uploadID := r.URL.Query().Get("uploadId")
+	if uploadID == "" || h.metadataStore == nil {
+		return r
+	}
+	upload, err := h.metadataStore.GetMultipartUpload(r.Context(), uploadID)
+	if err != nil {
+		return r
+	}
+	keys := bucket.RequestConditionKeys(object.UploadPolicyHeaders(upload.Metadata), nil)
+	return r.WithContext(bucket.WithConditionKeys(r.Context(), keys))
 }
 
 // requireUploadAction: as AWS by default, the initiator and its account may abort or list parts.
@@ -214,6 +242,10 @@ func (h *Handler) CreateMultipartUpload(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	setWriteKeyHeaders(w.Header(), customerKey)
+	if upload.ChecksumAlgorithm != "" {
+		w.Header().Set("x-amz-checksum-algorithm", upload.ChecksumAlgorithm)
+		w.Header().Set("x-amz-checksum-type", upload.ChecksumType)
+	}
 
 	result := InitiateMultipartUploadResult{
 		Bucket:   bucketName,
@@ -412,6 +444,10 @@ func (h *Handler) UploadPart(w http.ResponseWriter, r *http.Request) {
 	// Return ETag in response header
 	w.Header().Set("ETag", QuoteETag(part.ETag))
 	setWriteKeyHeaders(w.Header(), customerKey)
+	// Only the checksum the part was sent with, checked by now.
+	if name := object.ChecksumHeader(object.ChecksumAlgorithm(r.Header)); r.Header.Get(name) != "" {
+		w.Header().Set(name, r.Header.Get(name))
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -462,6 +498,7 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request) {
 
 	filteredParts, isTruncated, nextPartNumberMarker := paginateMultipartParts(parts, partNumberMarker, maxParts)
 	owner := h.bucketOwner(r.Context(), h.resolveBucketTenantID(r, bucketName), bucketName)
+	checksumAlgorithm, checksumType := h.uploadChecksum(r, uploadID)
 
 	result := ListPartsResult{
 		Bucket:               bucketName,
@@ -475,6 +512,8 @@ func (h *Handler) ListParts(w http.ResponseWriter, r *http.Request) {
 		MaxParts:             maxParts,
 		IsTruncated:          isTruncated,
 		Parts:                filteredParts,
+		ChecksumAlgorithm:    checksumAlgorithm,
+		ChecksumType:         checksumType,
 	}
 
 	h.writeXMLResponse(w, http.StatusOK, result)
@@ -543,6 +582,9 @@ func paginateMultipartUploads(uploads []object.MultipartUpload, prefix, delimite
 				Initiator:    Initiator{ID: item.upload.Initiator.ARN},
 				StorageClass: storageClassOrStandard(item.upload.StorageClass),
 				Initiated:    s3Time(item.upload.Initiated),
+
+				ChecksumAlgorithm: item.upload.ChecksumAlgorithm,
+				ChecksumType:      item.upload.ChecksumType,
 			})
 		}
 		lastItem = item
@@ -625,6 +667,18 @@ func (h *Handler) uploadStorageClass(r *http.Request, uploadID string) string {
 	return storageClassOrStandard(uploadMeta.StorageClass)
 }
 
+// uploadChecksum is the checksum an upload was created to have.
+func (h *Handler) uploadChecksum(r *http.Request, uploadID string) (algorithm, kind string) {
+	if h.metadataStore == nil {
+		return "", ""
+	}
+	upload, err := h.metadataStore.GetMultipartUpload(r.Context(), uploadID)
+	if err != nil {
+		return "", ""
+	}
+	return upload.ChecksumAlgorithm, upload.ChecksumType
+}
+
 func paginateMultipartParts(parts []object.Part, partNumberMarker, maxParts int) ([]Part, bool, int) {
 	sort.Slice(parts, func(i, j int) bool {
 		return parts[i].PartNumber < parts[j].PartNumber
@@ -647,6 +701,7 @@ func paginateMultipartParts(parts []object.Part, partNumberMarker, maxParts int)
 			LastModified: s3Time(part.LastModified),
 			ETag:         QuoteETag(part.ETag),
 			Size:         part.Size,
+			Checksums:    checksumsOf(part.ChecksumAlgorithm, part.ChecksumValue),
 		})
 	}
 
@@ -712,6 +767,9 @@ func (h *Handler) writeFinishedCompletion(w http.ResponseWriter, r *http.Request
 		Bucket:   bucketName,
 		Key:      objectKey,
 		ETag:     QuoteETag(finished.ETag),
+
+		Checksums:    checksumsOf(finished.ChecksumAlgorithm, finished.ChecksumValue),
+		ChecksumType: finished.ChecksumType,
 	})
 }
 
@@ -737,7 +795,7 @@ func (h *Handler) CompleteMultipartUpload(w http.ResponseWriter, r *http.Request
 		return
 	}
 	done := completedUpload{bucketName: bucketName, objectKey: objectKey, bucketPath: bucketPath, uploadID: uploadID,
-		cannedACL: h.uploadCannedACL(r, uploadID)}
+		aclHeaders: h.uploadACLHeaders(r, uploadID)}
 
 	// Run the heavy processing in the background.
 	// Request values are preserved, but cancellation is tied to the server
@@ -746,7 +804,7 @@ func (h *Handler) CompleteMultipartUpload(w http.ResponseWriter, r *http.Request
 	// shutdown waits for this worker before closing the stores.
 	resultCh := make(chan completionOutcome, 1)
 	var versionID atomic.Pointer[string]
-	bgCtx := h.backgroundJobContext(object.WithVersionNotice(object.WithWriteConditions(r.Context(), r.Header),
+	bgCtx := h.backgroundJobContext(object.WithVersionNotice(object.WithCompletionChecksum(object.WithWriteConditions(r.Context(), r.Header), r.Header),
 		func(id string) { versionID.Store(&id) }))
 	if !h.runBackground("S3 complete multipart upload", func() {
 		obj, err := h.objectManager.CompleteMultipartUpload(bgCtx, uploadID, parts)
@@ -806,25 +864,22 @@ func (h *Handler) partsToComplete(w http.ResponseWriter, r *http.Request, bucket
 }
 
 // completedUpload is an upload a request completes: the object it makes, and
-// the canned ACL it was created with, applied to that object.
+// the headers of the ACL it was created with, applied to that object.
 type completedUpload struct {
 	bucketName, objectKey, bucketPath, uploadID string
-	cannedACL                                   string
+	aclHeaders                                  http.Header
 }
 
-// result is the answer to the completion of the upload, but for its ETag.
-func (u completedUpload) result(h *Handler, r *http.Request) CompleteMultipartUploadResult {
+// result is the answer to the completion of the upload, which made obj.
+func (u completedUpload) result(h *Handler, r *http.Request, obj *object.Object) CompleteMultipartUploadResult {
 	return CompleteMultipartUploadResult{
 		Location: h.buildLocationURL(r, u.bucketName, u.objectKey),
 		Bucket:   u.bucketName,
 		Key:      u.objectKey,
-	}
-}
+		ETag:     QuoteETag(obj.ETag),
 
-// applyCannedACL gives the object the canned ACL the upload was created with.
-func (h *Handler) applyCannedACL(ctx context.Context, u completedUpload) {
-	if u.cannedACL != "" {
-		h.applyObjectCannedACLHeader(ctx, u.bucketPath, u.objectKey, u.cannedACL)
+		Checksums:    checksumsOf(obj.ChecksumAlgorithm, obj.ChecksumValue),
+		ChecksumType: obj.ChecksumType,
 	}
 }
 
@@ -836,15 +891,14 @@ func (h *Handler) writeCompletion(ctx context.Context, w http.ResponseWriter, r 
 		h.writeError(w, completionErrorCode(res.err), res.err.Error(), u.objectKey, r)
 		return
 	}
-	h.applyCannedACL(ctx, u)
+	h.applyHeaderACL(ctx, u.bucketPath, u.objectKey, u.aclHeaders)
 	if res.obj.VersionID != "" {
 		w.Header().Set("x-amz-version-id", res.obj.VersionID)
 	}
 	if res.obj.SSEAlgorithm != "" {
 		w.Header().Set("x-amz-server-side-encryption", res.obj.SSEAlgorithm)
 	}
-	result := u.result(h, r)
-	result.ETag = QuoteETag(res.obj.ETag)
+	result := u.result(h, r, res.obj)
 	h.writeXMLResponse(w, http.StatusOK, result)
 	h.notifyCompletion(ctx, r, u.bucketName, u.objectKey, res.obj)
 }
@@ -863,9 +917,8 @@ func (h *Handler) writeCompletionInBody(ctx context.Context, w http.ResponseWrit
 		logrus.WithField("versionID", res.obj.VersionID).Debug("CompleteMultipartUpload: version ID set after early 200, cannot set header")
 	}
 	// Apply x-amz-acl originally set during CreateMultipartUpload (if any).
-	h.applyCannedACL(ctx, u)
-	result := u.result(h, r)
-	result.ETag = QuoteETag(res.obj.ETag)
+	h.applyHeaderACL(ctx, u.bucketPath, u.objectKey, u.aclHeaders)
+	result := u.result(h, r, res.obj)
 	if err := xml.NewEncoder(w).Encode(result); err != nil {
 		logrus.WithError(err).Error("Failed to encode CompleteMultipartUpload response")
 	}
@@ -895,20 +948,21 @@ func (h *Handler) completionParts(w http.ResponseWriter, r *http.Request, object
 	parts := make([]object.Part, len(completeRequest.Parts))
 	for i, part := range completeRequest.Parts {
 		parts[i] = object.Part{PartNumber: part.PartNumber, ETag: part.ETag}
+		parts[i].ChecksumAlgorithm, parts[i].ChecksumValue = part.Checksums.given()
 	}
 	return parts, true
 }
 
-// uploadCannedACL is the x-amz-acl an upload was started with, "" when none.
-func (h *Handler) uploadCannedACL(r *http.Request, uploadID string) string {
+// uploadACLHeaders are the headers of the ACL an upload was started with.
+func (h *Handler) uploadACLHeaders(r *http.Request, uploadID string) http.Header {
 	if h.metadataStore == nil {
-		return ""
+		return nil
 	}
 	uploadMeta, err := h.metadataStore.GetMultipartUpload(r.Context(), uploadID)
 	if err != nil || uploadMeta == nil {
-		return ""
+		return nil
 	}
-	return object.UploadCannedACL(uploadMeta.Metadata)
+	return object.UploadPolicyHeaders(uploadMeta.Metadata)
 }
 
 // awaitCompletion waits for a completion. One that takes longer than
@@ -991,7 +1045,10 @@ var completionErrors = []struct {
 	{object.ErrUploadNotFound, "NoSuchUpload"},
 	{object.ErrInvalidPart, "InvalidPart"},
 	{object.ErrInvalidPartOrder, "InvalidPartOrder"},
+	{object.ErrBadDigest, "BadDigest"},
+	{object.ErrInvalidChecksumRequest, "InvalidRequest"},
 	{object.ErrPreconditionFailed, "PreconditionFailed"},
+	{object.ErrMayOnlyCreate, "AccessDenied"},
 	{object.ErrObjectNotFound, "NoSuchKey"},
 	{object.ErrBucketNotFound, "NoSuchBucket"},
 	{cluster.ErrClusterDegraded, "ServiceUnavailable"},
@@ -1110,8 +1167,10 @@ func (h *Handler) UploadPartCopy(w http.ResponseWriter, r *http.Request, uploadI
 		XMLName      xml.Name `xml:"CopyPartResult"`
 		LastModified s3Time   `xml:"LastModified"`
 		ETag         string   `xml:"ETag"`
+		Checksums
 	}
-	h.writeXMLResponse(w, http.StatusOK, CopyPartResult{LastModified: s3Time(time.Now()), ETag: QuoteETag(part.ETag)})
+	h.writeXMLResponse(w, http.StatusOK, CopyPartResult{LastModified: s3Time(time.Now()), ETag: QuoteETag(part.ETag),
+		Checksums: checksumsOf(part.ChecksumAlgorithm, part.ChecksumValue)})
 }
 
 // uploadCopiedPart uploads what a part copy read as the part; it answers a

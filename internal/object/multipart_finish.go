@@ -20,6 +20,14 @@ func PartsDigest(parts []Part) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+type onlyCreatesKey struct{}
+
+// WithOnlyCreates marks a write that may create its object and not replace
+// one, decided under the key's lock.
+func WithOnlyCreates(ctx context.Context) context.Context {
+	return context.WithValue(ctx, onlyCreatesKey{}, true)
+}
+
 type writeConditionsKey struct{}
 
 // WithWriteConditions carries a completion's If-Match and If-None-Match: the

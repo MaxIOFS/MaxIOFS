@@ -12,8 +12,8 @@ details of each operation are in the [API reference](api.md#s3-api-port-8080).
 | Buckets | ✅ | `CreateBucket`, `DeleteBucket`, `HeadBucket`, `ListBuckets`, `GetBucketLocation` |
 | Versioning | ✅ | `Get`/`PutBucketVersioning`, `ListObjectVersions`; suspended versioning and the `null` version |
 | Object Lock | ✅ | `Get`/`PutObjectLockConfiguration`; turned on for a bucket that exists once its versioning is enabled |
-| Policies | ⚠️ | `Get`/`Put`/`DeleteBucketPolicy`, `GetBucketPolicyStatus`. Conditions on `aws:SourceIp`, `aws:SecureTransport`, `aws:Referer`, `s3:x-amz-acl`, `s3:x-amz-grant-*`, `s3:RequestObjectTag/<key>` and `s3:prefix`, `IfExists` operators; a policy with another key is refused (`MalformedPolicy`) |
-| ACLs and ownership | ✅ | `Get`/`PutBucketAcl`, `Get`/`Put`/`DeleteBucketOwnershipControls` |
+| Policies | ⚠️ | `Get`/`Put`/`DeleteBucketPolicy`, `GetBucketPolicyStatus`. Conditions on `aws:SourceIp`, `aws:SecureTransport`, `aws:Referer`, `s3:x-amz-acl`, `s3:x-amz-grant-*`, `s3:RequestObjectTag/<key>`, `s3:RequestObjectTagKeys`, `s3:ExistingObjectTag/<key>`, `s3:x-amz-server-side-encryption`, `s3:x-amz-server-side-encryption-customer-algorithm`, `s3:x-amz-storage-class`, `s3:x-amz-copy-source`, `s3:x-amz-metadata-directive` and `s3:prefix`, `IfExists`, `Null`, `ForAnyValue:` and `ForAllValues:` operators; a policy with another key is refused (`MalformedPolicy`) |
+| ACLs and ownership | ✅ | Canned ACLs, `x-amz-grant-*` headers and grants in XML; `Get`/`PutBucketAcl`, `Get`/`Put`/`DeleteBucketOwnershipControls` |
 | Block Public Access | ✅ | `Get`/`Put`/`DeletePublicAccessBlock` |
 | CORS | ✅ | `Get`/`Put`/`DeleteBucketCors` |
 | Tagging | ✅ | `Get`/`Put`/`DeleteBucketTagging` |
@@ -38,7 +38,7 @@ details of each operation are in the [API reference](api.md#s3-api-port-8080).
 | Attributes | ✅ | `GetObjectAttributes` |
 | Tagging and ACLs | ✅ | `Get`/`Put`/`DeleteObjectTagging`, `Get`/`PutObjectAcl` |
 | Retention and legal hold | ✅ | `Get`/`PutObjectRetention`, `Get`/`PutObjectLegalHold`, governance bypass |
-| Checksums | ✅ | CRC32, CRC32C, CRC64NVME, SHA1 and SHA256, in a header or in the trailer of an aws-chunked body |
+| Checksums | ✅ | CRC32, CRC32C, CRC64NVME, SHA1 and SHA256, in a header or in the trailer of an aws-chunked body; `COMPOSITE` and `FULL_OBJECT` on multipart uploads |
 | SSE-C | ✅ | Over HTTPS, in a bucket that allows it, as in AWS |
 | Storage classes | ⚠️ | Every S3 class is taken and listed; in a cluster a class can live on nodes of its own. `GLACIER` and `DEEP_ARCHIVE` objects are read without a restore; `RestoreObject` is accepted |
 | S3 Select | ⚠️ | CSV, JSON Lines and Parquet in; CSV and JSON out. SQL by SQLite, `SELECT` only |

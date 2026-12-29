@@ -96,11 +96,12 @@ func SetHAAttributes(h http.Header, obj *object.Object) {
 	}
 }
 
-// setHAChecksum sends the object's client checksum (x-amz-checksum-*) with a
+// SetHAChecksum sends the object's client checksum (x-amz-checksum-*) with a
 // decrypt/re-encrypt transfer, so the replica keeps the same checksum. The
 // replica checks the body against it.
-func setHAChecksum(h http.Header, obj *object.Object) {
-	if obj == nil || obj.ChecksumAlgorithm == "" || obj.ChecksumValue == "" {
+func SetHAChecksum(h http.Header, obj *object.Object) {
+	// One of the parts' checksums is not of the body: it goes in the attributes.
+	if obj == nil || obj.ChecksumAlgorithm == "" || obj.ChecksumValue == "" || obj.ChecksumType == object.ChecksumComposite {
 		return
 	}
 	h.Set("x-amz-checksum-algorithm", obj.ChecksumAlgorithm)
@@ -543,7 +544,7 @@ func wholeCopyHeaders(bucket string, obj *object.Object) http.Header {
 		h.Set(HAObjectVersionHeader, obj.VersionID)
 	}
 	setHALastModified(h, obj)
-	setHAChecksum(h, obj)
+	SetHAChecksum(h, obj)
 	SetHAObjectLock(h, obj)
 	SetHAAttributes(h, obj)
 	SetHALocations(h, obj)

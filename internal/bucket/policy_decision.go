@@ -3,6 +3,7 @@ package bucket
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"strings"
 
@@ -15,7 +16,12 @@ type RequestFacts struct {
 	SecureTransport bool
 	// Keys are the request's other condition keys, by name in lower case (see
 	// RequestConditionKeys); a key the request lacks is not there.
-	Keys map[string]string
+	Keys map[string][]string
+	// VersionID is the version of the object the request names, "" for the latest.
+	VersionID string
+	// ObjectTags reads the tags of an object, for s3:ExistingObjectTag; none
+	// for one that is not there.
+	ObjectTags func(ctx context.Context, tenantID, bucketName, key, versionID string) (map[string]string, error)
 }
 
 type requestFactsKey struct{}
@@ -98,6 +104,11 @@ func decideBucketPolicy(ctx context.Context, m Manager, tenantID, action, resour
 	}
 
 	facts := RequestFactsFrom(ctx)
+	keys, err := withExistingTags(ctx, facts, policy, tenantID, action, resource)
+	if err != nil {
+		// Tags that cannot be read may be the denied ones: refuse.
+		return auth.BucketPolicyDeny, nil
+	}
 	if len(principals) == 0 {
 		// Without credentials only "*" matches.
 		principals = []string{""}
@@ -111,7 +122,7 @@ func decideBucketPolicy(ctx context.Context, m Manager, tenantID, action, resour
 			Bucket:          name,
 			SourceIP:        facts.SourceIP,
 			SecureTransport: facts.SecureTransport,
-			Keys:            facts.Keys,
+			Keys:            keys,
 		}) {
 		case DecisionExplicitDeny:
 			return auth.BucketPolicyDeny, policy
@@ -120,6 +131,46 @@ func decideBucketPolicy(ctx context.Context, m Manager, tenantID, action, resour
 		}
 	}
 	return decision, policy
+}
+
+// WithVersion says which version of its object the request is decided for.
+func WithVersion(ctx context.Context, versionID string) context.Context {
+	facts := RequestFactsFrom(ctx)
+	facts.VersionID = versionID
+	return WithRequestFacts(ctx, facts)
+}
+
+// withExistingTags is the request's keys with the tags its object has, read
+// only when the policy tests them on this action.
+func withExistingTags(ctx context.Context, facts RequestFacts, policy *Policy, tenantID, action, resource string) (map[string][]string, error) {
+	if !conditionKeyApplies(existingObjectTagKey+"tag", action) || !testsExistingTags(policy) {
+		return facts.Keys, nil
+	}
+	if facts.ObjectTags == nil {
+		return nil, errors.New("the tags of the object cannot be read")
+	}
+	name, key, _ := strings.Cut(strings.TrimPrefix(resource, "arn:aws:s3:::"), "/")
+	tags, err := facts.ObjectTags(ctx, tenantID, name, key, facts.VersionID)
+	if err != nil {
+		return nil, err
+	}
+	keys := tagKeys(existingObjectTagKey, tags)
+	maps.Copy(keys, facts.Keys)
+	return keys, nil
+}
+
+func testsExistingTags(policy *Policy) bool {
+	for _, st := range policy.Statement {
+		for _, block := range st.Condition {
+			keys, _ := block.(map[string]interface{})
+			for key := range keys {
+				if name, _ := conditionKeyName(key); name == existingObjectTagKey {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // bucketOfARN returns the bucket an S3 ARN names, or "".

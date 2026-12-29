@@ -60,8 +60,8 @@ func TestAPresignedURLGivesOnlyItsSignersAccess(t *testing.T) {
 	}
 }
 
-// A public WRITE grant lets anyone delete an object, which in a versioned
-// bucket adds a delete marker; it does not let them remove a version.
+// A public WRITE grant only lets anyone create an object, as in AWS: it deletes
+// neither the object nor a version of it.
 func TestAPublicWriteGrantDoesNotRemoveAVersion(t *testing.T) {
 	s := newClusterTestNode(t)
 	c := sdkClient(t, s)
@@ -92,7 +92,7 @@ func TestAPublicWriteGrantDoesNotRemoveAVersion(t *testing.T) {
 	}
 
 	assert.Equal(t, http.StatusForbidden, anonymousDelete("?versionId="+version), "the version is not anyone's to remove")
-	assert.Equal(t, http.StatusNoContent, anonymousDelete(""), "the object is deleted, with a delete marker")
+	assert.Equal(t, http.StatusForbidden, anonymousDelete(""), "nor is the object")
 	_, err = c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: aws.String("kept.txt"), VersionId: put.VersionId})
 	assert.NoError(t, err, "the version is kept")
 }

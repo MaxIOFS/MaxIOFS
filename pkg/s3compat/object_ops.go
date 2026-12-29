@@ -1,7 +1,7 @@
 package s3compat
 
 import (
-	"context"
+	"cmp"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -300,11 +300,19 @@ type getObjectAttributesResponse struct {
 	ETag         string                 `xml:"ETag,omitempty"`
 	StorageClass string                 `xml:"StorageClass,omitempty"`
 	ObjectSize   *int64                 `xml:"ObjectSize,omitempty"`
-	Checksum     *objectAttributesCksum `xml:"Checksum,omitempty"`
+	Checksum     *objectChecksum        `xml:"Checksum,omitempty"`
 	ObjectParts  *objectAttributesParts `xml:"ObjectParts,omitempty"`
 }
 
-type objectAttributesCksum struct {
+// objectChecksum is the checksum of an object and its type.
+type objectChecksum struct {
+	Checksums
+	ChecksumType string `xml:"ChecksumType"`
+}
+
+// Checksums are the checksum elements of S3's XML: the one of the algorithm
+// used is there.
+type Checksums struct {
 	ChecksumCRC32     string `xml:"ChecksumCRC32,omitempty"`
 	ChecksumCRC32C    string `xml:"ChecksumCRC32C,omitempty"`
 	ChecksumSHA1      string `xml:"ChecksumSHA1,omitempty"`
@@ -313,7 +321,52 @@ type objectAttributesCksum struct {
 }
 
 type objectAttributesParts struct {
-	TotalPartsCount int `xml:"TotalPartsCount"`
+	IsTruncated          bool                   `xml:"IsTruncated"`
+	MaxParts             int                    `xml:"MaxParts"`
+	NextPartNumberMarker int                    `xml:"NextPartNumberMarker"`
+	PartNumberMarker     int                    `xml:"PartNumberMarker"`
+	PartsCount           int                    `xml:"PartsCount"`
+	Parts                []objectAttributesPart `xml:"Part,omitempty"`
+}
+
+type objectAttributesPart struct {
+	PartNumber int   `xml:"PartNumber"`
+	Size       int64 `xml:"Size"`
+	Checksums
+}
+
+// field is the element of an algorithm, nil for one S3 does not have.
+func (c *Checksums) field(algorithm string) *string {
+	return map[string]*string{
+		"CRC32":     &c.ChecksumCRC32,
+		"CRC32C":    &c.ChecksumCRC32C,
+		"SHA1":      &c.ChecksumSHA1,
+		"SHA256":    &c.ChecksumSHA256,
+		"CRC64NVME": &c.ChecksumCRC64NVME,
+	}[strings.ToUpper(algorithm)]
+}
+
+// given is the checksum c holds, "" when none.
+func (c *Checksums) given() (algorithm, value string) {
+	for _, algorithm := range []string{"CRC32", "CRC32C", "CRC64NVME", "SHA1", "SHA256"} {
+		if v := *c.field(algorithm); v != "" {
+			return algorithm, v
+		}
+	}
+	return "", ""
+}
+
+func checksumsOf(algorithm, value string) Checksums {
+	var c Checksums
+	if field := c.field(algorithm); field != nil {
+		*field = value
+	}
+	return c
+}
+
+// checksumTypeOf is the type of the checksum of obj.
+func checksumTypeOf(obj *object.Object) string {
+	return cmp.Or(obj.ChecksumType, object.ChecksumFullObject)
 }
 
 // GetObjectAttributes returns object metadata without downloading the object body.
@@ -350,7 +403,16 @@ func (h *Handler) GetObjectAttributes(w http.ResponseWriter, r *http.Request) {
 	if h.writeCustomerKeyError(w, r, objectKey, object.CheckCustomerKey(obj, customerKey)) {
 		return
 	}
-	resp := objectAttributesOf(obj, r.Header.Get("x-amz-object-attributes"))
+	marker, maxParts, refusal := partsPage(url.Values{
+		"part-number-marker": r.Header.Values("x-amz-part-number-marker"), "max-parts": r.Header.Values("x-amz-max-parts")})
+	if refusal != "" {
+		h.writeError(w, "InvalidArgument", refusal, objectKey, r)
+		return
+	}
+	resp := objectAttributesOf(obj, strings.Join(r.Header.Values("x-amz-object-attributes"), ","))
+	if resp.ObjectParts != nil {
+		resp.ObjectParts.page(obj, marker, maxParts)
+	}
 
 	w.Header().Set("Content-Type", "application/xml")
 	w.Header().Set("Last-Modified", obj.LastModified.UTC().Format(http.TimeFormat))
@@ -386,28 +448,42 @@ func objectAttributesOf(obj *object.Object, asked string) getObjectAttributesRes
 		resp.Checksum = checksumAttributeOf(obj)
 	}
 	if count := partsCountOf(obj.ETag); requested["ObjectParts"] && count > 0 {
-		resp.ObjectParts = &objectAttributesParts{TotalPartsCount: count}
+		resp.ObjectParts = &objectAttributesParts{PartsCount: count}
 	}
 	return resp
 }
 
 // checksumAttributeOf is the checksum obj was written with, nil when none.
-func checksumAttributeOf(obj *object.Object) *objectAttributesCksum {
+func checksumAttributeOf(obj *object.Object) *objectChecksum {
 	if obj.ChecksumAlgorithm == "" || obj.ChecksumValue == "" {
 		return nil
 	}
-	ck := &objectAttributesCksum{}
-	field := map[string]*string{
-		"CRC32":     &ck.ChecksumCRC32,
-		"CRC32C":    &ck.ChecksumCRC32C,
-		"SHA1":      &ck.ChecksumSHA1,
-		"SHA256":    &ck.ChecksumSHA256,
-		"CRC64NVME": &ck.ChecksumCRC64NVME,
-	}[strings.ToUpper(obj.ChecksumAlgorithm)]
-	if field != nil {
-		*field = obj.ChecksumValue
+	return &objectChecksum{Checksums: checksumsOf(obj.ChecksumAlgorithm, obj.ChecksumValue), ChecksumType: checksumTypeOf(obj)}
+}
+
+// page fills in the parts of obj after marker, maxParts at most. As in AWS,
+// only the count is given of an object whose parts have no checksum.
+func (p *objectAttributesParts) page(obj *object.Object, marker, maxParts int) {
+	p.PartNumberMarker, p.MaxParts = marker, maxParts
+	if obj.PartChecksum(1) == "" {
+		return
 	}
-	return ck
+	number := 0
+	for _, run := range obj.Parts {
+		for range run.Count {
+			number++
+			if number <= marker {
+				continue
+			}
+			if len(p.Parts) == maxParts {
+				p.IsTruncated = true
+				return
+			}
+			p.Parts = append(p.Parts, objectAttributesPart{PartNumber: number, Size: run.Size,
+				Checksums: checksumsOf(obj.ChecksumAlgorithm, obj.PartChecksum(number))})
+			p.NextPartNumberMarker = number
+		}
+	}
 }
 
 // partsCountOf is the number of parts of an object written in parts, from its
@@ -435,7 +511,7 @@ func (h *Handler) GetObjectTagging(w http.ResponseWriter, r *http.Request) {
 		"object": objectKey,
 	}).Debug("S3 API: GetObjectTagging")
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionGetObjectTagging) {
+	if !h.requireObjectActionOrPublic(w, r, bucketName, objectKey, auth.ActionGetObjectTagging, "") {
 		return
 	}
 
@@ -489,10 +565,10 @@ func (h *Handler) PutObjectTagging(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	requested := make(map[string]string, len(xmlTagging.TagSet.Tags))
 	for _, tag := range xmlTagging.TagSet.Tags {
-		requested[bucket.RequestObjectTagKey(tag.Key)] = tag.Value
+		requested[tag.Key] = tag.Value
 	}
-	r = r.WithContext(bucket.WithConditionKeys(r.Context(), requested))
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObjectTagging) {
+	r = r.WithContext(bucket.WithConditionKeys(r.Context(), bucket.RequestTagKeys(requested)))
+	if !h.requireObjectActionOrPublic(w, r, bucketName, objectKey, auth.ActionPutObjectTagging, "") {
 		return
 	}
 	if decodeErr != nil {
@@ -534,7 +610,7 @@ func (h *Handler) DeleteObjectTagging(w http.ResponseWriter, r *http.Request) {
 		"object": objectKey,
 	}).Debug("S3 API: DeleteObjectTagging")
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionDeleteObjectTagging) {
+	if !h.requireObjectActionOrPublic(w, r, bucketName, objectKey, auth.ActionDeleteObjectTagging, "") {
 		return
 	}
 
@@ -591,7 +667,7 @@ func (h *Handler) GetObjectACL(w http.ResponseWriter, r *http.Request) {
 		"object": objectKey,
 	}).Debug("S3 API: GetObjectACL")
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionGetObjectAcl) {
+	if !h.requireObjectActionOrPublic(w, r, bucketName, objectKey, auth.ActionGetObjectAcl, acl.PermissionReadACP) {
 		return
 	}
 
@@ -633,7 +709,7 @@ func (h *Handler) PutObjectACL(w http.ResponseWriter, r *http.Request) {
 		"object": objectKey,
 	}).Debug("S3 API: PutObjectACL")
 
-	if !h.requireObjectS3Action(w, r, bucketName, objectKey, auth.ActionPutObjectAcl) {
+	if !h.requireObjectActionOrPublic(w, r, bucketName, objectKey, auth.ActionPutObjectAcl, acl.PermissionWriteACP) {
 		return
 	}
 
@@ -661,15 +737,16 @@ func (h *Handler) PutObjectACL(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// objectACLAsked is the ACL a PutObjectAcl sets, a canned one or the one in
+// objectACLAsked is the ACL a PutObjectAcl sets, that of its headers or the one in
 // its body. False when it answered one that is not valid.
 func (h *Handler) objectACLAsked(w http.ResponseWriter, r *http.Request, objectKey string) (asked *object.ACL, ok bool) {
-	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
-		asked = cannedObjectACL(r.Context(), cannedACL)
-		if asked == nil {
-			h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, objectKey, r)
-		}
-		return asked, asked != nil
+	byHeader, err := headerACL(r.Context(), r.Header)
+	if err != nil {
+		h.writeHeaderACLError(w, r, objectKey, err)
+		return nil, false
+	}
+	if byHeader != nil {
+		return objectACLOf(byHeader), true
 	}
 
 	body, err := readS3ControlBody(w, r)
@@ -698,31 +775,6 @@ func (h *Handler) objectACLAsked(w http.ResponseWriter, r *http.Request, objectK
 		})
 	}
 	return asked, true
-}
-
-// cannedObjectACL is the object ACL a canned ACL names, owned by the caller;
-// nil for a name that is none.
-func cannedObjectACL(ctx context.Context, cannedACL string) *object.ACL {
-	if !acl.IsValidCannedACL(cannedACL) {
-		return nil
-	}
-	canned := &object.ACL{Owner: object.Owner{ID: "maxiofs", DisplayName: "MaxIOFS"}}
-	if user, ok := auth.GetUserFromContext(ctx); ok && user != nil {
-		canned.Owner = object.Owner{ID: user.ID, DisplayName: user.Username}
-	}
-	for _, g := range acl.GetCannedACLGrants(cannedACL, canned.Owner.ID, canned.Owner.DisplayName) {
-		canned.Grants = append(canned.Grants, object.Grant{
-			Grantee: object.Grantee{
-				Type:         string(g.Grantee.Type),
-				ID:           g.Grantee.ID,
-				DisplayName:  g.Grantee.DisplayName,
-				EmailAddress: g.Grantee.EmailAddress,
-				URI:          g.Grantee.URI,
-			},
-			Permission: string(g.Permission),
-		})
-	}
-	return canned
 }
 
 // CopyObject copies an object from one location to another
@@ -765,8 +817,10 @@ func (h *Handler) CopyObject(w http.ResponseWriter, r *http.Request) {
 		XMLName      xml.Name `xml:"CopyObjectResult"`
 		LastModified s3Time   `xml:"LastModified"`
 		ETag         string   `xml:"ETag"`
+		*objectChecksum
 	}
-	h.writeXMLResponse(w, http.StatusOK, CopyObjectResult{LastModified: s3Time(destObj.LastModified), ETag: QuoteETag(destObj.ETag)})
+	h.writeXMLResponse(w, http.StatusOK, CopyObjectResult{LastModified: s3Time(destObj.LastModified), ETag: QuoteETag(destObj.ETag),
+		objectChecksum: checksumAttributeOf(destObj)})
 	h.ObjectsChanged(r.Context(), c.destTenantID, c.destBucket, ObjectChange{Key: c.destKey, Event: "s3:ObjectCreated:Copy", ETag: destObj.ETag, Size: destObj.Size})
 }
 
@@ -811,9 +865,7 @@ func (h *Handler) putCopy(w http.ResponseWriter, r *http.Request, c *objectCopy,
 		h.writeObjectWriteError(w, r, err, c.destBucket, c.destKey)
 		return nil, false
 	}
-	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
-		h.applyObjectCannedACLHeader(r.Context(), c.destPath, c.destKey, cannedACL)
-	}
+	h.applyHeaderACL(r.Context(), c.destPath, c.destKey, r.Header)
 	if err := h.copyTagging(r, taggingDirective, tags, c.sourcePath, c.sourceKey, c.sourceVersionID, c.destPath, c.destKey); err != nil {
 		h.writeError(w, "InternalError", err.Error(), c.destKey, r)
 		return nil, false
@@ -935,6 +987,11 @@ func copyHeaders(r *http.Request, directive string, sourceObj *object.Object) ht
 			headers.Set(name, v)
 		}
 	}
+	// The copy's checksum is taken of its bytes: the one asked for, or the
+	// source's algorithm.
+	if algorithm := cmp.Or(r.Header.Get("x-amz-checksum-algorithm"), sourceObj.ChecksumAlgorithm); algorithm != "" {
+		headers.Set("x-amz-checksum-algorithm", algorithm)
+	}
 	// The copy is of the class asked for, STANDARD otherwise, as in S3.
 	if sc := r.Header.Get("x-amz-storage-class"); sc != "" {
 		headers.Set("x-amz-storage-class", sc)
@@ -962,7 +1019,7 @@ func (h *Handler) copyTagging(r *http.Request, directive string, replacement *ob
 // copyChangesSomething reports whether a copy of an object onto itself
 // changes it: S3 refuses one that changes nothing.
 func copyChangesSomething(r *http.Request, directive, taggingDirective string) bool {
-	if directive == "REPLACE" || taggingDirective == "REPLACE" {
+	if directive == "REPLACE" || taggingDirective == "REPLACE" || acl.HasHeaderGrants(r.Header) {
 		return true
 	}
 	changes := []string{"x-amz-storage-class", "x-amz-website-redirect-location", "x-amz-acl",

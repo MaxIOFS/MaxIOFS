@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/maxiofs/maxiofs/internal/auth"
+	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/maxiofs/maxiofs/internal/object"
 )
 
@@ -15,7 +16,7 @@ func (h *Handler) requireCopySourceRead(w http.ResponseWriter, r *http.Request, 
 	if versionID != "" {
 		action = auth.ActionGetObjectVersion
 	}
-	ctx := r.Context()
+	ctx := bucket.WithVersion(r.Context(), versionID)
 	tenantID := h.resolveBucketTenantID(r, sourceBucket)
 	user, signed := auth.GetUserFromContext(ctx)
 	if signed && h.userMayDo(ctx, user, tenantID, action, objectARN(sourceBucket, sourceKey), func() bool {
@@ -40,6 +41,7 @@ type objectCopy struct {
 // mayCopyInto checks the caller may read the copy's source and write its
 // destination; it answers a refusal itself.
 func (h *Handler) mayCopyInto(w http.ResponseWriter, r *http.Request, c *objectCopy) bool {
+	auth.NoteCopySource(r.Context(), auth.CopySource{Bucket: c.sourceBucket, Key: c.sourceKey})
 	if !h.requireCopySourceRead(w, r, c.sourceBucket, c.sourceKey, c.sourceVersionID) {
 		return false
 	}
@@ -91,5 +93,6 @@ func (h *Handler) openCopySource(w http.ResponseWriter, r *http.Request, sourceB
 		reader.Close()
 		return nil, nil, false
 	}
+	auth.NoteCopySource(r.Context(), auth.CopySource{Bucket: sourceBucket, Key: sourceKey, Read: true})
 	return obj, reader, true
 }

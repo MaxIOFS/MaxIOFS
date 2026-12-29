@@ -31,6 +31,16 @@ type AccessLogEntry struct {
 	BytesSent  int64
 }
 
+// ofCopySource is the record of the GET part of the copy e records, for the
+// source's bucket: AWS logs a copy twice.
+func (e AccessLogEntry) ofCopySource(source auth.CopySource) AccessLogEntry {
+	e.BucketName, e.ObjectKey, e.Operation, e.BytesSent = source.Bucket, source.Key, "REST.COPY.OBJECT_GET", 0
+	if source.Read {
+		e.HTTPStatus = http.StatusOK
+	}
+	return e
+}
+
 // BucketAccessLogger asynchronously delivers S3 server access logs to the configured
 // target bucket in AWS S3 access log format.
 type BucketAccessLogger struct {
@@ -263,7 +273,7 @@ func (s *Server) s3AccessLoggingMiddleware() mux.MiddlewareFunc {
 
 			requestID := w.Header().Get("x-amz-request-id")
 
-			s.accessLogger.Log(AccessLogEntry{
+			entry := AccessLogEntry{
 				Timestamp:  start,
 				BucketName: bucketName,
 				ObjectKey:  objectKey,
@@ -274,7 +284,11 @@ func (s *Server) s3AccessLoggingMiddleware() mux.MiddlewareFunc {
 				RequestID:  requestID,
 				HTTPStatus: crw.statusCode,
 				BytesSent:  crw.bytes,
-			})
+			}
+			s.accessLogger.Log(entry)
+			if source := auth.OutcomeOf(r.Context()).CopySource; source.Bucket != "" {
+				s.accessLogger.Log(entry.ofCopySource(source))
+			}
 		})
 	}
 }

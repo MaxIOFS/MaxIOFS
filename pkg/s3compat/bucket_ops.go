@@ -445,7 +445,7 @@ func (h *Handler) GetBucketACL(w http.ResponseWriter, r *http.Request) {
 
 	logrus.WithField("bucket", bucketName).Debug("S3 API: GetBucketACL")
 
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionGetBucketAcl) {
+	if !h.requireBucketActionOrPublic(w, r, bucketName, auth.ActionGetBucketAcl, acl.PermissionReadACP) {
 		return
 	}
 	tenantID := h.resolveBucketTenantID(r, bucketName)
@@ -477,28 +477,6 @@ func (h *Handler) GetBucketACL(w http.ResponseWriter, r *http.Request) {
 	h.writeXMLResponse(w, http.StatusOK, s3ACL)
 }
 
-// cannedBucketACL is the ACL a canned ACL gives a bucket of the requester; nil
-// for a value that is not a canned ACL.
-func cannedBucketACL(r *http.Request, cannedACL string) *acl.ACL {
-	if !acl.IsValidCannedACL(cannedACL) {
-		return nil
-	}
-	ownerID, ownerDisplayName := "maxiofs", "MaxIOFS"
-	if user, ok := auth.GetUserFromContext(r.Context()); ok && user != nil {
-		ownerID = user.ID
-		ownerDisplayName = user.Username
-	}
-	grants := acl.GetCannedACLGrants(cannedACL, ownerID, ownerDisplayName)
-	if grants == nil {
-		return nil
-	}
-	return &acl.ACL{
-		Owner:     acl.Owner{ID: ownerID, DisplayName: ownerDisplayName},
-		Grants:    grants,
-		CannedACL: cannedACL,
-	}
-}
-
 // PutBucketACL sets the bucket ACL
 func (h *Handler) PutBucketACL(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -506,22 +484,17 @@ func (h *Handler) PutBucketACL(w http.ResponseWriter, r *http.Request) {
 
 	logrus.WithField("bucket", bucketName).Debug("S3 API: PutBucketACL")
 
-	if !h.requireBucketS3Action(w, r, bucketName, auth.ActionPutBucketAcl) {
+	if !h.requireBucketActionOrPublic(w, r, bucketName, auth.ActionPutBucketAcl, acl.PermissionWriteACP) {
 		return
 	}
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 
-	// Check for canned ACL header
-	cannedACL := r.Header.Get("x-amz-acl")
-
-	var aclData *acl.ACL
-
-	if cannedACL != "" {
-		if aclData = cannedBucketACL(r, cannedACL); aclData == nil {
-			h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, bucketName, r)
-			return
-		}
-	} else {
+	aclData, err := headerACL(r.Context(), r.Header)
+	if err != nil {
+		h.writeHeaderACLError(w, r, bucketName, err)
+		return
+	}
+	if aclData == nil {
 		// Parse XML ACL from body
 		body, err := readS3ControlBody(w, r)
 		if err != nil {

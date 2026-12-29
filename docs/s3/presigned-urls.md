@@ -83,6 +83,10 @@ The `tagging` field tags the object. Its value is the XML of
 <Tagging><TagSet><Tag><Key>team</Key><Value>red</Value></Tag></TagSet></Tagging>
 ```
 
+The form also takes `Cache-Control`, `Content-Disposition`, `Content-Encoding`,
+`Expires`, `x-amz-meta-*`, `x-amz-storage-class`, `x-amz-server-side-encryption`
+and `x-amz-checksum-*`, each with its condition in the policy.
+
 A form without a policy or signature is anonymous, as in S3. It is taken
 where an upload without credentials is: a bucket policy that allows
 `s3:PutObject` to everyone, or a bucket ACL that grants WRITE to everyone,

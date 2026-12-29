@@ -85,8 +85,6 @@ func TestAnotherTenantGetsWhatTheBucketGrantsEveryone(t *testing.T) {
 	assert.True(t, refused(get(stranger, "open", "k")), "another tenant's user without a permission of its own")
 
 	// Nothing a request without credentials may not do.
-	_, err = outsider.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String("open"), Key: aws.String("k")})
-	assert.True(t, refused(err), "GetObjectTagging")
 	_, err = outsider.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String("open")})
 	assert.True(t, refused(err), "GetBucketVersioning")
 	_, err = outsider.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String("open")})

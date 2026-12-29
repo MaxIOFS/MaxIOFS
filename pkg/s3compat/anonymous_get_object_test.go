@@ -186,8 +186,8 @@ func TestAnonymousGetObject_ShareGrantsPrivateObject(t *testing.T) {
 	assert.Equal(t, "avatar", string(body))
 }
 
-// WRITE on an object grants nothing, as in AWS: a delete without credentials
-// takes WRITE on the bucket, which Block Public Access voids.
+// WRITE to everyone, on an object or on its bucket, deletes nothing without
+// credentials, as in AWS: that takes a bucket policy.
 func TestAnonymousDelete_TheBucketsACLDecides(t *testing.T) {
 	ctx := context.Background()
 	everyone := acl.Grantee{Type: acl.GranteeTypeGroup, URI: acl.GroupAllUsers}
@@ -196,7 +196,7 @@ func TestAnonymousDelete_TheBucketsACLDecides(t *testing.T) {
 		want                    int
 	}{
 		"a private bucket":                      {false, false, http.StatusForbidden},
-		"a writable bucket":                     {true, false, http.StatusNoContent},
+		"a writable bucket":                     {true, false, http.StatusForbidden},
 		"a private bucket, public ACLs ignored": {false, true, http.StatusForbidden},
 		"a writable one, public ACLs ignored":   {true, true, http.StatusForbidden},
 	} {

@@ -25,6 +25,10 @@ type MultipartUpload struct {
 	Parts        []Part            `json:"parts,omitempty"`
 	Initiator    UploadInitiator   `json:"initiator"`
 
+	// The checksum it was created to have; empty for none.
+	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty"`
+	ChecksumType      string `json:"checksum_type,omitempty"`
+
 	// PartDEK, PartDEKIV and PartKEKVersion: the upload's DEK wrapped with
 	// the KEK, the nonce of the wrap and the KEK's version; its parts are
 	// encrypted with it. Empty for an upload started before they were;
@@ -51,6 +55,9 @@ type Part struct {
 	ETag         string    `json:"etag"`
 	Size         int64     `json:"size"`
 	LastModified time.Time `json:"last_modified"`
+
+	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty"`
+	ChecksumValue     string `json:"checksum_value,omitempty"`
 }
 
 // RetentionConfig represents object retention configuration for Object Lock

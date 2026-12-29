@@ -17,7 +17,8 @@ func TestPolicyRequestFacts(t *testing.T) {
 	s := &Server{config: &config.Config{TrustedProxies: []string{"203.0.113.10"}}}
 	var got bucket.RequestFacts
 	handler := s.policyRequestFacts(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got = bucket.RequestFactsFrom(r.Context())
+		all := bucket.RequestFactsFrom(r.Context())
+		got = bucket.RequestFacts{SourceIP: all.SourceIP, SecureTransport: all.SecureTransport}
 	}))
 	facts := func(remote string, secure bool) bucket.RequestFacts {
 		req := httptest.NewRequest("GET", "/bucket/key", nil)

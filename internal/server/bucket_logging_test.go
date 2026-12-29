@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/maxiofs/maxiofs/internal/auth"
 	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/stretchr/testify/assert"
@@ -108,4 +110,38 @@ func TestInventoryReportsGoOnlyWhereTheCallerMayWrite(t *testing.T) {
 
 	assert.Equal(t, http.StatusForbidden, callAs(t, s, "acme-member", s.handlePutBucketInventory, src, into("inv-closed")), "a bucket it may not write to")
 	assert.Equal(t, http.StatusOK, callAs(t, s, "acme-member", s.handlePutBucketInventory, src, into("inv-open")), "a bucket it may write to")
+}
+
+// A copy is logged twice, as in AWS: its PUT in the destination's log and its
+// GET in the source's, refused when the source was.
+func TestACopyIsLoggedInItsSourceToo(t *testing.T) {
+	s := newClusterTestNode(t)
+	ctx := context.Background()
+	require.NoError(t, s.authManager.CreateTenant(ctx, &auth.Tenant{ID: "tenant-acme", Name: "acme", Status: auth.TenantStatusActive}))
+	client := userSDKClient(t, s, "acme-owner", "tenant-acme", auth.RoleTenantAdmin)
+	for _, name := range []string{"copy-src", "copy-dst", "copy-logs"} {
+		require.NoError(t, s.bucketManager.CreateBucket(ctx, "tenant-acme", name, ""))
+	}
+	for _, name := range []string{"copy-src", "copy-dst"} {
+		require.NoError(t, s.bucketManager.SetLogging(ctx, "tenant-acme", name, &bucket.LoggingConfig{TargetBucket: "copy-logs", TargetPrefix: name + "/"}))
+	}
+	src, dst := aws.String("copy-src"), aws.String("copy-dst")
+	_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: src, Key: aws.String("a"), Body: strings.NewReader("x")})
+	require.NoError(t, err)
+	_, err = client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: dst, Key: aws.String("b"), CopySource: aws.String("copy-src/a")})
+	require.NoError(t, err)
+	_, err = client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: dst, Key: aws.String("b"), CopySource: aws.String("copy-src/gone")})
+	require.Error(t, err)
+	up, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: dst, Key: aws.String("m")})
+	require.NoError(t, err)
+	_, err = client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: dst, Key: aws.String("m"), UploadId: up.UploadId, PartNumber: aws.Int32(1), CopySource: aws.String("copy-src/a")})
+	require.NoError(t, err)
+	s.accessLogger.Stop()
+
+	source := deliveredLogs(t, s, "tenant-acme/copy-logs", "copy-src/")
+	assert.Equal(t, 2, strings.Count(source, " REST.COPY.OBJECT_GET a - 200 "), source)
+	assert.Equal(t, 1, strings.Count(source, " REST.COPY.OBJECT_GET gone - 404 "), source)
+	destination := deliveredLogs(t, s, "tenant-acme/copy-logs", "copy-dst/")
+	assert.Equal(t, 1, strings.Count(destination, " REST.COPY.OBJECT b - 200 "), destination)
+	assert.NotContains(t, destination, "_GET")
 }

@@ -189,7 +189,7 @@ func TestStoreEncryptedMultipartObject(t *testing.T) {
 	originalETag := "multipart-etag-12345"
 
 	// Call storeEncryptedMultipartObject
-	err = om.storeEncryptedMultipartObject(ctx, ref, []Part{*part}, upload.UploadID, upload, originalSize, originalETag+"-1")
+	err = om.storeEncryptedMultipartObject(ctx, ref, []Part{*part}, upload.UploadID, upload, originalSize, originalETag+"-1", nil)
 
 	// Should either succeed (if encryption configured) or fail gracefully
 	if err != nil {

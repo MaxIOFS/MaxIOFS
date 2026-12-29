@@ -92,8 +92,11 @@ type Object struct {
 	StorageClass       string            `json:"storage_class"`
 	ChecksumAlgorithm  string            `json:"checksum_algorithm,omitempty"`
 	ChecksumValue      string            `json:"checksum_value,omitempty"`
-	VersionID          string            `json:"version_id,omitempty"`
-	IsLatest           bool              `json:"is_latest,omitempty"`
+	ChecksumType       string            `json:"checksum_type,omitempty"`
+	// PartChecksums are the raw checksums of its parts, one after another; internal.
+	PartChecksums []byte `json:"-"`
+	VersionID     string `json:"version_id,omitempty"`
+	IsLatest      bool   `json:"is_latest,omitempty"`
 	// WrittenAt orders two writes of one second between nodes (unix
 	// nanoseconds); internal.
 	WrittenAt int64 `json:"-"`
@@ -2314,6 +2317,10 @@ func (om *objectManager) CreateMultipartUpload(ctx context.Context, bucket, key 
 	}
 
 	// Generate unique upload ID
+	checksumAlgorithm, checksumType, err := uploadChecksum(headers)
+	if err != nil {
+		return nil, err
+	}
 	uploadID, err := om.generateUploadID(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate upload ID: %w", err)
@@ -2325,6 +2332,11 @@ func (om *objectManager) CreateMultipartUpload(ctx context.Context, bucket, key 
 	metadata := uploadMetadata(storageMetadata, userMetadata, headers.Get("x-amz-acl"))
 	if tagging := headers.Get("x-amz-tagging"); tagging != "" {
 		metadata[uploadTagging] = tagging
+	}
+	for _, name := range uploadPolicyHeaders {
+		if v := headers.Get(name); v != "" {
+			metadata[uploadPolicyPrefix+name] = v
+		}
 	}
 	if hasObjectLockHeaders(headers) {
 		kept, err := uploadObjectLock(ctx, bucketMeta, headers)
@@ -2346,6 +2358,9 @@ func (om *objectManager) CreateMultipartUpload(ctx context.Context, bucket, key 
 		Metadata:     metadata,
 		Parts:        []Part{},
 		Initiator:    uploadInitiatorFrom(ctx),
+
+		ChecksumAlgorithm: checksumAlgorithm,
+		ChecksumType:      checksumType,
 	}
 	if err := om.newUploadKey(ctx, multipart); err != nil {
 		return nil, err
@@ -2385,6 +2400,13 @@ func (om *objectManager) UploadPart(ctx context.Context, uploadID string, partNu
 	// A part is stored encrypted with the upload's key; its ETag and size are
 	// those of what was sent, but for an upload with a customer key, whose
 	// ETag is the MD5 of the bytes stored.
+	checksum, err := partChecksumOf(data, upload.ChecksumAlgorithm)
+	if err != nil {
+		return nil, err
+	}
+	if checksum != nil {
+		data = checksum
+	}
 	plain := &countingMD5{r: data, hash: md5.New()}
 	if partKey != nil {
 		partMetadata["encrypted"] = "true"
@@ -2424,11 +2446,14 @@ func (om *objectManager) UploadPart(ctx context.Context, uploadID string, partNu
 		Size:         size,
 		LastModified: time.Unix(lastModified, 0),
 	}
+	if checksum != nil {
+		row.ChecksumAlgorithm, row.ChecksumValue = checksum.sum()
+	}
 	if err := om.commitPart(ctx, row, undo); err != nil {
 		return nil, err
 	}
 	om.partStored(uploadID, partNumber, size)
-	return &Part{PartNumber: partNumber, ETag: partETag, Size: size, LastModified: row.LastModified}, nil
+	return partFrom(row), nil
 }
 
 // partUpload is the upload a part is written to, once the part's key is the
@@ -2521,12 +2546,7 @@ func (om *objectManager) ListParts(ctx context.Context, uploadID string) ([]Part
 	// Convert to object.Part
 	parts := make([]Part, len(metaParts))
 	for i, mp := range metaParts {
-		parts[i] = Part{
-			PartNumber:   mp.PartNumber,
-			ETag:         mp.ETag,
-			Size:         mp.Size,
-			LastModified: mp.LastModified,
-		}
+		parts[i] = *partFrom(mp)
 	}
 
 	return parts, nil
@@ -2640,7 +2660,11 @@ func (c *completion) commit(parts []Part) (_ *Object, resultErr error) {
 	if err := c.om.checkWriteConditions(c.ctx, bucket, key, writeConditionsFrom(c.ctx)); err != nil {
 		return nil, err
 	}
-	totalSize, partSizes, err := c.om.validateAndCalculatePartsSize(c.ctx, c.uploadID, parts)
+	totalSize, partRows, err := c.om.validateAndCalculatePartsSize(c.ctx, c.uploadID, parts)
+	if err != nil {
+		return nil, err
+	}
+	checksum, err := c.checksum(partRows, totalSize)
 	if err != nil {
 		return nil, err
 	}
@@ -2663,7 +2687,7 @@ func (c *completion) commit(parts []Part) (_ *Object, resultErr error) {
 		return nil, err
 	}
 	defer previous.settle(&resultErr)
-	object, err := c.publish(parts, totalSize, partSizes, multipartETag)
+	object, err := c.publish(parts, totalSize, partSizesOf(partRows), multipartETag, checksum)
 	if err != nil {
 		return nil, err
 	}
@@ -2716,8 +2740,11 @@ func (c *completion) keepPrevious() (*overwrite, error) {
 
 // publish stores the parts, sealed, as the data of the object, and returns the
 // object it is with its lock, kept in its sidecar too.
-func (c *completion) publish(parts []Part, totalSize int64, partSizes []int64, multipartETag string) (*Object, error) {
-	if err := c.om.storeEncryptedMultipartObject(c.ctx, c.ref, parts, c.uploadID, c.upload, totalSize, multipartETag); err != nil {
+func (c *completion) publish(parts []Part, totalSize int64, partSizes []int64, multipartETag string, checksum *completionChecksum) (*Object, error) {
+	if err := c.om.storeEncryptedMultipartObject(c.ctx, c.ref, parts, c.uploadID, c.upload, totalSize, multipartETag, checksum.content); err != nil {
+		return nil, err
+	}
+	if err := checksum.settle(); err != nil {
 		return nil, err
 	}
 	storageMetadata, err := c.om.storage.GetMetadata(c.ctx, c.ref)
@@ -2747,7 +2774,9 @@ func (c *completion) publish(parts []Part, totalSize int64, partSizes []int64, m
 		VersionID:    c.versionID,
 		SSEAlgorithm: "AES256",
 	}
-	if c.upload.CustomerDEK != "" {
+	if c.upload.CustomerDEK == "" {
+		checksum.describe(object)
+	} else {
 		object.SSEAlgorithm = ""
 		object.CustomerDEK, object.CustomerDEKIV = c.upload.CustomerDEK, c.upload.CustomerDEKIV
 	}
@@ -3499,15 +3528,15 @@ func partRuns(sizes []int64) []metadata.PartRun {
 }
 
 // validateAndCalculatePartsSize checks the parts an upload is completed with
-// and gives their total size and the size of each, in order.
-func (om *objectManager) validateAndCalculatePartsSize(ctx context.Context, uploadID string, parts []Part) (int64, []int64, error) {
+// and gives their total size and their rows, in order.
+func (om *objectManager) validateAndCalculatePartsSize(ctx context.Context, uploadID string, parts []Part) (int64, []*metadata.PartMetadata, error) {
 	if len(parts) == 0 {
 		return 0, nil, fmt.Errorf("no parts provided")
 	}
 
 	// Validate requested order, part metadata, ETags, and storage presence.
 	var totalSize int64
-	sizes := make([]int64, 0, len(parts))
+	rows := make([]*metadata.PartMetadata, 0, len(parts))
 	previousPartNumber := 0
 	for _, part := range parts {
 		if part.PartNumber <= previousPartNumber {
@@ -3525,6 +3554,9 @@ func (om *objectManager) validateAndCalculatePartsSize(ctx context.Context, uplo
 		if part.ETag != "" && strings.Trim(part.ETag, "\"") != strings.Trim(partMeta.ETag, "\"") {
 			return 0, nil, ErrInvalidPart
 		}
+		if part.ChecksumValue != "" && part.ChecksumAlgorithm == partMeta.ChecksumAlgorithm && part.ChecksumValue != partMeta.ChecksumValue {
+			return 0, nil, ErrInvalidPart
+		}
 
 		exists, err := om.storage.PartExists(ctx, uploadID, part.PartNumber)
 		if err != nil {
@@ -3534,10 +3566,10 @@ func (om *objectManager) validateAndCalculatePartsSize(ctx context.Context, uplo
 			return 0, nil, ErrInvalidPart
 		}
 		totalSize += partMeta.Size
-		sizes = append(sizes, partMeta.Size)
+		rows = append(rows, partMeta)
 	}
 
-	return totalSize, sizes, nil
+	return totalSize, rows, nil
 }
 
 // computeMultipartETag computes the S3-spec ETag for a completed multipart upload.
@@ -3584,6 +3616,10 @@ func (om *objectManager) updateMetricsAndCleanupMultipart(ctx context.Context, b
 		ETag:      completed.ETag,
 		VersionID: completed.VersionID,
 		Parts:     PartsDigest(parts),
+
+		ChecksumAlgorithm: completed.ChecksumAlgorithm,
+		ChecksumValue:     completed.ChecksumValue,
+		ChecksumType:      completed.ChecksumType,
 	}); err != nil {
 		logrus.WithError(err).Warn("Failed to delete multipart upload state after completion")
 		return
@@ -3602,7 +3638,8 @@ func (om *objectManager) CheckWriteConditions(ctx context.Context, bucket, key s
 // object it replaces has to be, or not be, as they say.
 func (om *objectManager) checkWriteConditions(ctx context.Context, bucket, key string, headers http.Header) error {
 	ifMatch, ifNoneMatch := headers.Get("If-Match"), headers.Get("If-None-Match")
-	if ifMatch == "" && ifNoneMatch == "" {
+	onlyCreates := ctx.Value(onlyCreatesKey{}) != nil
+	if ifMatch == "" && ifNoneMatch == "" && !onlyCreates {
 		return nil
 	}
 	current, err := om.metadataStore.GetObject(ctx, bucket, key)
@@ -3610,6 +3647,9 @@ func (om *objectManager) checkWriteConditions(ctx context.Context, bucket, key s
 		return err
 	}
 	exists := err == nil && current != nil && !isMetadataDeleteMarker(current)
+	if onlyCreates && exists {
+		return ErrMayOnlyCreate
+	}
 	if ifNoneMatch != "" && exists && etagMatches(ifNoneMatch, current.ETag) {
 		return ErrPreconditionFailed
 	}

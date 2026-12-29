@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"github.com/maxiofs/maxiofs/internal/audit"
 	"github.com/maxiofs/maxiofs/internal/bucket"
 	"github.com/maxiofs/maxiofs/internal/cluster"
+	"github.com/maxiofs/maxiofs/internal/metadata"
+	"github.com/maxiofs/maxiofs/internal/object"
 )
 
 // policyRequestFacts records what bucket policy conditions test about a
@@ -21,10 +24,32 @@ func (s *Server) policyRequestFacts(next http.Handler) http.Handler {
 			SourceIP: getClientIP(r, s.proxyTrust()),
 			SecureTransport: r.TLS != nil || (fromTrustedProxy(r, s.proxyTrust()) &&
 				strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")),
-			Keys: bucket.RequestConditionKeys(r.Header, r.URL.Query()),
+			Keys:       bucket.RequestConditionKeys(r.Header, r.URL.Query()),
+			VersionID:  r.URL.Query().Get("versionId"),
+			ObjectTags: s.objectTagsForPolicy,
 		}
 		next.ServeHTTP(w, r.WithContext(withRequestFacts(r.Context(), facts)))
 	})
+}
+
+// objectTagsForPolicy are the tags of an object a bucket policy tests.
+func (s *Server) objectTagsForPolicy(ctx context.Context, tenantID, bucketName, key, versionID string) (map[string]string, error) {
+	path := bucketName
+	if tenantID != "" {
+		path = tenantID + "/" + bucketName
+	}
+	set, err := s.objectManager.GetObjectTagging(ctx, path, key, versionID)
+	if errors.Is(err, object.ErrObjectNotFound) || errors.Is(err, metadata.ErrVersionNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	tags := make(map[string]string, len(set.Tags))
+	for _, tag := range set.Tags {
+		tags[tag.Key] = tag.Value
+	}
+	return tags, nil
 }
 
 // withRequestFacts keeps the facts of a request in ctx, and its client's

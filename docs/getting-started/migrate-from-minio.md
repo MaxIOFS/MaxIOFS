@@ -112,8 +112,8 @@ aws s3api put-object-lock-configuration $dst --bucket $b --object-lock-configura
 ```
 
 Set the default retention before copying the objects: each copy takes it.
-A bucket policy with a condition other than `aws:SourceIp` or
-`aws:SecureTransport` is refused (`MalformedPolicy`): see
+A bucket policy with a condition key MaxIOFS does not know is refused
+(`MalformedPolicy`): the ones it takes are in
 [S3 Compatibility](../reference/s3-compatibility.md).
 
 ## 4. Copy the objects

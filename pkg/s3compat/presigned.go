@@ -733,10 +733,10 @@ func (h *Handler) HandlePresignedPost(w http.ResponseWriter, r *http.Request) {
 	// To a bucket policy the form's acl is what a PUT's x-amz-acl is; the
 	// request's own x-amz-* headers set nothing on the object, and do not count.
 	facts := bucket.RequestFactsFrom(r.Context())
-	facts.Keys = bucket.RequestConditionKeys(http.Header{"Referer": r.Header["Referer"], "X-Amz-Acl": form.Value["acl"]}, nil)
-	if facts.Keys == nil {
-		facts.Keys = map[string]string{}
-	}
+	tested := headers.Clone()
+	tested["Referer"], tested["X-Amz-Acl"] = r.Header["Referer"], form.Value["acl"]
+	form.setSSECHeaders(tested)
+	facts.Keys = bucket.RequestConditionKeys(tested, nil)
 	tagErr := form.readTags(facts.Keys)
 	r = r.WithContext(bucket.WithRequestFacts(r.Context(), facts))
 	if !h.mayWritePostForm(r, anonymous, bucketName, objectKey) {
@@ -767,7 +767,7 @@ func (f *postForm) field(name string) string {
 
 // readTags reads the form's tagging, the XML of PutObjectTagging, and adds its
 // tags to the condition keys of the request.
-func (f *postForm) readTags(keys map[string]string) error {
+func (f *postForm) readTags(keys map[string][]string) error {
 	raw := f.field("tagging")
 	if raw == "" {
 		return nil
@@ -778,9 +778,11 @@ func (f *postForm) readTags(keys map[string]string) error {
 		return err
 	}
 	f.tags = tagging.objectTags()
+	tags := make(map[string]string, len(f.tags.Tags))
 	for _, tag := range f.tags.Tags {
-		keys[bucket.RequestObjectTagKey(tag.Key)] = tag.Value
+		tags[tag.Key] = tag.Value
 	}
+	maps.Copy(keys, bucket.RequestTagKeys(tags))
 	return nil
 }
 
@@ -863,8 +865,10 @@ func (h *Handler) putPostFormObject(w http.ResponseWriter, r *http.Request, buck
 		h.writeObjectWriteError(w, r, err, bucketName, objectKey)
 		return "", false
 	}
+	h.setPutObjectResponseHeaders(w, result)
+	setCustomerKeyHeaders(w.Header(), customerKey)
 	if cannedACL != "" {
-		h.applyObjectCannedACLHeader(r.Context(), bucketPath, objectKey, cannedACL)
+		h.applyHeaderACL(r.Context(), bucketPath, objectKey, http.Header{"X-Amz-Acl": {cannedACL}})
 	}
 	if form.tags != nil {
 		if err := h.objectManager.SetObjectTagging(r.Context(), bucketPath, objectKey, form.tags); err != nil {
@@ -922,7 +926,8 @@ func (h *Handler) postFormFile(w http.ResponseWriter, r *http.Request, bucketNam
 }
 
 // postFormHeaders are the headers the form's object is written with, as a
-// PUT carries them: its content type and length, and its x-amz-meta-* fields.
+// PUT carries them: its content type and length, its x-amz-meta-* fields and
+// the others AWS documents.
 func postFormHeaders(form *postForm, contentType string) http.Header {
 	headers := http.Header{}
 	if contentType != "" {
@@ -930,7 +935,10 @@ func postFormHeaders(form *postForm, contentType string) http.Header {
 	}
 	headers.Set("Content-Length", strconv.FormatInt(form.size, 10))
 	for k, vs := range form.Value {
-		if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") && len(vs) > 0 {
+		name := strings.ToLower(k)
+		if len(vs) > 0 && (strings.HasPrefix(name, "x-amz-meta-") || strings.HasPrefix(name, "x-amz-checksum-") ||
+			name == "x-amz-storage-class" || name == "x-amz-server-side-encryption" ||
+			slices.ContainsFunc(object.StoredHeaders, func(h string) bool { return strings.EqualFold(h, name) })) {
 			headers.Set(k, vs[0])
 		}
 	}
@@ -944,7 +952,9 @@ func (h *Handler) postFormACL(w http.ResponseWriter, r *http.Request, bucketName
 		h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, objectKey, r)
 		return "", false
 	}
-	r.Header.Del("x-amz-acl")
+	maps.DeleteFunc(r.Header, func(name string, _ []string) bool {
+		return name == "X-Amz-Acl" || strings.HasPrefix(name, "X-Amz-Grant-")
+	})
 	if cannedACL != "" {
 		r.Header.Set("x-amz-acl", cannedACL)
 	}

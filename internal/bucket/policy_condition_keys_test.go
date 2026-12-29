@@ -21,6 +21,13 @@ func TestAPolicyTakesTheKeysAWSDocuments(t *testing.T) {
 		`{"StringLike":{"s3:prefix":["","home/*"]}}`,
 		`{"StringLikeIfExists":{"aws:Referer":"http://www.example.com/*"}}`,
 		`{"StringNotEqualsIfExists":{"s3:x-amz-acl":"private"}}`,
+		`{"StringNotLike":{"s3:x-amz-copy-source":"src/public/*"}}`,
+		`{"StringEquals":{"s3:x-amz-metadata-directive":"REPLACE"}}`,
+		`{"Null":{"s3:x-amz-server-side-encryption":"true"}}`,
+		`{"StringEquals":{"s3:ExistingObjectTag/security":"public"}}`,
+		`{"ForAnyValue:StringEquals":{"s3:RequestObjectTagKeys":["Owner","CreationDate"]}}`,
+		`{"ForAllValues:StringLike":{"s3:RequestObjectTagKeys":["Owner"]}}`,
+		`{"ArnLike":{"aws:SourceArn":"arn:aws:s3:::source"},"StringEquals":{"aws:SourceAccount":"123456789012"}}`,
 		`{"IpAddressIfExists":{"aws:SourceIp":"10.0.0.0/8"}}`,
 	} {
 		_, err := ValidatePolicy([]byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::b/*","Condition":`+condition+`}]}`), "b")
@@ -34,7 +41,10 @@ func TestAPolicyTakesTheKeysAWSDocuments(t *testing.T) {
 			`,"Action":"s3:*","Resource":"arn:aws:s3:::b/*","Condition":` + condition + `}]}`
 	}
 	for _, c := range []struct{ policy, says string }{
-		{statement(`"*"`, `{"StringEquals":{"s3:ExistingObjectTag/x":"y"}}`), "condition key s3:ExistingObjectTag/x is not supported"},
+		{statement(`"*"`, `{"StringEquals":{"s3:ExistingObjectTag/":"y"}}`), "condition key s3:ExistingObjectTag/ is not supported"},
+		{statement(`"*"`, `{"Null":{"s3:x-amz-server-side-encryption":"yes"}}`), "is not true or false"},
+		{statement(`"*"`, `{"NullIfExists":{"s3:x-amz-server-side-encryption":"true"}}`), "condition operator NullIfExists"},
+		{statement(`"*"`, `{"ForSomeValue:StringEquals":{"s3:RequestObjectTagKeys":"x"}}`), "condition operator ForSomeValue"},
 		{statement(`"*"`, `{"StringEquals":{"s3:RequestObjectTag/":"y"}}`), "condition key s3:RequestObjectTag/ is not supported"},
 		{statement(`"*"`, `{"IfExists":{"aws:Referer":"y"}}`), "condition operator IfExists"},
 		{statement(`"*"`, `{"NumericLessThanIfExists":{"aws:Referer":"1"}}`), "condition operator NumericLessThanIfExists"},
@@ -57,30 +67,30 @@ func TestAConditionKeyIsTheRequestsForTheActionsAWSGivesItTo(t *testing.T) {
 	}
 	cases := []struct {
 		name, statement, action string
-		keys                    map[string]string
+		keys                    map[string][]string
 		denied                  bool
 	}{
-		{"a public ACL", deny("s3:PutObject", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:PutObject", map[string]string{"s3:x-amz-acl": "public-read"}, true},
-		{"a private ACL", deny("s3:PutObject", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:PutObject", map[string]string{"s3:x-amz-acl": "private"}, false},
+		{"a public ACL", deny("s3:PutObject", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:PutObject", map[string][]string{"s3:x-amz-acl": {"public-read"}}, true},
+		{"a private ACL", deny("s3:PutObject", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:PutObject", map[string][]string{"s3:x-amz-acl": {"private"}}, false},
 		{"no ACL", deny("s3:PutObject", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:PutObject", nil, false},
 		{"no ACL, negated", deny("s3:PutObject", `{"StringNotEquals":{"s3:x-amz-acl":"private"}}`), "s3:PutObject", nil, true},
 		{"no ACL, negated IfExists", deny("s3:PutObject", `{"StringNotEqualsIfExists":{"s3:x-amz-acl":"private"}}`), "s3:PutObject", nil, true},
 		{"no ACL, IfExists", deny("s3:PutObject", `{"StringLikeIfExists":{"s3:x-amz-acl":"public*"}}`), "s3:PutObject", nil, true},
-		{"an ACL on PutBucketAcl", deny("s3:*", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:PutBucketAcl", map[string]string{"s3:x-amz-acl": "public-read"}, true},
-		{"an ACL on GetObject, which AWS gives none", deny("s3:*", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:GetObject", map[string]string{"s3:x-amz-acl": "public-read"}, false},
-		{"a grant", deny("s3:PutObject", `{"StringNotEquals":{"s3:x-amz-grant-full-control":"id=owner"}}`), "s3:PutObject", map[string]string{"s3:x-amz-grant-full-control": "id=owner"}, false},
-		{"another grant", deny("s3:PutObject", `{"StringNotEquals":{"s3:x-amz-grant-full-control":"id=owner"}}`), "s3:PutObject", map[string]string{"s3:x-amz-grant-full-control": "id=other"}, true},
-		{"a tag, whatever the case of its key", deny("s3:PutObject", `{"StringEquals":{"s3:RequestObjectTag/Security":"secret"}}`), "s3:PutObject", map[string]string{"s3:requestobjecttag/security": "secret"}, true},
-		{"a tag on PutObjectTagging", deny("s3:PutObjectTagging", `{"StringEquals":{"s3:RequestObjectTag/security":"secret"}}`), "s3:PutObjectTagging", map[string]string{"s3:requestobjecttag/security": "secret"}, true},
-		{"another tag", deny("s3:PutObject", `{"StringEquals":{"s3:RequestObjectTag/security":"secret"}}`), "s3:PutObject", map[string]string{"s3:requestobjecttag/team": "secret"}, false},
-		{"a prefix", deny("s3:ListBucket", `{"StringNotLike":{"s3:prefix":"public/*"}}`), "s3:ListBucket", map[string]string{"s3:prefix": "public/x"}, false},
-		{"another prefix", deny("s3:ListBucket", `{"StringNotLike":{"s3:prefix":"public/*"}}`), "s3:ListBucket", map[string]string{"s3:prefix": "private/"}, true},
-		{"an empty prefix", deny("s3:ListBucket", `{"StringEquals":{"s3:prefix":""}}`), "s3:ListBucket", map[string]string{"s3:prefix": ""}, true},
+		{"an ACL on PutBucketAcl", deny("s3:*", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:PutBucketAcl", map[string][]string{"s3:x-amz-acl": {"public-read"}}, true},
+		{"an ACL on GetObject, which AWS gives none", deny("s3:*", `{"StringLike":{"s3:x-amz-acl":"public*"}}`), "s3:GetObject", map[string][]string{"s3:x-amz-acl": {"public-read"}}, false},
+		{"a grant", deny("s3:PutObject", `{"StringNotEquals":{"s3:x-amz-grant-full-control":"id=owner"}}`), "s3:PutObject", map[string][]string{"s3:x-amz-grant-full-control": {"id=owner"}}, false},
+		{"another grant", deny("s3:PutObject", `{"StringNotEquals":{"s3:x-amz-grant-full-control":"id=owner"}}`), "s3:PutObject", map[string][]string{"s3:x-amz-grant-full-control": {"id=other"}}, true},
+		{"a tag, whatever the case of its key", deny("s3:PutObject", `{"StringEquals":{"s3:RequestObjectTag/Security":"secret"}}`), "s3:PutObject", map[string][]string{"s3:requestobjecttag/security": {"secret"}}, true},
+		{"a tag on PutObjectTagging", deny("s3:PutObjectTagging", `{"StringEquals":{"s3:RequestObjectTag/security":"secret"}}`), "s3:PutObjectTagging", map[string][]string{"s3:requestobjecttag/security": {"secret"}}, true},
+		{"another tag", deny("s3:PutObject", `{"StringEquals":{"s3:RequestObjectTag/security":"secret"}}`), "s3:PutObject", map[string][]string{"s3:requestobjecttag/team": {"secret"}}, false},
+		{"a prefix", deny("s3:ListBucket", `{"StringNotLike":{"s3:prefix":"public/*"}}`), "s3:ListBucket", map[string][]string{"s3:prefix": {"public/x"}}, false},
+		{"another prefix", deny("s3:ListBucket", `{"StringNotLike":{"s3:prefix":"public/*"}}`), "s3:ListBucket", map[string][]string{"s3:prefix": {"private/"}}, true},
+		{"an empty prefix", deny("s3:ListBucket", `{"StringEquals":{"s3:prefix":""}}`), "s3:ListBucket", map[string][]string{"s3:prefix": {""}}, true},
 		{"no prefix", deny("s3:ListBucket", `{"StringEquals":{"s3:prefix":""}}`), "s3:ListBucket", nil, false},
-		{"a prefix on ListBucketVersions", deny("s3:*", `{"StringLike":{"s3:prefix":"x*"}}`), "s3:ListBucketVersions", map[string]string{"s3:prefix": "x"}, true},
-		{"a prefix on ListBucketMultipartUploads, which AWS gives none", deny("s3:*", `{"StringLike":{"s3:prefix":"x*"}}`), "s3:ListBucketMultipartUploads", map[string]string{"s3:prefix": "x"}, false},
-		{"a referer on any action", deny("s3:GetObject", `{"StringNotLike":{"aws:Referer":"https://ok.example/*"}}`), "s3:GetObject", map[string]string{"aws:referer": "https://evil.example/"}, true},
-		{"a referer allowed", deny("s3:GetObject", `{"StringNotLike":{"aws:Referer":"https://ok.example/*"}}`), "s3:GetObject", map[string]string{"aws:referer": "https://ok.example/a"}, false},
+		{"a prefix on ListBucketVersions", deny("s3:*", `{"StringLike":{"s3:prefix":"x*"}}`), "s3:ListBucketVersions", map[string][]string{"s3:prefix": {"x"}}, true},
+		{"a prefix on ListBucketMultipartUploads, which AWS gives none", deny("s3:*", `{"StringLike":{"s3:prefix":"x*"}}`), "s3:ListBucketMultipartUploads", map[string][]string{"s3:prefix": {"x"}}, false},
+		{"a referer on any action", deny("s3:GetObject", `{"StringNotLike":{"aws:Referer":"https://ok.example/*"}}`), "s3:GetObject", map[string][]string{"aws:referer": {"https://evil.example/"}}, true},
+		{"a referer allowed", deny("s3:GetObject", `{"StringNotLike":{"aws:Referer":"https://ok.example/*"}}`), "s3:GetObject", map[string][]string{"aws:referer": {"https://ok.example/a"}}, false},
 		{"no referer, IfExists", deny("s3:GetObject", `{"StringNotLikeIfExists":{"aws:Referer":"https://ok.example/*"}}`), "s3:GetObject", nil, true},
 		{"an address operator on a key the request lacks", deny("s3:GetObject", `{"NotIpAddress":{"aws:Referer":"10.0.0.0/8"}}`), "s3:GetObject", nil, true},
 	}
@@ -99,20 +109,21 @@ func TestARequestsConditionKeysAreItsHeadersAndQuery(t *testing.T) {
 	header.Set("X-Amz-Grant-Full-Control", `id="abc"`)
 	header.Set("X-Amz-Grant-Read", "")
 	header.Set("X-Amz-Tagging", "Security=public&team%20name=a%26b")
-	assert.Equal(t, map[string]string{
-		"aws:referer":                   "https://app.example/page",
-		"s3:x-amz-acl":                  "public-read",
-		"s3:x-amz-grant-full-control":   `id="abc"`,
-		"s3:x-amz-grant-read":           "",
-		"s3:requestobjecttag/security":  "public",
-		"s3:requestobjecttag/team name": "a&b",
-		"s3:prefix":                     "",
+	assert.Equal(t, map[string][]string{
+		"aws:referer":                   {"https://app.example/page"},
+		"s3:x-amz-acl":                  {"public-read"},
+		"s3:x-amz-grant-full-control":   {`id="abc"`},
+		"s3:x-amz-grant-read":           {""},
+		"s3:requestobjecttag/security":  {"public"},
+		"s3:requestobjecttag/team name": {"a&b"},
+		"s3:requestobjecttagkeys":       {"Security", "team name"},
+		"s3:prefix":                     {""},
 	}, RequestConditionKeys(header, url.Values{"prefix": {""}}))
 	assert.Empty(t, RequestConditionKeys(http.Header{}, url.Values{"delimiter": {"/"}}), "a listing without a prefix has none")
 
-	ctx := WithRequestFacts(context.Background(), RequestFacts{SourceIP: "10.1.1.1", Keys: map[string]string{"s3:x-amz-acl": "private"}})
-	ctx = WithConditionKeys(ctx, map[string]string{RequestObjectTagKey("Team"): "x"})
-	assert.Equal(t, RequestFacts{SourceIP: "10.1.1.1", Keys: map[string]string{"s3:x-amz-acl": "private", "s3:requestobjecttag/team": "x"}},
+	ctx := WithRequestFacts(context.Background(), RequestFacts{SourceIP: "10.1.1.1", Keys: map[string][]string{"s3:x-amz-acl": {"private"}}})
+	ctx = WithConditionKeys(ctx, RequestTagKeys(map[string]string{"Team": "x"}))
+	assert.Equal(t, RequestFacts{SourceIP: "10.1.1.1", Keys: map[string][]string{"s3:x-amz-acl": {"private"}, "s3:requestobjecttag/team": {"x"}, "s3:requestobjecttagkeys": {"Team"}}},
 		RequestFactsFrom(ctx), "a handler adds the keys of its body")
 }
 

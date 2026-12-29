@@ -9,9 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Before upgrading
 - An upload, a multipart upload or a copy that sends tags needs `s3:PutObjectTagging` besides `s3:PutObject`, as in AWS. The *write* permission on a bucket has it; add it, or `ObjectManageTags`, to users with `ObjectWrite` or a policy of their own whose clients send `x-amz-tagging`.
+- WRITE to everyone in a bucket's ACL (`public-read-write`) only creates objects, as in AWS: replacing or deleting them takes a bucket policy, or a user of the bucket's tenant.
+- A bucket policy that grants everyone (`"*"`) the actions on tags or ACLs, `s3:*` or `s3:GetObject*` included, now does, as in AWS: name only `s3:GetObject` where everyone should only download. So do `READ_ACP` and `WRITE_ACP` to everyone in an ACL.
 
 ### Added
 - Form uploads take the `tagging` field, which a bucket policy sees as `s3:RequestObjectTag/<key>`.
+- Multipart uploads keep their checksum, `COMPOSITE` or `FULL_OBJECT`, as in AWS: it is checked on every part and on completion, and returned by the part listing, by reads, whole or by part, and by `GetObjectAttributes`. A copy keeps its source's checksum algorithm.
+- Bucket policies take the condition keys `s3:ExistingObjectTag/<key>`, `s3:RequestObjectTagKeys`, `s3:x-amz-server-side-encryption`, `s3:x-amz-server-side-encryption-customer-algorithm`, `s3:x-amz-storage-class`, `s3:x-amz-copy-source` and `s3:x-amz-metadata-directive`, the operators `Null`, `ForAnyValue:` and `ForAllValues:`, and statements for an AWS service (`"Principal": {"Service": ...}`).
 
 ### Fixed
 - In a cluster, a group sent to a node before one of its new members no longer loses that member on every node.
@@ -19,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The tags of an object or a bucket are always listed in the same order, by key.
 - An unknown path of the console API answers `404`, not `200` with the console's page.
 - The answers to a copy and to every step of a multipart upload carry `x-amz-server-side-encryption`, as in AWS.
+- `GetObjectAttributes` answers every attribute asked for when they come in several headers, as the AWS SDKs send them, and gives the number of parts, and the parts page by page, under the names AWS uses.
+- A bucket policy that tests `x-amz-acl` or the tags of a write decides every part and the completion of a multipart upload by the headers it was created with: a policy requiring one refused the parts.
+- The `x-amz-grant-*` headers were ignored: they set the ACL of the bucket or the object written, as in AWS, or are refused.
+- A form upload ignored its storage class, encryption, checksum, `Cache-Control`, `Content-Disposition`, `Content-Encoding` and `Expires` fields; its answer carries the version and the checksum of the object.
+- The access log of a copy's source has its record of the copy, `REST.COPY.OBJECT_GET`, as in AWS.
+- A GET or HEAD of an object with `x-amz-server-side-encryption` is refused (`400`), as in AWS.
 - In a cluster, a node being drained and restarted meanwhile could be taken as empty while it still held data; it now goes on until it holds none.
 - In a cluster, a node that comes back during a long upload, or whose catch-up is cut short by a restart, gets the writes it missed.
 - In a cluster, an access key deactivated on one node and activated again on another right after no longer stays inactive on the first.

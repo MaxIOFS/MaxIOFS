@@ -64,6 +64,8 @@ func toMetadataObject(o *Object) *metadata.ObjectMetadata {
 		IsLatest:           o.IsLatest,
 		ChecksumAlgorithm:  o.ChecksumAlgorithm,
 		ChecksumValue:      o.ChecksumValue,
+		ChecksumType:       o.ChecksumType,
+		PartChecksums:      o.PartChecksums,
 		Parts:              o.Parts,
 		SSEAlgorithm:       o.SSEAlgorithm,
 		CustomerDEK:        o.CustomerDEK,
@@ -132,6 +134,8 @@ func fromMetadataObject(mo *metadata.ObjectMetadata) *Object {
 		IsLatest:           mo.IsLatest,
 		ChecksumAlgorithm:  mo.ChecksumAlgorithm,
 		ChecksumValue:      mo.ChecksumValue,
+		ChecksumType:       mo.ChecksumType,
+		PartChecksums:      mo.PartChecksums,
 		Parts:              mo.Parts,
 		SSEAlgorithm:       mo.SSEAlgorithm,
 		CustomerDEK:        mo.CustomerDEK,
@@ -268,6 +272,9 @@ func toMetadataMultipartUpload(mu *MultipartUpload) *metadata.MultipartUploadMet
 		PartKEKVersion: mu.PartKEKVersion,
 		CustomerDEK:    mu.CustomerDEK,
 		CustomerDEKIV:  mu.CustomerDEKIV,
+
+		ChecksumAlgorithm: mu.ChecksumAlgorithm,
+		ChecksumType:      mu.ChecksumType,
 	}
 
 	return metaMU
@@ -294,6 +301,9 @@ func fromMetadataMultipartUpload(mu *metadata.MultipartUploadMetadata) *Multipar
 		PartKEKVersion: mu.PartKEKVersion,
 		CustomerDEK:    mu.CustomerDEK,
 		CustomerDEKIV:  mu.CustomerDEKIV,
+
+		ChecksumAlgorithm: mu.ChecksumAlgorithm,
+		ChecksumType:      mu.ChecksumType,
 	}
 
 	return objMU

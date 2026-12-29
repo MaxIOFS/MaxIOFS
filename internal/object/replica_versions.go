@@ -38,11 +38,21 @@ type ReplicatedAttributes struct {
 	RestoreStatus    string             `json:"restore_status,omitempty"`
 	RestoreExpiresAt *time.Time         `json:"restore_expires_at,omitempty"`
 	Parts            []metadata.PartRun `json:"parts,omitempty"`
+	// Checksum is that of an object written in parts.
+	Checksum *replicatedChecksum `json:"checksum,omitempty"`
+}
+
+// replicatedChecksum is a checksum a copy cannot check its bytes against.
+type replicatedChecksum struct {
+	Algorithm string `json:"algorithm"`
+	Value     string `json:"value"`
+	Type      string `json:"type"`
+	Parts     []byte `json:"parts,omitempty"`
 }
 
 // AttributesOf returns the attributes of obj a copy has to carry.
 func AttributesOf(obj *Object) ReplicatedAttributes {
-	return ReplicatedAttributes{
+	a := ReplicatedAttributes{
 		ETag:             obj.ETag,
 		Tags:             obj.Tags,
 		ACL:              obj.ACL,
@@ -50,6 +60,10 @@ func AttributesOf(obj *Object) ReplicatedAttributes {
 		RestoreExpiresAt: obj.RestoreExpiresAt,
 		Parts:            obj.Parts,
 	}
+	if obj.ChecksumType != "" {
+		a.Checksum = &replicatedChecksum{obj.ChecksumAlgorithm, obj.ChecksumValue, obj.ChecksumType, obj.PartChecksums}
+	}
+	return a
 }
 
 type replicatedAttributesKey struct{}
@@ -98,6 +112,9 @@ func applyReplicatedAttributes(ctx context.Context, obj *Object) {
 	obj.RestoreStatus = a.RestoreStatus
 	obj.RestoreExpiresAt = a.RestoreExpiresAt
 	obj.Parts = a.Parts
+	if c := a.Checksum; c != nil {
+		obj.ChecksumAlgorithm, obj.ChecksumValue, obj.ChecksumType, obj.PartChecksums = c.Algorithm, c.Value, c.Type, c.Parts
+	}
 }
 
 // versionLanding is how a copy of a version from another node lands here.

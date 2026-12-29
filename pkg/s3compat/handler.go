@@ -933,15 +933,14 @@ func (h *Handler) createBucketRequest(w http.ResponseWriter, r *http.Request, us
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
 		return "", nil, false
 	}
-	cannedACL := r.Header.Get("x-amz-acl")
-	if cannedACL == "" {
+	createACL, err := headerACL(r.Context(), r.Header)
+	if err == nil && createACL == nil {
 		return ownership, nil, true
 	}
-	createACL := cannedBucketACL(r, cannedACL)
 	switch {
-	case createACL == nil:
-		h.writeError(w, "InvalidArgument", "Invalid canned ACL: "+cannedACL, bucketName, r)
-	case ownership == bucket.ObjectOwnershipBucketOwnerEnforced && !acl.OwnerOnlyCannedACL(cannedACL):
+	case err != nil:
+		h.writeHeaderACLError(w, r, bucketName, err)
+	case ownership == bucket.ObjectOwnershipBucketOwnerEnforced && !onlyForOwner(createACL, user.ID):
 		h.writeError(w, "InvalidBucketAclWithObjectOwnership",
 			"Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting", bucketName, r)
 	case !allowed(auth.ActionPutBucketAcl):
@@ -1061,7 +1060,7 @@ func (h *Handler) settleNewBucket(w http.ResponseWriter, r *http.Request, tenant
 // the bucket's ACL reset to the one asked for, private if none.
 func (h *Handler) recreateOwnBucket(w http.ResponseWriter, r *http.Request, tenantID, bucketName string, asked *acl.ACL) {
 	if asked == nil {
-		asked = cannedBucketACL(r, acl.CannedACLPrivate)
+		asked, _ = headerACL(r.Context(), http.Header{"X-Amz-Acl": {acl.CannedACLPrivate}})
 	}
 	if !h.requireACLAllowed(w, r, bucketName, bucketName, asked.OwnerOnly()) ||
 		!h.requirePublicACLAllowed(w, r, bucketName, bucketName, asked.IsPublic()) {
@@ -1394,7 +1393,7 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 	}).Debug("GetObject: User authentication status")
 
 	target, ok := h.readableObject(w, r, user, userExists, bucketName, objectKey)
-	if !ok {
+	if !ok || h.refusedReadEncryption(w, r, target.key) {
 		return
 	}
 	customerKey, ok := h.customerKey(w, r, objectKeyHeaders, target.key)
@@ -1413,6 +1412,16 @@ func (h *Handler) GetObject(w http.ResponseWriter, r *http.Request) {
 	}
 	setCustomerKeyHeaders(w.Header(), customerKey)
 	h.serveObject(w, r, obj, reader, target)
+}
+
+// refusedReadEncryption refuses, as AWS does, a read that asks for an
+// encryption: only a write takes the header.
+func (h *Handler) refusedReadEncryption(w http.ResponseWriter, r *http.Request, objectKey string) bool {
+	if r.Header.Get("x-amz-server-side-encryption") == "" {
+		return false
+	}
+	h.writeError(w, "InvalidArgument", "x-amz-server-side-encryption header is not supported for this operation.", objectKey, r)
+	return true
 }
 
 // answeredSOSAPIObject answers a GET of a Veeam SOSAPI object, which only an
@@ -1548,11 +1557,12 @@ func (h *Handler) writeGetObjectError(w http.ResponseWriter, r *http.Request, bu
 
 // objectRange is what a GET or HEAD of an object sends of it, the bytes from
 // start to end: a range or a part of it when partial, or all of it. parts is
-// how many the object has, when one was asked for.
+// how many the object has, when one was asked for, and part its number.
 type objectRange struct {
 	start, end int64
 	partial    bool
 	parts      int
+	part       int
 }
 
 // emptyPart reports whether the part asked for holds no byte: no range names
@@ -1564,7 +1574,8 @@ func (o objectRange) emptyPart() bool { return o.parts > 0 && !o.partial }
 func (h *Handler) requestedRange(w http.ResponseWriter, r *http.Request, obj *object.Object, objectKey string) (objectRange, bool) {
 	if r.URL.Query().Has("partNumber") {
 		start, end, parts, refused := h.readPart(w, r, obj, objectKey)
-		return objectRange{start: start, end: end, partial: parts > 0 && end >= start, parts: parts}, !refused
+		part, _ := strconv.Atoi(r.URL.Query().Get("partNumber"))
+		return objectRange{start: start, end: end, partial: parts > 0 && end >= start, parts: parts, part: part}, !refused
 	}
 	rangeHeader := r.Header.Get("Range")
 	if rangeHeader == "" {
@@ -1589,6 +1600,7 @@ func (h *Handler) setRangeHeaders(w http.ResponseWriter, r *http.Request, obj *o
 	h.setObjectHeaders(w, r, obj, sent.partial || sent.parts > 0)
 	if sent.parts > 0 {
 		w.Header().Set("x-amz-mp-parts-count", strconv.Itoa(sent.parts))
+		setChecksumHeaders(r, w.Header(), obj, obj.PartChecksum(sent.part))
 	}
 }
 
@@ -1656,9 +1668,7 @@ func (h *Handler) PutObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cannedACL := r.Header.Get("x-amz-acl"); cannedACL != "" {
-		h.applyObjectCannedACLHeader(r.Context(), bucketPath, objectKey, cannedACL)
-	}
+	h.applyHeaderACL(r.Context(), bucketPath, objectKey, r.Header)
 	if requestTags != nil {
 		if err := h.objectManager.SetObjectTagging(r.Context(), bucketPath, objectKey, requestTags); err != nil {
 			h.writeError(w, "InternalError", err.Error(), objectKey, r)
@@ -1835,6 +1845,9 @@ func (h *Handler) HeadObject(w http.ResponseWriter, r *http.Request) {
 	// Verify BUCKET permissions only (object may not exist)
 	user, userExists := auth.GetUserFromContext(r.Context())
 	if !h.validateBucketReadPermission(w, r, user, userExists, false, h.resolveBucketTenantID(r, bucketName), bucketName, objectKey) {
+		return
+	}
+	if h.refusedReadEncryption(w, r, objectKey) {
 		return
 	}
 	customerKey, ok := h.customerKey(w, r, objectKeyHeaders, objectKey)
@@ -2308,7 +2321,7 @@ var s3ErrorStatus = statusesOf(map[int][]string{
 		"IllegalVersioningConfigurationException", "BadDigest", "EntityTooSmall", "EntityTooLarge",
 		"InvalidDigest", "InvalidStorageClass", "KeyTooLongError", "MetadataTooLarge",
 		"InvalidEncryptionAlgorithmError", "InvalidTargetBucketForLogging", "InvalidCompressionFormat",
-		"OverMaxRecordSize", "AuthorizationQueryParametersError", "InvalidURI", "AccessControlListNotSupported",
+		"OverMaxRecordSize", "AuthorizationQueryParametersError", "InvalidURI", "AccessControlListNotSupported", "UnresolvableGrantByEmailAddress",
 		"InvalidBucketAclWithObjectOwnership", "InvalidBucketAclWithBlockPublicAccessError", "TooManyConfigurations",
 	},
 	http.StatusUnauthorized: {
@@ -2589,6 +2602,11 @@ func (h *Handler) checkPublicBucketAccess(ctx context.Context, tenantID, bucketN
 // of its objects. A key or version that does not exist is told (404) to whoever
 // may list the bucket, and refused (403) to the rest.
 func (h *Handler) publicObjectRead(ctx context.Context, tenantID, bucketName, objectKey, versionID string) bool {
+	return h.publicObjectGrant(ctx, tenantID, bucketName, objectKey, versionID, acl.PermissionRead)
+}
+
+// publicObjectGrant reports whether the object's ACL grants everyone permission.
+func (h *Handler) publicObjectGrant(ctx context.Context, tenantID, bucketName, objectKey, versionID string, permission acl.Permission) bool {
 	if h.objectManager == nil || h.bucketManager == nil {
 		return false
 	}
@@ -2608,7 +2626,7 @@ func (h *Handler) publicObjectRead(ctx context.Context, tenantID, bucketName, ob
 	}
 	objectACL, err := h.objectManager.GetObjectACL(ctx, bucketPath, objectKey, version...)
 	if errors.Is(err, object.ErrObjectNotFound) {
-		return h.checkPublicBucketAccess(ctx, tenantID, bucketName, acl.PermissionRead)
+		return permission == acl.PermissionRead && h.checkPublicBucketAccess(ctx, tenantID, bucketName, permission)
 	}
 	if err != nil {
 		return false
@@ -2618,7 +2636,7 @@ func (h *Handler) publicObjectRead(ctx context.Context, tenantID, bucketName, ob
 	if aclData == nil || aclManager == nil {
 		return false
 	}
-	return aclManager.CheckPublicAccess(aclData, acl.PermissionRead)
+	return aclManager.CheckPublicAccess(aclData, permission)
 }
 
 // getACLManager extracts the ACL manager from bucket manager
@@ -2856,8 +2874,9 @@ func (h *Handler) checkDeleteObjectPermission(ctx context.Context, user *auth.Us
 		action = auth.ActionDeleteObjectVersion
 	}
 	publicWrite := func() bool {
-		// Public WRITE deletes the object, never a version of it, as in AWS.
-		return versionID == "" && h.checkPublicBucketAccess(ctx, tenantID, bucketName, acl.PermissionWrite)
+		// Public WRITE deletes only for the objects' owner, and never a version, as in AWS.
+		return versionID == "" && userExists && user.TenantID == tenantID &&
+			h.checkPublicBucketAccess(ctx, tenantID, bucketName, acl.PermissionWrite)
 	}
 	if userExists {
 		return h.userMayDo(ctx, user, tenantID, action, objectARN(bucketName, objectKey), publicWrite)
@@ -3291,10 +3310,8 @@ func (h *Handler) setObjectHeaders(w http.ResponseWriter, r *http.Request, obj *
 	}
 
 	// The checksum is sent to a read that asks for it, as AWS sends it.
-	if !isRange && obj.ChecksumAlgorithm != "" && obj.ChecksumValue != "" &&
-		strings.EqualFold(r.Header.Get("x-amz-checksum-mode"), "ENABLED") {
-		hdr.Set("x-amz-checksum-algorithm", obj.ChecksumAlgorithm)
-		hdr.Set("x-amz-checksum-"+strings.ToLower(obj.ChecksumAlgorithm), obj.ChecksumValue)
+	if !isRange {
+		setChecksumHeaders(r, hdr, obj, obj.ChecksumValue)
 	}
 	if obj.SSEAlgorithm != "" {
 		hdr.Set("x-amz-server-side-encryption", obj.SSEAlgorithm)
@@ -3404,12 +3421,28 @@ func (h *Handler) validateBucketWritePermission(
 	objectKey string,
 ) bool {
 	publicWrite := func() bool {
-		return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionWrite)
+		return h.checkPublicBucketAccess(r.Context(), tenantID, bucketName, acl.PermissionWrite) &&
+			(userExists && user.TenantID == tenantID || h.mayOnlyCreate(r, bucketName, objectKey))
 	}
 	if !userExists {
 		return h.anonymousAllowed(r.Context(), tenantID, auth.ActionPutObject, objectARN(bucketName, objectKey), publicWrite)
 	}
 	return h.userMayDo(r.Context(), user, tenantID, auth.ActionPutObject, objectARN(bucketName, objectKey), publicWrite)
+}
+
+// mayOnlyCreate: public WRITE lets anyone but the objects' owner create one, as
+// in AWS. It marks r, so that the write replaces none created meanwhile.
+func (h *Handler) mayOnlyCreate(r *http.Request, bucketName, objectKey string) bool {
+	path := h.getBucketPath(r, bucketName)
+	if id := r.URL.Query().Get("uploadId"); id != "" && h.finishedUploadOf(r, id, path, objectKey) != nil {
+		return true // the object is this upload's: its completion, sent again
+	}
+	ctx := object.WithOnlyCreates(r.Context())
+	if h.objectManager.CheckWriteConditions(ctx, path, objectKey, nil) != nil {
+		return false
+	}
+	*r = *r.WithContext(ctx)
+	return true
 }
 
 // detectAndDecodeAwsChunked detects AWS chunked encoding and returns appropriate body reader
@@ -3469,6 +3502,8 @@ func (h *Handler) writeObjectWriteError(w http.ResponseWriter, r *http.Request, 
 		h.writeError(w, "QuotaExceeded", err.Error(), objectKey, r)
 	case object.IsDiskFull(err):
 		h.writeError(w, "InsufficientStorage", diskFullMessage, objectKey, r)
+	case errors.Is(err, object.ErrMayOnlyCreate):
+		h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
 	case errors.Is(err, object.ErrPreconditionFailed):
 		h.writeError(w, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold", objectKey, r)
 	case errors.Is(err, object.ErrObjectNotFound):
@@ -3478,7 +3513,7 @@ func (h *Handler) writeObjectWriteError(w http.ResponseWriter, r *http.Request, 
 		h.writeError(w, "BadDigest", err.Error(), objectKey, r)
 	case errors.Is(err, object.ErrInvalidDigest):
 		h.writeError(w, "InvalidDigest", err.Error(), objectKey, r)
-	case errors.Is(err, object.ErrUnknownChecksum):
+	case errors.Is(err, object.ErrUnknownChecksum), errors.Is(err, object.ErrInvalidChecksumRequest):
 		h.writeError(w, "InvalidRequest", err.Error(), objectKey, r)
 	case errors.Is(err, ErrInvalidAwsChunkedSize):
 		h.writeError(w, "InvalidRequest", "The aws-chunked body is malformed", objectKey, r)
@@ -3505,31 +3540,15 @@ func isObjectLockRequestError(err error) bool {
 		errors.Is(err, object.ErrInvalidLegalHoldStatus) || errors.Is(err, object.ErrNoRetentionConfiguration)
 }
 
-// applyObjectCannedACLHeader applies a canned ACL value to an object.
-// The authenticated user is resolved from ctx for the owner field.
-// Called after successful PutObject and CompleteMultipartUpload when x-amz-acl is present.
-func (h *Handler) applyObjectCannedACLHeader(ctx context.Context, bucketPath, objectKey, cannedACL string) {
-	if !acl.IsValidCannedACL(cannedACL) {
-		logrus.WithFields(logrus.Fields{
-			"bucketPath": bucketPath,
-			"object":     objectKey,
-			"acl":        cannedACL,
-		}).Warn("applyObjectCannedACLHeader: invalid canned ACL value, skipping")
+// setChecksumHeaders sends value, the checksum of obj or of one of its parts,
+// to a read that asks for it.
+func setChecksumHeaders(r *http.Request, hdr http.Header, obj *object.Object, value string) {
+	if obj.ChecksumAlgorithm == "" || value == "" || !strings.EqualFold(r.Header.Get("x-amz-checksum-mode"), "ENABLED") {
 		return
 	}
-
-	aclData := cannedObjectACL(ctx, cannedACL)
-	if aclData == nil {
-		return
-	}
-
-	if err := h.objectManager.SetObjectACL(ctx, bucketPath, objectKey, aclData); err != nil {
-		logrus.WithFields(logrus.Fields{
-			"bucketPath": bucketPath,
-			"object":     objectKey,
-			"acl":        cannedACL,
-		}).WithError(err).Warn("applyObjectCannedACLHeader: failed to apply canned ACL")
-	}
+	hdr.Set("x-amz-checksum-algorithm", obj.ChecksumAlgorithm)
+	hdr.Set(object.ChecksumHeader(obj.ChecksumAlgorithm), value)
+	hdr.Set("x-amz-checksum-type", checksumTypeOf(obj))
 }
 
 // setPutObjectResponseHeaders sets response headers for PutObject operation
@@ -3544,6 +3563,7 @@ func (h *Handler) setPutObjectResponseHeaders(w http.ResponseWriter, obj *object
 	if obj.ChecksumAlgorithm != "" && obj.ChecksumValue != "" {
 		w.Header().Set("x-amz-checksum-algorithm", obj.ChecksumAlgorithm)
 		w.Header().Set("x-amz-checksum-"+strings.ToLower(obj.ChecksumAlgorithm), obj.ChecksumValue)
+		w.Header().Set("x-amz-checksum-type", checksumTypeOf(obj))
 	}
 
 	if obj.SSEAlgorithm != "" {
@@ -3733,13 +3753,7 @@ func (h *Handler) requireBucketActionOrPublic(w http.ResponseWriter, r *http.Req
 	ctx := r.Context()
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 	public := func() bool { return h.checkPublicBucketAccess(ctx, tenantID, bucketName, permission) }
-	user, signed := auth.GetUserFromContext(ctx)
-	allowed := false
-	if signed {
-		allowed = h.userMayDo(ctx, user, tenantID, action, bucketARN(bucketName), public)
-	} else {
-		allowed = h.anonymousAllowed(ctx, tenantID, action, bucketARN(bucketName), public)
-	}
+	allowed := h.callerMayDo(ctx, tenantID, action, bucketARN(bucketName), public)
 	if !allowed {
 		h.writeError(w, "AccessDenied", "Access Denied", bucketName, r)
 	}
@@ -3786,10 +3800,7 @@ func (h *Handler) requireTaggingAction(w http.ResponseWriter, r *http.Request, b
 		return true
 	}
 	tenantID, resource := h.resolveBucketTenantID(r, bucketName), objectARN(bucketName, objectKey)
-	byACL := func() bool { return false }
-	user, signed := auth.GetUserFromContext(r.Context())
-	if signed && h.userMayDo(r.Context(), user, tenantID, auth.ActionPutObjectTagging, resource, byACL) ||
-		!signed && h.anonymousAllowed(r.Context(), tenantID, auth.ActionPutObjectTagging, resource, byACL) {
+	if h.callerMayDo(r.Context(), tenantID, auth.ActionPutObjectTagging, resource, noACLGrants) {
 		return true
 	}
 	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
@@ -3816,14 +3827,6 @@ func (h *Handler) requirePublicACLAllowed(w http.ResponseWriter, r *http.Request
 	return false
 }
 
-// requireACLHeaderAllowed is requireACLAllowed and requirePublicACLAllowed for
-// the x-amz-acl of a write.
-func (h *Handler) requireACLHeaderAllowed(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) bool {
-	canned := r.Header.Get("x-amz-acl")
-	return h.requireACLAllowed(w, r, bucketName, objectKey, acl.OwnerOnlyCannedACL(canned)) &&
-		h.requirePublicACLAllowed(w, r, bucketName, objectKey, acl.IsPublicCannedACL(canned))
-}
-
 // requireACLAllowed answers 400 AccessControlListNotSupported for an ACL that
 // grants to anyone but its owner, on a bucket whose ACLs are off, as AWS does.
 func (h *Handler) requireACLAllowed(w http.ResponseWriter, r *http.Request, bucketName, resource string, ownerOnly bool) bool {
@@ -3848,6 +3851,7 @@ func (h *Handler) requireObjectS3ActionOnVersion(w http.ResponseWriter, r *http.
 	}
 	tenantID := h.resolveBucketTenantID(r, bucketName)
 	resource := objectARN(bucketName, objectKey)
+	r = r.WithContext(bucket.WithVersion(r.Context(), versionID))
 
 	if versionID != "" && action != auth.ActionGetObjectVersion &&
 		action != auth.ActionDeleteObjectVersion &&
@@ -3858,6 +3862,27 @@ func (h *Handler) requireObjectS3ActionOnVersion(w http.ResponseWriter, r *http.
 	}
 
 	if h.userCanPerformS3ActionInTenant(r.Context(), user, tenantID, action, resource) {
+		return true
+	}
+	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
+	return false
+}
+
+// noACLGrants is for the actions an ACL never grants, as those on tags.
+func noACLGrants() bool { return false }
+
+// requireObjectActionOrPublic is requireObjectS3Action counting what the owner
+// grants everyone, by the bucket policy or by permission in the object's ACL.
+func (h *Handler) requireObjectActionOrPublic(w http.ResponseWriter, r *http.Request, bucketName, objectKey, action string, permission acl.Permission) bool {
+	tenantID, versionID := h.resolveBucketTenantID(r, bucketName), r.URL.Query().Get("versionId")
+	ctx := bucket.WithVersion(r.Context(), versionID)
+	byACL := noACLGrants
+	if permission != "" {
+		byACL = func() bool { return h.publicObjectGrant(ctx, tenantID, bucketName, objectKey, versionID, permission) }
+	}
+	resource := objectARN(bucketName, objectKey)
+	if (versionID == "" || h.callerMayDo(ctx, tenantID, auth.ActionGetObjectVersion, resource, byACL)) &&
+		h.callerMayDo(ctx, tenantID, action, resource, byACL) {
 		return true
 	}
 	h.writeError(w, "AccessDenied", "Access Denied", objectKey, r)
@@ -3986,6 +4011,15 @@ func (h *Handler) userMayDo(ctx context.Context, user *auth.User, bucketTenantID
 		allowed, _ := h.publicAllows(ctx, bucketTenantID, action, resource, aclAllows)
 		return allowed
 	})
+}
+
+// callerMayDo decides a request, signed or not, counting what the bucket
+// grants everyone.
+func (h *Handler) callerMayDo(ctx context.Context, bucketTenantID, action, resource string, aclAllows func() bool) bool {
+	if user, signed := auth.GetUserFromContext(ctx); signed {
+		return h.userMayDo(ctx, user, bucketTenantID, action, resource, aclAllows)
+	}
+	return h.anonymousAllowed(ctx, bucketTenantID, action, resource, aclAllows)
 }
 
 func (h *Handler) userAllowed(ctx context.Context, user *auth.User, bucketTenantID, action, resource string, granted func() bool) bool {

@@ -609,17 +609,27 @@ user grants it nothing. Nothing goes beyond what a session policy allows.
 - **Principals**: `"*"` (everyone, including requests without credentials), a
   user ARN `arn:aws:iam:::user/<name>`, a tenant as an account
   `arn:aws:iam::<tenant name>:root` (every user of the tenant), or a user ID,
-  alone or in a list under `"AWS"`.
+  alone or in a list under `"AWS"`. A statement for an AWS service (`"Service"`),
+  as access logging needs in AWS, is taken and names no one here.
 - **Requests without credentials**: only a statement naming `"*"` applies. A
   `Deny` refuses them even when the bucket ACL is public.
 - **Condition keys**, as AWS documents them: `aws:Referer` (the `Referer`
   header, which the client sets), `s3:x-amz-acl` and `s3:x-amz-grant-*` on
   `PutObject`, `PutObjectAcl` and `PutBucketAcl` (a form upload's `acl` field
   too), `s3:RequestObjectTag/<key>` on `PutObject` (a form upload's `tagging`
-  field too) and `PutObjectTagging`, and
-  `s3:prefix` on `ListBucket` and `ListBucketVersions`. A key a request lacks
-  matches no value: a negated operator holds, and so does one ending in
-  `IfExists`.
+  field too) and `PutObjectTagging`, with all their names in
+  `s3:RequestObjectTagKeys`; `s3:x-amz-server-side-encryption`,
+  `s3:x-amz-server-side-encryption-customer-algorithm`, `s3:x-amz-storage-class`,
+  `s3:x-amz-copy-source` (`<bucket>/<key>`) and `s3:x-amz-metadata-directive` on
+  `PutObject`; `s3:ExistingObjectTag/<key>`, a tag the object has, on reads of
+  the object, its ACL and its tags, and on writes of its ACL and tags, not on
+  `PutObject` or `DeleteObject`; and
+  `s3:prefix` on `ListBucket` and `ListBucketVersions`. The parts and the
+  completion of a multipart upload are decided with the headers it was created
+  with. A key a request lacks matches no value: a negated operator holds, and so
+  does one ending in `IfExists`. `Null` tests whether the request lacks the key;
+  `ForAnyValue:` and `ForAllValues:` go before an operator on
+  `s3:RequestObjectTagKeys`.
 - **Conditions on the client**: `aws:SourceIp` and `aws:SecureTransport`. The source address
   is the client address the server logs: behind a trusted proxy, the rightmost
   `X-Forwarded-For` entry past the proxies of `trusted_proxies`; TLS includes a
@@ -631,7 +641,7 @@ user grants it nothing. Nothing goes beyond what a session policy allows.
   only read for requests to its own bucket, so `arn:aws:s3:::*` is this bucket
   and its objects, never another bucket's.
 - **Refused when saved** (`MalformedPolicy`): `NotPrincipal`, `NotAction`,
-  `NotResource`, other principal types or ARNs, actions outside S3, a resource
+  `NotResource`, other principal types (`Federated`) or ARNs, actions outside S3, a resource
   that can name neither the bucket nor its objects (such as another bucket),
   other condition keys or operators. A policy is never read differently from
   what it says.
@@ -655,13 +665,13 @@ S3-compatible Access Control Lists for bucket and object-level permissions.
 - `bucket-owner-read`
 - `bucket-owner-full-control`
 
-Custom ACLs with grant-based permissions (READ, WRITE, READ_ACP, WRITE_ACP, FULL_CONTROL) are also supported.
+Custom ACLs with grant-based permissions (READ, WRITE, READ_ACP, WRITE_ACP, FULL_CONTROL) are also supported, in the body of a request or in the `x-amz-grant-*` headers (`id="<user ID>"` or `uri="<group>"`), which cannot go with `x-amz-acl`. A grantee by email address is refused (`400 UnresolvableGrantByEmailAddress`).
 
 **Object Ownership** decides whether a bucket takes ACLs, as in AWS. A bucket created through S3 or the console has them off (`BucketOwnerEnforced`): an ACL other than `private` or `bucket-owner-full-control` is refused with `400 AccessControlListNotSupported`, ACLs kept from before decide nothing, and reading an ACL shows the owner with `FULL_CONTROL`. `ObjectWriter` or `BucketOwnerPreferred`, chosen with `x-amz-object-ownership` on `CreateBucket`, with `PutBucketOwnershipControls` or in the console, turns them on; ACLs are turned off only on a bucket whose ACL grants nothing to others. A bucket without a setting, as one created by an earlier release, takes ACLs.
 
 An object ACL belongs to the version it was set on. The next object written at the key, by overwrite, as a new version or after a delete, starts `private`.
 
-A request without credentials is decided as in AWS: the bucket policy first (a Deny refuses it, an Allow to `"*"` grants it), then the ACLs, unless the PublicAccessBlock ignores public ACLs. READ on the bucket (`public-read`) lists it; WRITE on the bucket (`public-read-write`) writes and deletes its objects. Reading an object (GET, HEAD) takes READ on that object, of the version read: its own ACL, or a bucket policy allowing `s3:GetObject` to `"*"` (the console's rule *Everyone can download*). A key that does not exist answers `404` where the bucket can be listed, `403` elsewhere. Share links and presigned URLs need neither. A signed request is decided by its IAM policies and the bucket policy, and it also gets what a request without credentials gets; the ACL plays no other part. A user of another tenant gets only that, for these reads, writes and deletes, and only with a permission of its own. Multipart uploads follow AWS: no request without credentials starts or writes one; READ on the bucket lists the uploads in progress; whoever started an upload, and its tenant with the permission, may abort it and list its parts.
+A request without credentials is decided as in AWS: the bucket policy first (a Deny refuses it, an Allow to `"*"` grants it), then the ACLs, unless the PublicAccessBlock ignores public ACLs. READ on the bucket (`public-read`) lists it; WRITE on the bucket (`public-read-write`) creates objects; replacing or deleting one takes a bucket policy, or being a user of the bucket's tenant. Reading an object (GET, HEAD) takes READ on that object, of the version read: its own ACL, or a bucket policy allowing `s3:GetObject` to `"*"` (the console's rule *Everyone can download*). A key that does not exist answers `404` where the bucket can be listed, `403` elsewhere. Being public opens neither tags nor ACLs: a bucket policy that allows those actions to `"*"` does, and for an ACL also its own `READ_ACP` and `WRITE_ACP` to everyone, which whoever gets them can use to close or open the object. Share links and presigned URLs need neither. A signed request is decided by its IAM policies and the bucket policy, and it also gets what a request without credentials gets; the ACL plays no other part. A user of another tenant gets only that, and only with a permission of its own. Multipart uploads follow AWS: no request without credentials starts or writes one; READ on the bucket lists the uploads in progress; whoever started an upload, and its tenant with the permission, may abort it and list its parts.
 
 A read without credentials, a share link's included, cannot choose the headers it is sent: a GET with `response-content-type` or another `response-*` parameter is refused (`400 InvalidRequest`), as in S3, so a public object cannot be served as a page of another type.
 

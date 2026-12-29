@@ -46,6 +46,13 @@ func TestAnObjectsAttributesAreWhatIsAskedFor(t *testing.T) {
 	env.router.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
+	for _, method := range []string{"GET", "HEAD"} {
+		req, w := env.makeS3Request(method, "/attrs/one.txt", nil)
+		req.Header.Set("x-amz-server-side-encryption", "AES256")
+		env.router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code, "only a write takes the header: %s", method)
+	}
+
 	code, one := attributes("one.txt", "ETag,ObjectSize,StorageClass,Checksum,ObjectParts")
 	require.Equal(t, http.StatusOK, code)
 	assert.NotEmpty(t, one.ETag)
@@ -78,7 +85,7 @@ func TestAnObjectsAttributesAreWhatIsAskedFor(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, out)
 	_, parts := attributes("parts.bin", "ObjectParts")
 	require.NotNil(t, parts.ObjectParts, "written in parts")
-	assert.Equal(t, 2, parts.ObjectParts.TotalPartsCount)
+	assert.Equal(t, 2, parts.ObjectParts.PartsCount)
 
 	code, _ = attributes("nowhere.txt", "ETag")
 	assert.Equal(t, http.StatusNotFound, code)

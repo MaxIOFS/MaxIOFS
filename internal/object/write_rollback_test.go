@@ -149,7 +149,7 @@ func TestMultipartUserMetadataStaysUserMetadata(t *testing.T) {
 	h.Set("x-amz-meta-owner", "backup")
 	upload, err := m.CreateMultipartUpload(ctx, "mpmeta", "k", h)
 	require.NoError(t, err)
-	require.Empty(t, UploadCannedACL(upload.Metadata), "user metadata is not a canned ACL")
+	require.Empty(t, UploadPolicyHeaders(upload.Metadata).Get("x-amz-acl"), "user metadata is not a canned ACL")
 	part, err := m.UploadPart(ctx, upload.UploadID, 1, strings.NewReader("part"))
 	require.NoError(t, err)
 	obj, err := m.CompleteMultipartUpload(ctx, upload.UploadID, []Part{*part})
@@ -182,7 +182,7 @@ func TestMultipartUploadCreatedBeforeTheUpgrade(t *testing.T) {
 	record.Metadata = map[string]string{"content-type": "text/plain", "owner": "backup", "x-amz-acl": "public-read"}
 	require.NoError(t, s.CreateMultipartUpload(ctx, record))
 
-	require.Empty(t, UploadCannedACL(record.Metadata))
+	require.Empty(t, UploadPolicyHeaders(record.Metadata).Get("x-amz-acl"))
 	part, err := m.UploadPart(ctx, upload.UploadID, 1, strings.NewReader("part"))
 	require.NoError(t, err)
 	obj, err := m.CompleteMultipartUpload(ctx, upload.UploadID, []Part{*part})

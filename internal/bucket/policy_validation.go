@@ -135,7 +135,7 @@ func validateResources(resources []string, bucketName string) error {
 // address operator's values when they are addresses.
 func validateConditions(condition map[string]interface{}) error {
 	for operator, block := range condition {
-		op, _, ok := conditionOperatorNamed(operator)
+		op, _, _, ok := conditionOperatorNamed(operator)
 		if !ok {
 			return fmt.Errorf("condition operator %s is not supported", operator)
 		}
@@ -144,7 +144,7 @@ func validateConditions(condition map[string]interface{}) error {
 			return fmt.Errorf("condition %s is malformed", operator)
 		}
 		for key, value := range keys {
-			if err := validateConditionValues(operator, key, toStringSlice(value), op.address); err != nil {
+			if err := validateConditionValues(operator, key, toStringSlice(value), op); err != nil {
 				return err
 			}
 		}
@@ -152,7 +152,7 @@ func validateConditions(condition map[string]interface{}) error {
 	return nil
 }
 
-func validateConditionValues(operator, key string, values []string, address bool) error {
+func validateConditionValues(operator, key string, values []string, op conditionOperator) error {
 	if _, ok := conditionKeyName(key); !ok {
 		return fmt.Errorf("condition key %s is not supported", key)
 	}
@@ -160,8 +160,11 @@ func validateConditionValues(operator, key string, values []string, address bool
 		return fmt.Errorf("condition %s %s has no value", operator, key)
 	}
 	for _, value := range values {
-		if address && !isAddress(value) {
+		if op.address && !isAddress(value) {
 			return fmt.Errorf("condition %s %s: %q is not an address", operator, key, value)
+		}
+		if op.null && value != "true" && value != "false" {
+			return fmt.Errorf("condition %s %s: %q is not true or false", operator, key, value)
 		}
 	}
 	return nil
@@ -187,14 +190,14 @@ func validatePrincipal(principal interface{}) error {
 	}
 }
 
-// validatePrincipalTypes accepts {"AWS": ...} and {"CanonicalUser": ...},
-// each naming someone.
+// validatePrincipalTypes accepts {"AWS": ...} and {"CanonicalUser": ...}, each
+// naming someone, and {"Service": ...}, an AWS service, which no caller here is.
 func validatePrincipalTypes(principals map[string]interface{}) error {
 	if len(principals) == 0 {
 		return errors.New("Principal is empty")
 	}
 	for kind, value := range principals {
-		if kind != "AWS" && kind != "CanonicalUser" {
+		if kind != "AWS" && kind != "CanonicalUser" && kind != "Service" {
 			return fmt.Errorf("principal type %s is not supported", kind)
 		}
 		names := toStringSlice(value)
@@ -202,6 +205,9 @@ func validatePrincipalTypes(principals map[string]interface{}) error {
 			return fmt.Errorf("principal %s names no one", kind)
 		}
 		for _, name := range names {
+			if kind == "Service" && !strings.HasSuffix(name, ".amazonaws.com") {
+				return fmt.Errorf("principal %q is not a service", name)
+			}
 			if err := validatePrincipalName(name); err != nil {
 				return err
 			}

@@ -1,6 +1,7 @@
 package object
 
 import (
+	"net/http"
 	"net/url"
 	"strings"
 )
@@ -13,6 +14,7 @@ const (
 	uploadUserMetaPrefix = "x-amz-meta-"
 	uploadCannedACL      = "acl:canned"
 	uploadTagging        = "tagging:query"
+	uploadPolicyPrefix   = "policy:"
 )
 
 // uploadStorageKeys are the storage fields an upload keeps: its content type,
@@ -82,7 +84,25 @@ func uploadTags(m map[string]string) *TagSet {
 	return tags
 }
 
-// UploadCannedACL is the canned ACL requested when the upload was created.
-func UploadCannedACL(m map[string]string) string {
-	return m[uploadCannedACL]
+// uploadPolicyHeaders are the headers of its creation a bucket policy may test
+// that an upload keeps for nothing else.
+var uploadPolicyHeaders = []string{"x-amz-server-side-encryption", "x-amz-grant-full-control",
+	"x-amz-grant-read", "x-amz-grant-write", "x-amz-grant-read-acp", "x-amz-grant-write-acp",
+	"x-amz-server-side-encryption-customer-algorithm", "x-amz-storage-class"}
+
+// UploadPolicyHeaders are the headers of its creation a bucket policy may
+// test: its parts and its completion are decided with them too.
+func UploadPolicyHeaders(m map[string]string) http.Header {
+	headers := http.Header{}
+	set := func(name, value string) {
+		if value != "" {
+			headers.Set(name, value)
+		}
+	}
+	set("x-amz-acl", m[uploadCannedACL])
+	set("x-amz-tagging", m[uploadTagging])
+	for _, name := range uploadPolicyHeaders {
+		set(name, m[uploadPolicyPrefix+name])
+	}
+	return headers
 }

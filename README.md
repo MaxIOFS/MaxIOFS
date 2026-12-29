@@ -35,7 +35,7 @@ MaxIOFS is a high-performance, S3-compatible object storage server written in Go
 
 ## Why MaxIOFS?
 
-Most S3-compatible servers give you object storage. MaxIOFS gives you object storage **plus** everything a real deployment needs out of the box: user management, multi-tenancy, SSO, audit logs, background integrity verification, and a full web console — all in one binary of about 40 MB.
+Most S3-compatible servers give you object storage. MaxIOFS gives you object storage **plus** everything a real deployment needs out of the box: user management, multi-tenancy, SSO, audit logs, background integrity verification, and a full web console — all in one binary of about 45 MB.
 
 <table>
   <tr>
@@ -126,13 +126,14 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 
 - Core operations: PUT, GET, DELETE, HEAD, LIST (objects and buckets)
 - Multipart uploads with spec-compliant ETag (`hex(MD5(raw_binary_parts))-N`)
+- Checksums — CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256, checked on every write and part, kept and returned; `COMPOSITE` and `FULL_OBJECT` on multipart uploads, as in AWS
 - Presigned URLs for any request — Signature V4 and V2
 - POST presigned URLs — HTML form upload with POST policy validation (expiration, conditions, content-length-range) and `${filename}` in the key
 - Bucket versioning with delete markers
 - Object Lock — COMPLIANCE and GOVERNANCE modes, legal hold, per-version enforcement; turned on for a new bucket or one that exists; retention and legal hold sent with a PUT are stored in the same metadata write as the object
-- Bucket policies — evaluated with the caller's IAM policies, AWS-style; `"*"` grants requests without credentials; conditions on `aws:SourceIp` and `aws:SecureTransport`
+- Bucket policies — evaluated with the caller's IAM policies, AWS-style; `"*"` grants requests without credentials; conditions on the client (address, TLS, `Referer`), the ACL, tags, encryption and copy source of a write, the tags an object has and the prefix of a listing
 - CORS — stored and enforced on actual requests, OPTIONS preflight handled before auth
-- Lifecycle rules — `Expiration.Days/Date` and `AbortIncompleteMultipartUpload` executed by background worker; `Transition` and `NoncurrentVersionTransition` to storage classes; filters by tags and size
+- Lifecycle rules — expiration of objects, noncurrent versions, expired delete markers and incomplete uploads; `Transition` and `NoncurrentVersionTransition` to storage classes; filters by prefix, tags and size
 - Object tagging, object ACLs, bucket tagging
 - Bucket notifications — webhook dispatch after PutObject, DeleteObject, CopyObject, CompleteMultipartUpload
 - Static website hosting — subdomain routing, index document, error document, routing rules
@@ -144,8 +145,8 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - Object Ownership — `BucketOwnerEnforced`, the default of a new bucket, turns its ACLs off as in AWS; `ObjectWriter` and `BucketOwnerPreferred` keep them
 - `RestoreObject` — `POST ?restore`; accepts `<RestoreRequest>` XML; returns `x-amz-restore` header on HEAD/GET; tools with Glacier lifecycle rules (Veeam, NetBackup) work without errors
 - `SelectObjectContent` — `POST ?select`; run SQL queries (SELECT, WHERE, GROUP BY, ORDER BY, aggregates) on CSV and JSON Lines objects, uncompressed or compressed with GZIP or BZIP2, and on Parquet objects; streams results using the Amazon Event Stream binary protocol
-- `GetObjectAttributes` — lightweight object metadata (ETag, size, storage class, parts) without downloading the object body
-- Conditional writes — `PutObject If-None-Match: *` returns 412 if the object already exists (atomic create-if-absent)
+- `GetObjectAttributes` — lightweight object metadata (ETag, size, storage class, checksum, parts) without downloading the object body
+- Conditional writes — `PutObject` and `CompleteMultipartUpload` with `If-None-Match: *` (atomic create-if-absent) or `If-Match`
 - Object search & filters — content-type, size range, date range, tags
 - AWS IAM and STS protocols on the S3 endpoint — `aws iam` and `aws sts` work with `--endpoint-url`
 - Works with `aws s3`, `aws s3api`, the `mc` client, and the S3 SDKs
@@ -162,7 +163,7 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - **Version browser** — "Show Versions" toggle replaces the object list with a flat view of every version and delete marker; supports one-click restore (re-promotes an old version or removes a delete marker), and permanent deletion of specific versions
 - **Upload files and folders** — multi-file upload with live progress per file, folder upload preserving directory structure
 - **Object rename and tag editing** — rename objects and manage key/value tag sets directly from the console
-- **Sliding-window sessions** — token window resets on every API call, preventing silent logout during active work; idle logout is suspended during active uploads
+- **Sessions that last while you work** — activity in any tab keeps the session open, and so does an upload in progress; without activity it ends in every tab
 - **Object search & filters** — filter by content-type, size range, date range, and tags
 - Responsive layout — works on 1080p through 4K displays
 - **Multilingual UI** — English, Spanish, French, German, Italian, Brazilian Portuguese, Simplified Chinese, Japanese, Russian; language packs loaded on demand, zero impact on initial bundle size
@@ -197,7 +198,7 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - Two-Factor Authentication (TOTP) with QR code enrollment
 - JWT sessions with refresh tokens — survive server restarts, shared across cluster nodes
 - S3 Signature V4 and V2 for API access
-- Access key management (multiple keys per user, per-tenant scope)
+- Access key management — several keys per user, deactivated and activated again, with when each was last used
 - Rate limiting, account lockout, password policies
 
 </details>
@@ -209,7 +210,7 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - KEK rotation without re-encrypting data; encrypted recovery bundle for disaster recovery
 - Multiple internal security audits — all identified vulnerabilities fixed
 - SSRF protection on webhooks and replication endpoints
-- Auth cookies: `Secure` + `SameSite=Strict`
+- Console session out of reach of scripts — access token in memory only, refresh token in an `HttpOnly`, `SameSite=Strict` cookie
 - OAuth2 CSRF state validation
 - CORS allowlist (no wildcard)
 - Replication credentials encrypted at rest
@@ -385,7 +386,7 @@ Reads are bound by CPU, not the disk: a physical server or faster cores raise th
 ## Testing
 
 ```bash
-go test ./...                          # 5,400+ backend tests (620+ files)
+go test ./...                          # 5,400+ backend tests (630+ files)
 cd web/frontend && npm run test        # 188 frontend tests
 ```
 

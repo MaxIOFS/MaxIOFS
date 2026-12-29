@@ -168,5 +168,5 @@ For applications that should not hold permanent keys at all, issue
 ## Checksums in recent SDKs
 
 Recent SDK versions add CRC checksums to every upload by default, sent as
-`aws-chunked` bodies with a trailer. MaxIOFS reads them; no client setting is
-needed.
+`aws-chunked` bodies with a trailer. MaxIOFS checks and keeps them, on
+multipart uploads too; no client setting is needed.
