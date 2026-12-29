@@ -830,6 +830,9 @@ func setCopyHeaders(header http.Header, destObj, sourceObj *object.Object, destC
 	if sourceObj.VersionID != "" {
 		header.Set("x-amz-copy-source-version-id", sourceObj.VersionID)
 	}
+	if destObj.SSEAlgorithm != "" {
+		header.Set("x-amz-server-side-encryption", destObj.SSEAlgorithm)
+	}
 	setCustomerKeyHeaders(header, destCustomerKey)
 }
 

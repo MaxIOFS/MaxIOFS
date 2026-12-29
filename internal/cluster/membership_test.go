@@ -266,7 +266,7 @@ func TestJoiningTakesTheClusterMembership(t *testing.T) {
 	require.NoError(t, mgr.AcceptClusterJoin(ctx, &ClusterJoinPackage{
 		NodeID: "new-self", NodeName: "me", ClusterToken: "tok", CACertPEM: string(ca), CAKeyPEM: string(caKey),
 		SelfEndpoint: "https://127.0.0.1:8082",
-		Nodes:        []*JoinPackageNode{{ID: "primary", Name: "primary", Endpoint: "https://10.0.0.1:8082", NodeToken: "tok", Priority: 100, ChangedAt: 42}},
+		Nodes:        []*JoinPackageNode{{ID: "primary", Name: "primary", Endpoint: "https://10.0.0.1:8082", NodeToken: "tok", Priority: 100, ChangedAt: 42, StorageClass: "GLACIER"}},
 	}))
 	nodes, err := mgr.ListNodes(ctx)
 	require.NoError(t, err)
@@ -278,6 +278,7 @@ func TestJoiningTakesTheClusterMembership(t *testing.T) {
 	primary, err := mgr.GetNode(ctx, "primary")
 	require.NoError(t, err)
 	assert.EqualValues(t, 42, primary.ChangedAt, "the cluster's change time is kept")
+	assert.Equal(t, "GLACIER", primary.StorageClass, "no later sync corrects it: the change time is the same")
 	assert.False(t, mgr.hasQueuedMetadataOps(ctx, "former-peer"))
 	for _, table := range joinEmptied {
 		if table == "cluster_nodes" || table == "cluster_config" {

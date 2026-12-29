@@ -407,6 +407,16 @@ func (m *Manager) catchUpReplica(ctx context.Context, nodeID string) {
 	(*fn)(nodeID, time.Unix(since.Int64, 0))
 }
 
+// resumeCatchUps notes again the writes of the catch-ups a restart cut short:
+// the next health check starts them anew.
+func (m *Manager) resumeCatchUps(ctx context.Context) {
+	if _, err := m.db.ExecContext(ctx, `UPDATE cluster_nodes
+		SET replica_missed_since = MIN(COALESCE(replica_missed_since, replica_catchup_since), replica_catchup_since)
+		WHERE replica_catchup_since IS NOT NULL`); err != nil {
+		m.log.WithError(err).Warn("Failed to resume the catch-ups a restart cut short")
+	}
+}
+
 // CatchUpEnded records that the node has everything written since since
 // (unix seconds): a catch-up begun at or after that time is over.
 func (m *Manager) CatchUpEnded(ctx context.Context, nodeID string, since int64) {

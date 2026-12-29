@@ -268,12 +268,13 @@ func (m *AccessKeySyncManager) listLocalAccessKeys(ctx context.Context) ([]*Acce
 // computeAccessKeyChecksum computes a checksum for access key data to detect changes
 func (m *AccessKeySyncManager) computeAccessKeyChecksum(accessKey *AccessKeyData) string {
 	// Create a string representation of relevant access key fields
-	data := fmt.Sprintf("%s|%s|%s|%s|%d",
+	data := fmt.Sprintf("%s|%s|%s|%s|%d|%d",
 		accessKey.AccessKeyID,
 		accessKey.SecretAccessKey,
 		accessKey.UserID,
 		accessKey.Status,
 		accessKey.CreatedAt,
+		accessKey.UpdatedAt,
 	)
 
 	hash := sha256.Sum256([]byte(data))

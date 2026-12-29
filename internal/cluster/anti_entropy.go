@@ -161,6 +161,7 @@ func (s *AntiEntropyScrubber) Start(ctx context.Context) {
 	s.cancel = cancel
 	s.mu.Unlock()
 
+	s.mgr.resumeCatchUps(ctx)
 	s.Spawn(func() { s.run(scrubCtx) })
 }
 
@@ -501,6 +502,7 @@ func (s *AntiEntropyScrubber) executeCycle(ctx context.Context, cp *ScrubCheckpo
 			if listErr != nil {
 				logrus.WithError(listErr).WithField("bucket", bp).
 					Warn("AntiEntropyScrubber: list error, skipping bucket")
+				cp.Unreconciled++
 				break
 			}
 			if len(result.Objects) == 0 {

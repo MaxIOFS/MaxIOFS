@@ -54,7 +54,7 @@ func (w *HASyncWorker) StartRepair(ctx context.Context) {
 			default:
 			}
 			w.repairAgain.Store(false)
-			if err := w.RepairPlacement(ctx); err != nil {
+			if err := w.RepairPlacement(ctx); err != nil && !errors.Is(err, errWorkerStopped) {
 				logrus.WithError(err).Warn("HASyncWorker: the copies were not all repaired")
 			}
 			w.repairing.Store(false)
@@ -165,6 +165,9 @@ func (h *HAObjectManager) placementRepair(ctx context.Context) (*placementRepair
 	return r, nil
 }
 
+// errWorkerStopped: a pass over the writes held here did not reach them all.
+var errWorkerStopped = errors.New("the worker stopped")
+
 // eachPage calls fn with each page of keys of every bucket this node holds,
 // until the worker stops. A bucket that cannot be listed is passed over; the
 // errors are joined.
@@ -181,7 +184,7 @@ func (w *HASyncWorker) eachPage(ctx context.Context, fn func(ctx context.Context
 		for {
 			select {
 			case <-stopped:
-				return errs
+				return errors.Join(errs, errWorkerStopped)
 			default:
 			}
 			if ctx.Err() != nil {

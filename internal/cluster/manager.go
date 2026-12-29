@@ -430,6 +430,8 @@ func (m *Manager) AcceptClusterJoin(ctx context.Context, pkg *ClusterJoinPackage
 			Priority:  jn.Priority,
 			ChangedAt: jn.ChangedAt,
 			Drained:   jn.Drained,
+
+			StorageClass: jn.StorageClass,
 		}
 		if err := m.AddNode(ctx, node); err != nil {
 			m.log.WithError(err).WithField("node_id", jn.ID).Warn("Failed to add node during join")

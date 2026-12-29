@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -192,6 +193,9 @@ func (w *HASyncWorker) planBalance(ctx context.Context, r *placementRepair) *bal
 		return nil
 	}
 	held, err := w.countHeld(ctx)
+	if errors.Is(err, errWorkerStopped) {
+		return nil
+	}
 	if err != nil {
 		logrus.WithError(err).Warn("HASyncWorker: the writes are not spread again: what each node holds was not counted")
 		return nil

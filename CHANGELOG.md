@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a cluster, an access key or a permission made right after its user, group or tenant reaches the other nodes at once, without a `Failed to store` error first.
 - The tags of an object or a bucket are always listed in the same order, by key.
 - An unknown path of the console API answers `404`, not `200` with the console's page.
+- The answers to a copy and to every step of a multipart upload carry `x-amz-server-side-encryption`, as in AWS.
+- In a cluster, a node being drained and restarted meanwhile could be taken as empty while it still held data; it now goes on until it holds none.
+- In a cluster, a node that comes back during a long upload, or whose catch-up is cut short by a restart, gets the writes it missed.
+- In a cluster, an access key deactivated on one node and activated again on another right after no longer stays inactive on the first.
+- A node that joins a cluster learns the storage class of every other node, not only its own.
+- With a node down for long, the *cluster degraded* notice is no longer sent twice every five minutes.
 
 ## [1.13.0] - 2026-12-28
 

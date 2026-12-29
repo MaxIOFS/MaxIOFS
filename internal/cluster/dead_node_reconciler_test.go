@@ -251,6 +251,12 @@ func TestRunOnce_LastSurvivorProtection(t *testing.T) {
 		}
 	}
 	assert.True(t, foundDegraded)
+
+	// The passes that follow find the same state and tell nothing again.
+	require.NoError(t, r.RunOnce(context.Background()))
+	require.NoError(t, r.RunOnce(context.Background()))
+	assert.Len(t, emitter.snapshot(), 1)
+	assert.Equal(t, reason, ClusterDegradedReason(context.Background(), db))
 }
 
 // TestRunOnce_ClusterDegradedResolved verifies the degraded reason is cleared

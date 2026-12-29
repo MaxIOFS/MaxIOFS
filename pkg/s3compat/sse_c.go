@@ -109,6 +109,15 @@ func setCustomerKeyHeaders(header http.Header, key []byte) {
 	header.Set(sseCKeyMD5Header, base64.StdEncoding.EncodeToString(sum[:]))
 }
 
+// setWriteKeyHeaders answers a request of an upload with how its object is
+// encrypted: with key, or by the server.
+func setWriteKeyHeaders(header http.Header, key []byte) {
+	if key == nil {
+		header.Set("x-amz-server-side-encryption", "AES256")
+	}
+	setCustomerKeyHeaders(header, key)
+}
+
 // writeCustomerKeyError answers a request whose customer key does not open
 // the object it names, as S3 does; it reports whether err is such an error.
 func (h *Handler) writeCustomerKeyError(w http.ResponseWriter, r *http.Request, resource string, err error) bool {

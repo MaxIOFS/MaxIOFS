@@ -213,7 +213,7 @@ func (h *Handler) CreateMultipartUpload(w http.ResponseWriter, r *http.Request) 
 		h.writeObjectWriteError(w, r, err, bucketName, objectKey)
 		return
 	}
-	setCustomerKeyHeaders(w.Header(), customerKey)
+	setWriteKeyHeaders(w.Header(), customerKey)
 
 	result := InitiateMultipartUploadResult{
 		Bucket:   bucketName,
@@ -411,7 +411,7 @@ func (h *Handler) UploadPart(w http.ResponseWriter, r *http.Request) {
 
 	// Return ETag in response header
 	w.Header().Set("ETag", QuoteETag(part.ETag))
-	setCustomerKeyHeaders(w.Header(), customerKey)
+	setWriteKeyHeaders(w.Header(), customerKey)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -840,6 +840,9 @@ func (h *Handler) writeCompletion(ctx context.Context, w http.ResponseWriter, r 
 	if res.obj.VersionID != "" {
 		w.Header().Set("x-amz-version-id", res.obj.VersionID)
 	}
+	if res.obj.SSEAlgorithm != "" {
+		w.Header().Set("x-amz-server-side-encryption", res.obj.SSEAlgorithm)
+	}
 	result := u.result(h, r)
 	result.ETag = QuoteETag(res.obj.ETag)
 	h.writeXMLResponse(w, http.StatusOK, result)
@@ -1102,7 +1105,7 @@ func (h *Handler) UploadPartCopy(w http.ResponseWriter, r *http.Request, uploadI
 	if !ok {
 		return
 	}
-	setCustomerKeyHeaders(w.Header(), c.destCustomerKey)
+	setWriteKeyHeaders(w.Header(), c.destCustomerKey)
 	type CopyPartResult struct {
 		XMLName      xml.Name `xml:"CopyPartResult"`
 		LastModified s3Time   `xml:"LastModified"`

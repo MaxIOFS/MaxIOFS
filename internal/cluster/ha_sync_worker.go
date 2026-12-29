@@ -275,8 +275,8 @@ func (w *HASyncWorker) PlaceWrites(ctx context.Context) error {
 	if !done {
 		logrus.Info("HASyncWorker: placing the writes held here")
 		if err := w.claimWrites(ctx); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if ctx.Err() != nil || errors.Is(err, errWorkerStopped) {
+				return err
 			}
 			logrus.WithError(err).Warn("HASyncWorker: some writes held here name no node; the repair finds their holders")
 		}

@@ -386,20 +386,7 @@ func (r *DeadNodeReconciler) markDead(ctx context.Context, node *Node, reason st
 			"replication_factor": factor,
 		}).Warn("Refusing to mark node dead: would drop cluster below replication factor (last-survivor protection)")
 
-		// Surface this to operators via the degraded-state path so the UI
-		// banner explains the situation.
-		r.setClusterDegradedReason(ctx, fmt.Sprintf(
-			"node %q has been unavailable past the dead-node threshold but cannot be transitioned to dead — only %d healthy node(s) remain and replication factor is %d. Add capacity to the cluster.",
-			node.Name, healthyExcludingCandidate, factor,
-		))
-		r.emitEvent(DeadNodeEvent{
-			Kind:         EventClusterDegraded,
-			NodeID:       node.ID,
-			NodeName:     node.Name,
-			Reason:       "last-survivor protection: cannot mark dead without dropping below replication factor",
-			Factor:       factor,
-			NonDeadNodes: healthyExcludingCandidate,
-		})
+		// The degraded state, computed after every pass, tells of it.
 		return ErrBelowReplicationFactor
 	}
 

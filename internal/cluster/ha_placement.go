@@ -326,8 +326,30 @@ func (h *HAObjectManager) noteEntriesMissed(ctx context.Context, p *placement, m
 	h.mgr.noteMissedWrites(ctx, "", modified, ids...)
 }
 
+// noteNotSent records the nodes that were not in service when the write was
+// placed as having missed it: one can be back, and caught up without the
+// write, before its data has all arrived.
+func (h *HAObjectManager) noteNotSent(ctx context.Context, p *placement, modified time.Time) {
+	nodes, err := h.mgr.ListNodes(ctx)
+	if err != nil {
+		logrus.WithError(err).Warn("HA: cannot list the nodes that missed a write")
+		return
+	}
+	sent := append(append([]string{p.localID}, nodeIDs(p.remote)...), nodeIDs(p.entries)...)
+	var missed []string
+	for _, n := range nodes {
+		if n.HealthStatus != HealthStatusDead && !slices.Contains(sent, n.ID) {
+			missed = append(missed, n.ID)
+		}
+	}
+	if len(missed) > 0 {
+		h.mgr.noteMissedWrites(ctx, "", modified, missed...)
+	}
+}
+
 // sendEntry sends a write's entry to the nodes that do not hold its data.
 func (h *HAObjectManager) sendEntry(ctx context.Context, client *ProxyClient, p *placement, bucket, key, versionID string, modified time.Time) {
+	h.noteNotSent(ctx, p, modified)
 	if len(p.entries) == 0 {
 		return
 	}
