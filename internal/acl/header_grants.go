@@ -18,6 +18,9 @@ var (
 // maxGrants is how many grants an ACL can have, as in AWS.
 const maxGrants = 100
 
+// groups are the groups a grant can name.
+var groups = []string{GroupAllUsers, GroupAuthenticatedUsers, GroupLogDelivery}
+
 type grantHeader struct {
 	name       string
 	permission Permission
@@ -66,8 +69,35 @@ func headerGrantee(item string) (Grantee, error) {
 		return Grantee{Type: GranteeTypeCanonicalUser, ID: value}, nil
 	case kind == "emailaddress":
 		return Grantee{}, ErrGrantByEmail
-	case kind == "uri" && slices.Contains([]string{GroupAllUsers, GroupAuthenticatedUsers, GroupLogDelivery}, value):
+	case kind == "uri" && slices.Contains(groups, value):
 		return Grantee{Type: GranteeTypeGroup, URI: value}, nil
 	}
 	return Grantee{}, fmt.Errorf("%w: %q is not a grantee", ErrInvalidGrantHeader, item)
+}
+
+// Validate is the error of an ACL whose grants S3 does not take.
+func (a *ACL) Validate() error {
+	if len(a.Grants) > maxGrants {
+		return fmt.Errorf("%w: it can have up to %d grants", ErrInvalidACL, maxGrants)
+	}
+	for _, g := range a.Grants {
+		if !slices.ContainsFunc(grantHeaders, func(h grantHeader) bool { return h.permission == g.Permission }) {
+			return fmt.Errorf("%w: %q is not a permission", ErrInvalidACL, g.Permission)
+		}
+		switch g.Grantee.Type {
+		case GranteeTypeCanonicalUser:
+			if g.Grantee.ID == "" {
+				return fmt.Errorf("%w: a user without an ID", ErrInvalidGrantee)
+			}
+		case GranteeTypeGroup:
+			if !slices.Contains(groups, g.Grantee.URI) {
+				return fmt.Errorf("%w: %q is not a group", ErrInvalidGrantee, g.Grantee.URI)
+			}
+		case GranteeTypeAmazonCustomer:
+			return ErrGrantByEmail
+		default:
+			return fmt.Errorf("%w: %q is not a type of grantee", ErrInvalidACL, g.Grantee.Type)
+		}
+	}
+	return nil
 }

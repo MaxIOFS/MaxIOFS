@@ -146,7 +146,7 @@ What is supported, partial or missing: [S3 Compatibility](https://docs.maxiofs.c
 - `RestoreObject` — `POST ?restore`; accepts `<RestoreRequest>` XML; returns `x-amz-restore` header on HEAD/GET; tools with Glacier lifecycle rules (Veeam, NetBackup) work without errors
 - `SelectObjectContent` — `POST ?select`; run SQL queries (SELECT, WHERE, GROUP BY, ORDER BY, aggregates) on CSV and JSON Lines objects, uncompressed or compressed with GZIP or BZIP2, and on Parquet objects; streams results using the Amazon Event Stream binary protocol
 - `GetObjectAttributes` — lightweight object metadata (ETag, size, storage class, checksum, parts) without downloading the object body
-- Conditional writes — `PutObject` and `CompleteMultipartUpload` with `If-None-Match: *` (atomic create-if-absent) or `If-Match`
+- Conditional writes — `PutObject` and `CompleteMultipartUpload` with `If-None-Match: *` (atomic create-if-absent) or `If-Match`; conditional deletes with `If-Match`
 - Object search & filters — content-type, size range, date range, tags
 - AWS IAM and STS protocols on the S3 endpoint — `aws iam` and `aws sts` work with `--endpoint-url`
 - Works with `aws s3`, `aws s3api`, the `mc` client, and the S3 SDKs

@@ -390,6 +390,33 @@ func writtenSince(ctx context.Context, held *metadata.ObjectMetadata) error {
 	return nil
 }
 
+type deleteIfMatchKey struct{}
+
+// WithDeleteIfMatch limits a delete to while the current object of its key has
+// one of the ETags of ifMatch, decided under the key's lock; "" is no limit.
+func WithDeleteIfMatch(ctx context.Context, ifMatch string) context.Context {
+	return context.WithValue(ctx, deleteIfMatchKey{}, ifMatch)
+}
+
+// deleteConditionHolds is the error of a delete whose If-Match does not hold.
+func (om *objectManager) deleteConditionHolds(ctx context.Context, bucket, key string) error {
+	ifMatch, _ := ctx.Value(deleteIfMatchKey{}).(string)
+	if ifMatch == "" {
+		return nil
+	}
+	current, err := om.metadataStore.GetObject(ctx, bucket, key)
+	if errors.Is(err, metadata.ErrObjectNotFound) {
+		return ErrNothingToMatch
+	}
+	if err != nil {
+		return err
+	}
+	if isMetadataDeleteMarker(current) || !etagMatches(ifMatch, current.ETag) {
+		return ErrPreconditionFailed
+	}
+	return nil
+}
+
 type replicatedLastModifiedKey struct{}
 
 // WithReplicatedLastModified pins the next write's LastModified to the
@@ -1248,8 +1275,13 @@ func (om *objectManager) deleteObject(ctx context.Context, bucket, key string, b
 // wherever it is; a copy does not replace a null version written after it.
 func (om *objectManager) markDeleted(ctx context.Context, bucket, key string, bypassGovernance, suspended, markerCopy bool) (string, error) {
 	if suspended {
-		if err := om.removeCurrentWithoutVersion(ctx, bucket, key, bypassGovernance); err != nil {
+		removed, err := om.removeCurrentWithoutVersion(ctx, bucket, key, bypassGovernance)
+		if err != nil {
 			return "", err
+		}
+		if removed {
+			// Its If-Match was of the object removed.
+			ctx = WithDeleteIfMatch(ctx, "")
 		}
 	}
 	copiedID, _ := replicatedVersionIDFromContext(ctx)
@@ -1257,41 +1289,53 @@ func (om *objectManager) markDeleted(ctx context.Context, bucket, key string, by
 		return om.createDeleteMarker(ctx, bucket, key, "")
 	}
 	if null, err := om.metadataStore.GetObject(ctx, bucket, key, metadata.NullVersionID); err == nil && !isMetadataDeleteMarker(null) {
-		if markedAt, ok := replicatedLastModifiedFromContext(ctx); ok && markedAt.Unix() <= null.LastModified.Unix() {
+		if markerNotAfter(ctx, null) {
 			return metadata.NullVersionID, nil
 		}
-		if err := om.deleteSpecificVersion(ctx, bucket, key, metadata.NullVersionID, bypassGovernance); err != nil && !errors.Is(err, ErrObjectNotFound) {
+		if err := om.deleteSpecificVersion(ctx, bucket, key, metadata.NullVersionID, bypassGovernance); err == nil {
+			ctx = WithDeleteIfMatch(ctx, "")
+		} else if !errors.Is(err, ErrObjectNotFound) {
 			return "", err
 		}
 	}
 	return om.createDeleteMarker(ctx, bucket, key, metadata.NullVersionID)
 }
 
+// markerNotAfter reports a copy of a delete marker that was not made after held.
+func markerNotAfter(ctx context.Context, held *metadata.ObjectMetadata) bool {
+	markedAt, ok := replicatedLastModifiedFromContext(ctx)
+	return ok && CompareWrites(markedAt.Unix(), writtenAt(ctx, markedAt), held.LastModified.Unix(), held.WrittenAt) <= 0
+}
+
 // removeCurrentWithoutVersion is the first half of a delete in a bucket whose
 // versioning is suspended: the current object, when it has no version ID, has
 // no version to be kept as and is removed; the delete marker that follows
 // hides the versions kept from before. A copy of a delete marker removes it
-// only when the marker is the newer of the two.
-func (om *objectManager) removeCurrentWithoutVersion(ctx context.Context, bucket, key string, bypassGovernance bool) error {
+// only when the marker is the newer of the two. removed says it was.
+func (om *objectManager) removeCurrentWithoutVersion(ctx context.Context, bucket, key string, bypassGovernance bool) (removed bool, err error) {
 	current, err := om.metadataStore.GetObject(ctx, bucket, key)
 	if errors.Is(err, metadata.ErrObjectNotFound) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if current.VersionID != "" || isMetadataDeleteMarker(current) {
-		return nil
+		return false, nil
 	}
-	if markedAt, ok := replicatedLastModifiedFromContext(ctx); ok && markedAt.Unix() <= current.LastModified.Unix() {
-		return nil
+	if markerNotAfter(ctx, current) {
+		return false, nil
 	}
-	return om.deletePermanently(ctx, bucket, key, bypassGovernance)
+	err = om.deletePermanently(ctx, bucket, key, bypassGovernance)
+	return err == nil, err
 }
 
 // createDeleteMarker creates a delete marker for a versioned object
 func (om *objectManager) createDeleteMarker(ctx context.Context, bucket, key, versionID string) (string, error) {
 	defer om.lockKey(bucket, key)()
+	if err := om.deleteConditionHolds(ctx, bucket, key); err != nil {
+		return "", err
+	}
 	existingLatest, _ := om.metadataStore.GetObject(ctx, bucket, key)
 	if err := writtenSince(ctx, existingLatest); err != nil {
 		return "", err
@@ -1385,6 +1429,9 @@ func (om *objectManager) deleteSpecificVersion(ctx context.Context, bucket, key,
 		return fmt.Errorf("failed to get version metadata: %w", err)
 	}
 
+	if err := om.deleteConditionHolds(ctx, bucket, key); err != nil {
+		return err
+	}
 	if err := writtenSince(ctx, target); err != nil {
 		return err
 	}
@@ -1537,6 +1584,9 @@ func (om *objectManager) recountKey(ctx context.Context, tenantID, bucketName st
 // deletePermanently permanently deletes an object (legacy behavior without versioning)
 func (om *objectManager) deletePermanently(ctx context.Context, bucket, key string, bypassGovernance bool) error {
 	defer om.lockKey(bucket, key)()
+	if err := om.deleteConditionHolds(ctx, bucket, key); err != nil {
+		return err
+	}
 
 	objectRef := om.objectRef(bucket, key)
 

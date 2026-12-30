@@ -32,7 +32,7 @@ details of each operation are in the [API reference](api.md#s3-api-port-8080).
 
 | Area | | Operations and notes |
 |------|---|----------------------|
-| Read and write | ✅ | `GetObject`, `PutObject`, `HeadObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`; ranges, `partNumber` reads, conditional reads and writes |
+| Read and write | ✅ | `GetObject`, `PutObject`, `HeadObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`; ranges, `partNumber` reads, conditional reads, writes and deletes |
 | Multipart uploads | ✅ | `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads` |
 | Listing | ✅ | `ListObjects`, `ListObjectsV2`, `ListObjectVersions` |
 | Attributes | ✅ | `GetObjectAttributes` |

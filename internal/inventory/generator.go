@@ -131,17 +131,19 @@ func (g *ReportGenerator) collectInventoryItems(ctx context.Context, config *Inv
 			return nil, 0, fmt.Errorf("failed to list objects: %w", err)
 		}
 		for _, obj := range objects {
-			isMultipart := obj.UploadID != ""
+			if obj.Size == 0 && obj.ETag == "" {
+				continue // a delete marker
+			}
 			item := &ObjectInventoryItem{
 				Bucket:              config.BucketName,
 				Key:                 obj.Key,
 				VersionID:           obj.VersionID,
-				IsLatest:            obj.VersionID == "", // If no version ID, it's the latest
+				IsLatest:            true, // the listing gives the current objects
 				Size:                obj.Size,
 				LastModified:        obj.LastModified.UTC().Format(time.RFC3339),
 				ETag:                obj.ETag,
 				StorageClass:        obj.StorageClass,
-				IsMultipartUploaded: isMultipart,
+				IsMultipartUploaded: metadata.IsMultipartETag(obj.ETag),
 				EncryptionStatus:    g.getEncryptionStatus(obj),
 			}
 

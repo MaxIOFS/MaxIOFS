@@ -18,6 +18,7 @@ type Worker struct {
 	generator     *ReportGenerator
 	bucketManager bucket.Manager
 	ticker        *time.Ticker
+	soon          chan struct{}
 	stopChan      chan struct{}
 	stopOnce      sync.Once
 	wg            sync.WaitGroup
@@ -64,6 +65,7 @@ func NewWorker(
 		manager:       manager,
 		generator:     NewReportGenerator(bucketManager, metadataStore, objects),
 		bucketManager: bucketManager,
+		soon:          make(chan struct{}, 1),
 		stopChan:      make(chan struct{}),
 		log:           logrus.WithField("component", "inventory_worker"),
 	}
@@ -75,19 +77,17 @@ func (w *Worker) Start(ctx context.Context, interval time.Duration) {
 
 	w.log.WithField("interval", interval).Info("Inventory worker started")
 
-	// Run immediately on start
+	// Every pass runs here, one after another: two at once would write a
+	// report twice.
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
 		w.runPass(ctx)
-	}()
-
-	w.wg.Add(1)
-	go func() {
-		defer w.wg.Done()
 		for {
 			select {
 			case <-w.ticker.C:
+				w.runPass(ctx)
+			case <-w.soon:
 				w.runPass(ctx)
 			case <-w.stopChan:
 				w.ticker.Stop()
@@ -100,6 +100,15 @@ func (w *Worker) Start(ctx context.Context, interval time.Duration) {
 			}
 		}
 	}()
+}
+
+// RunSoon asks for a pass without waiting for the next interval: a node that
+// has just become the coordinator was held back by the gate until now.
+func (w *Worker) RunSoon() {
+	select {
+	case w.soon <- struct{}{}:
+	default:
+	}
 }
 
 // Stop stops the inventory worker

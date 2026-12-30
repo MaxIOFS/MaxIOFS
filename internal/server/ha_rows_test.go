@@ -195,6 +195,42 @@ func TestInventoryOnANodeThatIsNotTheCoordinator(t *testing.T) {
 	assert.Zero(t, reports(p.a), "the coordinator writes it")
 }
 
+// A cluster that starts has no coordinator yet: the report that came due while
+// it was down is written, once, when one is elected, not an hour later.
+func TestANewCoordinatorWritesTheInventoryReportsThatAreDue(t *testing.T) {
+	p := newHAPair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	require.NoError(t, p.a.bucketManager.CreateBucket(ctx, "", "inv-src", "admin"))
+	require.NoError(t, p.a.bucketManager.CreateBucket(ctx, "", "inv-dest", "admin"))
+	cfg := testInventoryConfig("inv-src", "inv-dest")
+	require.NoError(t, p.a.inventoryManager.CreateConfig(ctx, cfg))
+	_, err := p.a.db.ExecContext(ctx, `UPDATE bucket_inventory_configs SET next_run_at = 1 WHERE id = ?`, cfg.ID)
+	require.NoError(t, err)
+	reports := func() []*inventory.InventoryReport {
+		list, err := p.a.inventoryManager.ListReports(ctx, "inv-src", "", 10, 0)
+		require.NoError(t, err)
+		return list
+	}
+
+	p.a.inventoryWorker.Start(ctx, time.Hour)
+	t.Cleanup(p.a.inventoryWorker.Stop)
+	time.Sleep(200 * time.Millisecond)
+	require.Empty(t, reports(), "no coordinator yet")
+
+	for _, s := range []*Server{p.a, p.b} {
+		require.NoError(t, s.leaderMgr.EnsureSchema())
+	}
+	require.NoError(t, p.a.leaderMgr.LeadNewCluster(ctx))
+	require.Eventually(t, func() bool {
+		list := reports()
+		return len(list) == 1 && list[0].Status == "completed"
+	}, 10*time.Second, 20*time.Millisecond)
+	p.a.inventoryWorker.RunSoon()
+	time.Sleep(200 * time.Millisecond)
+	assert.Len(t, reports(), 1, "it is not due again")
+}
+
 // Every node holds the rows of every bucket, whatever the factor: with a
 // factor of 1 a change reaches the other node before the request returns.
 func TestHARowsReachEveryNodeWhateverTheFactor(t *testing.T) {

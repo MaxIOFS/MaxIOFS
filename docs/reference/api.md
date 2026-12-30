@@ -172,6 +172,7 @@ permission on a bucket includes it; the `ObjectWrite` policy does not, and
 - **Conditional Requests** — `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`
 - **ETags** — sent between double quotes, as S3 sends them, in headers and in XML (`GetObjectAttributes`, inventory reports and event notifications give them without, as S3 does); conditions and completed parts take them quoted or not
 - **Versioning** — an object written before versioning was enabled, or while it is suspended, is the version `null`: kept when a version replaces it, read, copied and deleted with `versionId=null`, and listed by `ListObjectVersions`. While versioning is suspended a write replaces the null version and keeps the others, and a delete puts a null delete marker
+- **Conditional Deletes** — `DeleteObject` with `If-Match`, and `DeleteObjects` with an `ETag` for each object, return 412 `PreconditionFailed` if the current object is another and 404 `NoSuchKey` if there is none
 - **Conditional Writes** — `PutObject` and `CompleteMultipartUpload` with `If-None-Match: *` return 412 `PreconditionFailed` if the object already exists; with `If-Match`, 412 if its ETag is another and 404 `NoSuchKey` if there is no object. Both are decided under the key's lock: of concurrent writes of a new key with `If-None-Match: *`, one is taken. A completion refused leaves its upload to be completed
 - **Integrity** — a write is checked against its `Content-MD5`, an `x-amz-checksum-*` checksum (CRC32, CRC32C, CRC64NVME, SHA1, SHA256) in a header or in the trailer of an aws-chunked body, the `x-amz-content-sha256` it was signed with, and the signature of each chunk and of the trailers of a body sent in signed chunks (`SignatureDoesNotMatch`); one that does not match is refused (`BadDigest`, `InvalidDigest`, `XAmzContentSHA256Mismatch`) and nothing is stored, on PUT and on each part. A checksum is kept; a whole-object GET or HEAD gives it when asked with `x-amz-checksum-mode: ENABLED`, and one of a part gives the part's. A multipart upload created with `x-amz-checksum-algorithm` has the checksum of its parts' checksums (`COMPOSITE`: SHA1, SHA256 and, unless asked otherwise, CRC32 and CRC32C) or of the whole object (`FULL_OBJECT`: CRC64NVME, CRC32, CRC32C); the completion is held to its `x-amz-checksum-*`, `x-amz-checksum-type` (`BadDigest`), `x-amz-mp-object-size` (`InvalidRequest`) and the checksum of each part (`InvalidPart`). An object sent without a checksum has none, where AWS adds a CRC64NVME. Only the headers say a body is aws-chunked
 - **SSE Response Headers** — `x-amz-server-side-encryption: AES256` returned on GET/PUT/HEAD when the object is encrypted; `GetBucketEncryption` gives `AES256` for a bucket without a configuration of its own, as every object is encrypted
@@ -194,7 +195,7 @@ permission on a bucket includes it; the `ObjectWrite` policy does not, and
 
 ```xml
 <SelectObjectContentRequest>
-  <Expression>SELECT s.name, s.age FROM S3Object s WHERE s.age > 25</Expression>
+  <Expression>SELECT s.name, s.age FROM S3Object s WHERE CAST(s.age AS INTEGER) > 25</Expression>
   <ExpressionType>SQL</ExpressionType>
   <InputSerialization>
     <CompressionType>NONE</CompressionType>   <!-- NONE | GZIP | BZIP2 -->
@@ -215,7 +216,9 @@ permission on a bucket includes it; the `ObjectWrite` policy does not, and
 ```
 
 **Supported input formats:** CSV, JSON Lines, uncompressed or compressed with GZIP or BZIP2. An object that is not compressed as `CompressionType` says is refused with `InvalidCompressionFormat`; one that decompresses to more than 5 GiB, with `InvalidRequest`. `BytesScanned` counts the bytes read of the stored object, `BytesProcessed` those read once decompressed. A record is at most 1,048,576 characters, as in AWS; a longer one is refused with `OverMaxRecordSize`.
-**Supported output formats:** CSV, JSON (one object per line, column order preserved, numbers as numbers)
+**Supported output formats:** CSV, JSON (one object per line, column order preserved, numbers as numbers, NULL as `null`)
+**Types:** the fields of a CSV are text, as in AWS: `CAST` them to compare them as numbers. The numbers of JSON Lines are numbers; a `null`, or a field a record does not have, is NULL.
+**Options:** CSV input takes `FileHeaderInfo`, `FieldDelimiter`, `RecordDelimiter`, `QuoteCharacter`, `QuoteEscapeCharacter` and `Comments`, which skips nothing unless it is given; CSV output, `FieldDelimiter`, `RecordDelimiter`, `QuoteCharacter`, `QuoteEscapeCharacter` and `QuoteFields`; JSON output, `RecordDelimiter`.
 **SQL engine:** SQLite — supports SELECT, WHERE, GROUP BY, ORDER BY, aggregate functions (COUNT, SUM, AVG, MIN, MAX). From v1.11.0 only a SELECT runs: any other statement in the expression ends the query with a `QueryFailed` event.
 **Parquet:** `<Parquet/>` reads a Parquet object whose columns are uncompressed or compressed with Snappy, GZIP, ZSTD, Brotli or LZ4 (`LZ4_RAW`); one with LZO columns, or the LZ4 Parquet deprecated, is refused with `InvalidRequest`. `CompressionType` must be `NONE`. Columns keep their types: integers, decimals and floating point compare and sort as numbers, a decimal with its exact value; a UUID reads in its usual form; booleans read `true` or `false`; dates, times and timestamps, the INT96 of Spark and Hive included, read as ISO 8601 text; a list, map or struct reads as its JSON; a null as NULL. A row group is at most 512 MB uncompressed, as in AWS; a larger one is refused with `InvalidRequest`. `BytesProcessed` is what the row groups hold uncompressed.
 

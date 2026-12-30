@@ -742,7 +742,7 @@ func (h *Handler) PutObjectACL(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) objectACLAsked(w http.ResponseWriter, r *http.Request, objectKey string) (asked *object.ACL, ok bool) {
 	byHeader, err := headerACL(r.Context(), r.Header)
 	if err != nil {
-		h.writeHeaderACLError(w, r, objectKey, err)
+		h.writeACLError(w, r, objectKey, err)
 		return nil, false
 	}
 	if byHeader != nil {
@@ -755,26 +755,18 @@ func (h *Handler) objectACLAsked(w http.ResponseWriter, r *http.Request, objectK
 		return nil, false
 	}
 	defer r.Body.Close()
-	var s3ACL AccessControlPolicy
+	var s3ACL acl.S3AccessControlPolicy
 	if err := xml.Unmarshal(body, &s3ACL); err != nil {
 		logrus.WithError(err).Error("PutObjectACL: Failed to parse XML")
 		h.writeError(w, "MalformedXML", "The XML is not well-formed", objectKey, r)
 		return nil, false
 	}
-	asked = &object.ACL{Owner: object.Owner{ID: s3ACL.Owner.ID, DisplayName: s3ACL.Owner.DisplayName}}
-	for _, g := range s3ACL.AccessControlList.Grants {
-		asked.Grants = append(asked.Grants, object.Grant{
-			Grantee: object.Grantee{
-				Type:         g.Grantee.Type,
-				ID:           g.Grantee.ID,
-				DisplayName:  g.Grantee.DisplayName,
-				EmailAddress: g.Grantee.EmailAddress,
-				URI:          g.Grantee.URI,
-			},
-			Permission: g.Permission,
-		})
+	inBody := acl.FromS3Format(&s3ACL)
+	if err := inBody.Validate(); err != nil {
+		h.writeACLError(w, r, objectKey, err)
+		return nil, false
 	}
-	return asked, true
+	return objectACLOf(inBody), true
 }
 
 // CopyObject copies an object from one location to another
@@ -1099,7 +1091,8 @@ func (h *Handler) validateCopySourceConditionals(w http.ResponseWriter, r *http.
 			return false
 		}
 	}
-	if ifUnmodifiedSince := r.Header.Get("x-amz-copy-source-if-unmodified-since"); ifUnmodifiedSince != "" {
+	// An If-Match that holds overrides it, as in AWS.
+	if ifUnmodifiedSince := r.Header.Get("x-amz-copy-source-if-unmodified-since"); ifUnmodifiedSince != "" && r.Header.Get("x-amz-copy-source-if-match") == "" {
 		t, parseErr := http.ParseTime(ifUnmodifiedSince)
 		if parseErr == nil && sourceObj.LastModified.After(t) {
 			h.writeError(w, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold", sourceKey, r)

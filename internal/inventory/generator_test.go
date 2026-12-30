@@ -1000,6 +1000,7 @@ func TestGenerateReport_WithEncryptionStatus(t *testing.T) {
 				TenantID: "tenant1",
 				Bucket:   "source-bucket",
 				Key:      "encrypted-file.txt",
+				ETag:     "etag",
 				Metadata: map[string]string{
 					"x-amz-server-side-encryption": "AES256",
 				},
@@ -1008,6 +1009,7 @@ func TestGenerateReport_WithEncryptionStatus(t *testing.T) {
 				TenantID: "tenant1",
 				Bucket:   "source-bucket",
 				Key:      "plain-file.txt",
+				ETag:     "etag",
 				Metadata: map[string]string{},
 			},
 		},

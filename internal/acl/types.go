@@ -67,6 +67,7 @@ const (
 	CannedACLBucketOwnerRead        = "bucket-owner-read"
 	CannedACLBucketOwnerFullControl = "bucket-owner-full-control"
 	CannedACLLogDeliveryWrite       = "log-delivery-write"
+	CannedACLAWSExecRead            = "aws-exec-read" // EC2's, which is not here: the owner's alone
 )
 
 // Well-known S3 groups
@@ -85,7 +86,8 @@ func IsValidCannedACL(cannedACL string) bool {
 		CannedACLAuthenticatedRead,
 		CannedACLBucketOwnerRead,
 		CannedACLBucketOwnerFullControl,
-		CannedACLLogDeliveryWrite:
+		CannedACLLogDeliveryWrite,
+		CannedACLAWSExecRead:
 		return true
 	}
 	return false

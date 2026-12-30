@@ -491,7 +491,7 @@ func (h *Handler) PutBucketACL(w http.ResponseWriter, r *http.Request) {
 
 	aclData, err := headerACL(r.Context(), r.Header)
 	if err != nil {
-		h.writeHeaderACLError(w, r, bucketName, err)
+		h.writeACLError(w, r, bucketName, err)
 		return
 	}
 	if aclData == nil {
@@ -512,6 +512,10 @@ func (h *Handler) PutBucketACL(w http.ResponseWriter, r *http.Request) {
 
 		// Convert from S3 format to internal format
 		aclData = acl.FromS3Format(&s3ACL)
+		if err := aclData.Validate(); err != nil {
+			h.writeACLError(w, r, bucketName, err)
+			return
+		}
 	}
 
 	// While ACLs are off AWS takes no ACL here at all, Block Public Access

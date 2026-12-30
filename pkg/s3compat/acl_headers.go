@@ -53,12 +53,14 @@ func onlyForOwner(asked *acl.ACL, ownerID string) bool {
 	return true
 }
 
-// writeHeaderACLError answers an error of headerACL.
-func (h *Handler) writeHeaderACLError(w http.ResponseWriter, r *http.Request, resource string, err error) {
+// writeACLError answers an error of headerACL, or of an ACL's Validate.
+func (h *Handler) writeACLError(w http.ResponseWriter, r *http.Request, resource string, err error) {
 	code, message := "InvalidArgument", err.Error()
 	switch {
 	case errors.Is(err, acl.ErrInvalidCannedACL):
 		message = "Invalid canned ACL: " + r.Header.Get("x-amz-acl")
+	case errors.Is(err, acl.ErrInvalidACL):
+		code = "MalformedACLError"
 	case errors.Is(err, acl.ErrGrantByEmail):
 		code = "UnresolvableGrantByEmailAddress"
 	case errors.Is(err, errTwoHeaderACLs):
@@ -72,10 +74,8 @@ func (h *Handler) writeHeaderACLError(w http.ResponseWriter, r *http.Request, re
 func (h *Handler) requireACLHeaderAllowed(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) bool {
 	asked, err := headerACL(r.Context(), r.Header)
 	switch {
-	case errors.Is(err, acl.ErrInvalidCannedACL):
-		return h.requireACLAllowed(w, r, bucketName, objectKey, false)
 	case err != nil:
-		h.writeHeaderACLError(w, r, objectKey, err)
+		h.writeACLError(w, r, objectKey, err)
 		return false
 	case asked == nil:
 		return true

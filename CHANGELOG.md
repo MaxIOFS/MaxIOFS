@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A bucket policy that grants everyone (`"*"`) the actions on tags or ACLs, `s3:*` or `s3:GetObject*` included, now does, as in AWS: name only `s3:GetObject` where everyone should only download. So do `READ_ACP` and `WRITE_ACP` to everyone in an ACL.
 - The `x-amz-grant-*` headers, ignored until now, set the ACL, as in AWS: a client that sends them gives those permissions, or is refused where the bucket has its ACLs off or blocks public ones, or when they come with `x-amz-acl` or name an email address. Remove them from the clients that do not need them.
 - A GET or HEAD of an object that sends `x-amz-server-side-encryption` is refused with `400`, as in AWS: that header is only for writes. Remove it from the reads of your clients.
+- An `aws-chunked` upload that is cut short, or is not as long as its `X-Amz-Decoded-Content-Length`, is refused with `400` (`IncompleteBody`), as in AWS: it was stored as if whole.
+- A delete with `If-Match`, or with an `ETag` in `DeleteObjects`, deletes only the object it names, as in AWS: `412` when it is another, `404` when there is none. The condition was ignored.
+- A canned ACL that does not exist, or an ACL in XML with a permission, a group or a type of grantee S3 does not have, or a grant by email address, is refused with `400`, as in AWS.
+- S3 Select reads the numbers of JSON Lines as numbers and `null` or a missing field as `NULL`, and follows `RecordDelimiter`, `QuoteCharacter`, `QuoteEscapeCharacter`, `Comments` and `QuoteFields`, ignored until now: check the queries that relied on it.
 
 ### Added
 - Form uploads take the `tagging` field, which a bucket policy sees as `s3:RequestObjectTag/<key>`.
@@ -39,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A policy on `bucket/*` covers the keys that start with `*`, as in AWS: neither its `Allow` nor its `Deny` applied to them.
 - A bucket policy that tests a tag sees the value of each when two keys differ only in case, such as `env` and `Env`: it took either one.
 - A bucket policy's condition takes booleans and numbers without quotes, as in AWS.
+- S3 Select compared and returned the numbers of JSON Lines as text: `s.age > 25` took 9 and left 100 out.
+- An inventory report of a bucket with versioning listed deleted objects as if they were there and said none was the latest; `IsMultipartUploaded` was always `false`.
+- In a cluster, an inventory report that came due while no node was the coordinator, as when every node restarts, waited up to an hour more.
+- In a cluster, an object deleted within the second it was written, in a bucket with versioning suspended, stayed on the other nodes.
+- A shared link to an object of a bucket whose name starts with `tenant-`, or whose key has a `%` followed by two hexadecimal digits, answered `403`.
+- A copy whose `x-amz-copy-source-if-match` holds is made whatever `x-amz-copy-source-if-unmodified-since` says, as in AWS.
 
 ## [1.13.0] - 2026-12-28
 

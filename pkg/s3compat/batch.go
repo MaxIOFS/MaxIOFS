@@ -25,6 +25,7 @@ type DeleteObjectsRequest struct {
 type ObjectToDelete struct {
 	Key       string `xml:"Key"`
 	VersionId string `xml:"VersionId,omitempty"`
+	ETag      string `xml:"ETag,omitempty"`
 }
 
 // DeleteObjectsResult represents the XML response for batch delete
@@ -62,6 +63,10 @@ func deleteRefusal(err error) (code, message string) {
 		return "AccessDenied", "Object is under legal hold and cannot be deleted"
 	case errors.Is(err, cluster.ErrClusterDegraded):
 		return "ServiceUnavailable", "Cluster degraded — replication quorum unavailable, retry later"
+	case errors.Is(err, object.ErrPreconditionFailed):
+		return "PreconditionFailed", "At least one of the pre-conditions you specified did not hold"
+	case errors.Is(err, object.ErrNothingToMatch):
+		return "NoSuchKey", "The specified key does not exist"
 	}
 	return "InternalError", err.Error()
 }
@@ -164,7 +169,7 @@ func (h *Handler) deleteInBatch(r *http.Request, tenantID, bucketName string, ob
 		}
 	}
 
-	d, err := h.deleteObject(ctx, h.getBucketPath(r, bucketName), obj.Key, obj.VersionId, bypass)
+	d, err := h.deleteObject(object.WithDeleteIfMatch(ctx, obj.ETag), h.getBucketPath(r, bucketName), obj.Key, obj.VersionId, bypass)
 	if errors.Is(err, object.ErrObjectNotFound) {
 		return DeletedObject{Key: obj.Key, VersionId: obj.VersionId}, nil, nil
 	}

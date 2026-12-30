@@ -1474,6 +1474,9 @@ func (m *mockShareManagerFull) GetShareByObject(ctx context.Context, bucketName,
 	if tenantID == "" {
 		tenantID = m.tenantID
 	}
+	if tenantID == "" {
+		return nil, errors.New("share not found")
+	}
 	return &share.Share{
 		BucketName: bucketName,
 		ObjectKey:  objectKey,

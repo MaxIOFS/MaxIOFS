@@ -21,6 +21,10 @@ const maxAwsChunkedTrailerLines = 64
 
 var ErrInvalidAwsChunkedSize = errors.New("invalid aws-chunked chunk size")
 
+// ErrIncompleteBody is an aws-chunked body that ends before its last chunk, or
+// is not as long as X-Amz-Decoded-Content-Length says.
+var ErrIncompleteBody = errors.New("the aws-chunked body is not complete")
+
 // AwsChunkedReader decodes AWS chunked encoding format
 // Format: {chunk-size-hex}\r\n{chunk-data}\r\n...0\r\n{trailers}\r\n
 type AwsChunkedReader struct {
@@ -28,6 +32,8 @@ type AwsChunkedReader struct {
 	buffer  bytes.Buffer
 	eof     bool
 	decoded int64
+	// declared is the length the body says it has once decoded, -1 for none.
+	declared int64
 	// trailers takes the checksums the body ends with.
 	trailers http.Header
 	// signing checks each chunk, and the trailers, of a body sent in signed
@@ -79,7 +85,8 @@ func (r *AwsChunkedReader) ChecksumTrailersInto(h http.Header) *AwsChunkedReader
 // NewAwsChunkedReader creates a new AWS chunked encoding reader
 func NewAwsChunkedReader(r io.Reader) *AwsChunkedReader {
 	return &AwsChunkedReader{
-		reader: bufio.NewReader(r),
+		reader:   bufio.NewReader(r),
+		declared: -1,
 	}
 }
 
@@ -123,7 +130,7 @@ func (r *AwsChunkedReader) readNextChunk() error {
 	chunkData := make([]byte, chunkSize)
 	_, err = io.ReadFull(r.reader, chunkData)
 	if err != nil {
-		return fmt.Errorf("failed to read chunk data: %w", err)
+		return fmt.Errorf("failed to read chunk data: %w", cutShort(err))
 	}
 	if err := r.verifyChunk(signature, chunkData); err != nil {
 		return fmt.Errorf("a chunk of %d bytes: %w", chunkSize, err)
@@ -136,7 +143,7 @@ func (r *AwsChunkedReader) readNextChunk() error {
 	// Read trailing \r\n after chunk data
 	trailing, err := r.reader.ReadString('\n')
 	if err != nil {
-		return err
+		return cutShort(err)
 	}
 
 	if strings.TrimSpace(trailing) != "" {
@@ -144,6 +151,14 @@ func (r *AwsChunkedReader) readNextChunk() error {
 	}
 
 	return nil
+}
+
+// cutShort is err, ErrIncompleteBody when it is the end of the body.
+func cutShort(err error) error {
+	if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) {
+		return ErrIncompleteBody
+	}
+	return err
 }
 
 // verifyChunk checks the signature of a chunk, when the body is signed.
@@ -160,7 +175,7 @@ func (r *AwsChunkedReader) readChunkHeader() (int64, string, error) {
 	// Read chunk size line (hex size + \r\n)
 	sizeLine, err := r.reader.ReadString('\n')
 	if err != nil {
-		return 0, "", err
+		return 0, "", cutShort(err)
 	}
 
 	sizeLine = strings.TrimSpace(sizeLine)
@@ -201,6 +216,9 @@ type awsTrailer struct{ name, value string }
 // checked, then its trailers, whose own signature is checked. Of them the
 // x-amz-checksum-* ones are kept. It gives io.EOF when all holds.
 func (r *AwsChunkedReader) readLastChunk(signature string) error {
+	if r.declared >= 0 && r.decoded != r.declared {
+		return fmt.Errorf("%w: %d bytes of the %d it declares", ErrIncompleteBody, r.decoded, r.declared)
+	}
 	if err := r.verifyChunk(signature, nil); err != nil {
 		return fmt.Errorf("the last chunk: %w", err)
 	}

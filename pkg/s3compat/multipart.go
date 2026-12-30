@@ -412,6 +412,7 @@ func (h *Handler) UploadPart(w http.ResponseWriter, r *http.Request) {
 
 		if decodedContentLength != "" {
 			if size, err := strconv.ParseInt(decodedContentLength, 10, 64); err == nil {
+				chunked.declared = size
 				r.ContentLength = size
 				r.Header.Set("Content-Length", decodedContentLength)
 			}

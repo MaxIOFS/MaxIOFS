@@ -4,7 +4,7 @@ package acl
 // Returns nil if the canned ACL is not valid
 func GetCannedACLGrants(cannedACL string, ownerID, ownerDisplayName string) []Grant {
 	switch cannedACL {
-	case CannedACLPrivate:
+	case CannedACLPrivate, CannedACLAWSExecRead:
 		return []Grant{
 			{
 				Grantee: Grantee{

@@ -939,7 +939,7 @@ func (h *Handler) createBucketRequest(w http.ResponseWriter, r *http.Request, us
 	}
 	switch {
 	case err != nil:
-		h.writeHeaderACLError(w, r, bucketName, err)
+		h.writeACLError(w, r, bucketName, err)
 	case ownership == bucket.ObjectOwnershipBucketOwnerEnforced && !onlyForOwner(createACL, user.ID):
 		h.writeError(w, "InvalidBucketAclWithObjectOwnership",
 			"Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting", bucketName, r)
@@ -1780,7 +1780,7 @@ func (h *Handler) DeleteObject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	deleted, err := h.deleteObject(r.Context(), bucketPath, objectKey, versionID, bypassGovernance)
+	deleted, err := h.deleteObject(object.WithDeleteIfMatch(r.Context(), r.Header.Get("If-Match")), bucketPath, objectKey, versionID, bypassGovernance)
 	if h.handleDeleteObjectErrors(w, r, err, bucketName, objectKey, versionID) {
 		return
 	}
@@ -2323,6 +2323,7 @@ var s3ErrorStatus = statusesOf(map[int][]string{
 		"InvalidEncryptionAlgorithmError", "InvalidTargetBucketForLogging", "InvalidCompressionFormat",
 		"OverMaxRecordSize", "AuthorizationQueryParametersError", "InvalidURI", "AccessControlListNotSupported", "UnresolvableGrantByEmailAddress",
 		"InvalidBucketAclWithObjectOwnership", "InvalidBucketAclWithBlockPublicAccessError", "TooManyConfigurations",
+		"IncompleteBody", "MalformedACLError",
 	},
 	http.StatusUnauthorized: {
 		"Unauthorized",
@@ -2739,6 +2740,50 @@ func (h *Handler) validateShareAccess(r *http.Request, bucketName, objectKey str
 		return "", "", "", fmt.Errorf("share manager not available")
 	}
 
+	// The path names the bucket and the key; the forms below are of older links.
+	shareInterface, err := h.shareManager.GetShareByObject(r.Context(), bucketName, objectKey, "")
+	if err != nil {
+		shareInterface, err = h.shareOfOlderLink(r.Context(), bucketName, objectKey)
+	}
+	if err != nil {
+		return "", "", "", err
+	}
+
+	s, ok := shareInterface.(*share.Share)
+	if !ok || s == nil {
+		return "", "", "", fmt.Errorf("share manager returned invalid type")
+	}
+	// A share is served while who made it may act: an inactive user, one of an
+	// inactive tenant or one deleted shares nothing, until it is active again.
+	// It serves what its maker may read now, as a presigned URL does.
+	if h.authManager != nil {
+		creator, err := h.authManager.GetUser(r.Context(), s.CreatedBy)
+		if err != nil || !h.authManager.AccountActive(r.Context(), creator) || !h.authManager.TenantActive(r.Context(), s.TenantID) {
+			logrus.WithFields(logrus.Fields{"bucket": s.BucketName, "object": s.ObjectKey, "tenant": s.TenantID}).
+				Warn("Unauthenticated access denied - the share's owner or tenant is not active")
+			return "", "", "", fmt.Errorf("the share's owner or tenant is not active")
+		}
+		if !h.userCanPerformS3ActionInTenant(r.Context(), creator, s.TenantID, readObjectAction(r), objectARN(s.BucketName, s.ObjectKey)) {
+			logrus.WithFields(logrus.Fields{"bucket": s.BucketName, "object": s.ObjectKey, "tenant": s.TenantID}).
+				Warn("Unauthenticated access denied - the share's owner may no longer read the object")
+			return "", "", "", fmt.Errorf("the share's owner may no longer read the object")
+		}
+	}
+
+	// Return the share's bucket/object so path resolution uses the canonical stored values
+	shareTenantID := s.TenantID
+	logrus.WithFields(logrus.Fields{
+		"bucket":   s.BucketName,
+		"object":   s.ObjectKey,
+		"tenantID": shareTenantID,
+	}).Info("Shared object access - bypassing authentication")
+
+	return s.BucketName, s.ObjectKey, shareTenantID, nil
+}
+
+// shareOfOlderLink is the share of a link that names the tenant before the
+// bucket, or whose key is escaped twice.
+func (h *Handler) shareOfOlderLink(ctx context.Context, bucketName, objectKey string) (interface{}, error) {
 	realBucket := bucketName
 	realObject := objectKey
 	extractedTenant := ""
@@ -2773,7 +2818,7 @@ func (h *Handler) validateShareAccess(r *http.Request, bucketName, objectKey str
 		lookupObject = d
 	}
 
-	shareInterface, err := h.shareManager.GetShareByObject(r.Context(), lookupBucket, lookupObject, extractedTenant)
+	shareInterface, err := h.shareManager.GetShareByObject(ctx, lookupBucket, lookupObject, extractedTenant)
 	if err != nil {
 		logrus.WithFields(logrus.Fields{
 			"bucket": lookupBucket,
@@ -2781,39 +2826,9 @@ func (h *Handler) validateShareAccess(r *http.Request, bucketName, objectKey str
 			"tenant": extractedTenant,
 			"error":  err.Error(),
 		}).Warn("Unauthenticated access denied - no active share found")
-		return "", "", "", err
+		return nil, err
 	}
-
-	s, ok := shareInterface.(*share.Share)
-	if !ok || s == nil {
-		return "", "", "", fmt.Errorf("share manager returned invalid type")
-	}
-	// A share is served while who made it may act: an inactive user, one of an
-	// inactive tenant or one deleted shares nothing, until it is active again.
-	// It serves what its maker may read now, as a presigned URL does.
-	if h.authManager != nil {
-		creator, err := h.authManager.GetUser(r.Context(), s.CreatedBy)
-		if err != nil || !h.authManager.AccountActive(r.Context(), creator) || !h.authManager.TenantActive(r.Context(), s.TenantID) {
-			logrus.WithFields(logrus.Fields{"bucket": s.BucketName, "object": s.ObjectKey, "tenant": s.TenantID}).
-				Warn("Unauthenticated access denied - the share's owner or tenant is not active")
-			return "", "", "", fmt.Errorf("the share's owner or tenant is not active")
-		}
-		if !h.userCanPerformS3ActionInTenant(r.Context(), creator, s.TenantID, readObjectAction(r), objectARN(s.BucketName, s.ObjectKey)) {
-			logrus.WithFields(logrus.Fields{"bucket": s.BucketName, "object": s.ObjectKey, "tenant": s.TenantID}).
-				Warn("Unauthenticated access denied - the share's owner may no longer read the object")
-			return "", "", "", fmt.Errorf("the share's owner may no longer read the object")
-		}
-	}
-
-	// Return the share's bucket/object so path resolution uses the canonical stored values
-	shareTenantID := s.TenantID
-	logrus.WithFields(logrus.Fields{
-		"bucket":   s.BucketName,
-		"object":   s.ObjectKey,
-		"tenantID": shareTenantID,
-	}).Info("Shared object access - bypassing authentication")
-
-	return s.BucketName, s.ObjectKey, shareTenantID, nil
+	return shareInterface, nil
 }
 
 // sendRangeResponse sends a partial content response for Range requests
@@ -3472,6 +3487,7 @@ func (h *Handler) detectAndDecodeAwsChunked(
 		// Update Content-Length header for storage layer
 		if decodedContentLength != "" {
 			if size, err := strconv.ParseInt(decodedContentLength, 10, 64); err == nil {
+				chunked.declared = size
 				r.ContentLength = size
 				r.Header.Set("Content-Length", decodedContentLength)
 			}
@@ -3514,6 +3530,8 @@ func (h *Handler) writeObjectWriteError(w http.ResponseWriter, r *http.Request, 
 		h.writeError(w, "InvalidDigest", err.Error(), objectKey, r)
 	case errors.Is(err, object.ErrUnknownChecksum), errors.Is(err, object.ErrInvalidChecksumRequest):
 		h.writeError(w, "InvalidRequest", err.Error(), objectKey, r)
+	case errors.Is(err, ErrIncompleteBody):
+		h.writeError(w, "IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header", objectKey, r)
 	case errors.Is(err, ErrInvalidAwsChunkedSize):
 		h.writeError(w, "InvalidRequest", "The aws-chunked body is malformed", objectKey, r)
 	case errors.Is(err, auth.ErrChunkSignatureMismatch):

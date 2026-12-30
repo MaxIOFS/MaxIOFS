@@ -892,7 +892,9 @@ func (s *Server) wireCallbacks(buckets bucket.Manager) {
 	})
 
 	// A new coordinator holds the state every node is to hold: it sends it now.
+	// The inventory reports are its job from here on.
 	s.leaderMgr.OnElected(func() {
+		s.inventoryWorker.RunSoon()
 		s.goWorker("push state as the new coordinator", func() {
 			ctx := s.serverCtx
 			if ctx == nil {

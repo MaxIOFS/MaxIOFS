@@ -27,6 +27,7 @@ var (
 	ErrInvalidPath         = errors.New("invalid object path")
 	ErrInvalidRange        = errors.New("invalid range")
 	ErrPreconditionFailed  = errors.New("precondition failed")
+	ErrNothingToMatch      = errors.New("no object to match the condition of a delete")
 	ErrMayOnlyCreate       = errors.New("the caller may create the object, not replace it")
 	ErrNotModified         = errors.New("not modified")
 	ErrInvalidUploadID     = errors.New("invalid upload ID")

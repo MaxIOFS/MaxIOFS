@@ -2,21 +2,22 @@ package s3compat
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/gorilla/mux"
 	"github.com/maxiofs/maxiofs/internal/auth"
@@ -200,9 +201,10 @@ func newRowWriter(db *sql.DB) *rowWriter {
 	return &rowWriter{db: db, index: map[string]int{}}
 }
 
-// ensureColumns extends the table so every named column exists.
-func (rw *rowWriter) ensureColumns(names []string) error {
-	var fresh []string
+// ensureColumns extends the table so every named column exists, TEXT unless
+// types names its type.
+func (rw *rowWriter) ensureColumns(names []string, types map[string]string) error {
+	var fresh, freshTypes []string
 	for _, name := range names {
 		if _, ok := rw.index[name]; ok {
 			continue
@@ -210,18 +212,19 @@ func (rw *rowWriter) ensureColumns(names []string) error {
 		rw.index[name] = len(rw.cols)
 		rw.cols = append(rw.cols, name)
 		fresh = append(fresh, name)
+		freshTypes = append(freshTypes, cmp.Or(types[name], "TEXT"))
 	}
 	if len(fresh) == 0 {
 		return nil
 	}
 
 	if rw.tx == nil {
-		if err := rw.begin(nil); err != nil {
+		if err := rw.begin(freshTypes); err != nil {
 			return err
 		}
 	} else {
-		for _, name := range fresh {
-			if _, err := rw.tx.Exec(`ALTER TABLE s3object ADD COLUMN ` + quoteColIdent(name) + ` TEXT`); err != nil {
+		for i, name := range fresh {
+			if _, err := rw.tx.Exec(`ALTER TABLE s3object ADD COLUMN ` + quoteColIdent(name) + ` ` + freshTypes[i]); err != nil {
 				return err
 			}
 		}
@@ -310,14 +313,14 @@ func (rw *rowWriter) insert(values []interface{}) error {
 }
 
 // writeNamed inserts one row given values by column name.
-func (rw *rowWriter) writeNamed(values map[string]string) error {
-	row := make([]string, len(rw.cols))
+func (rw *rowWriter) writeNamed(values map[string]any) error {
+	row := make([]any, len(rw.cols))
 	for name, v := range values {
 		if i, ok := rw.index[name]; ok {
 			row[i] = v
 		}
 	}
-	return rw.writeValues(row)
+	return rw.insert(row)
 }
 
 func (rw *rowWriter) commit() error {
@@ -393,20 +396,13 @@ func selectComma(delimiter string) rune {
 
 // csvRecords reads the records of a CSV, none longer than one may be.
 type csvRecords struct {
-	*csv.Reader
+	csvSource
 	guard *recordGuard
 }
 
-func newCSVRecords(r io.Reader, delimiter string) csvRecords {
+func newCSVRecords(r io.Reader, cfg *selectCSVIn) csvRecords {
 	guard := &recordGuard{r: r}
-	cr := csv.NewReader(guard)
-	cr.Comma = selectComma(delimiter)
-	cr.LazyQuotes = true
-	// Trimmed, the space of an empty field divided by spaces is taken for it.
-	cr.TrimLeadingSpace = !unicode.IsSpace(cr.Comma)
-	cr.FieldsPerRecord = -1
-	cr.ReuseRecord = true // the record is copied into the insert before the next read
-	return csvRecords{cr, guard}
+	return csvRecords{newCSVSource(guard, cfg), guard}
 }
 
 // next is the next record, io.EOF after the last.
@@ -443,7 +439,7 @@ func loadCSV(db *sql.DB, r io.Reader, cfg *selectCSVIn) (cols []string, scanned 
 		cfg = &selectCSVIn{}
 	}
 	header := strings.ToUpper(cfg.FileHeaderInfo)
-	records := newCSVRecords(r, cfg.FieldDelimiter)
+	records := newCSVRecords(r, cfg)
 	defer func() { scanned = records.guard.n }()
 	writer := newRowWriter(db)
 	defer writer.rollback()
@@ -456,7 +452,7 @@ func loadCSV(db *sql.DB, r io.Reader, cfg *selectCSVIn) (cols []string, scanned 
 		return nil, 0, err
 	}
 	cols = csvColumns(record, header)
-	if err := writer.ensureColumns(cols); err != nil {
+	if err := writer.ensureColumns(cols, nil); err != nil {
 		return nil, 0, err
 	}
 	// The first record is data unless it is a header, used or not.
@@ -481,9 +477,24 @@ func loadCSV(db *sql.DB, r io.Reader, cfg *selectCSVIn) (cols []string, scanned 
 func loadJSONLines(db *sql.DB, r io.Reader) (cols []string, scanned int64, err error) {
 	counter := &recordGuard{r: r}
 	dec := json.NewDecoder(counter)
+	dec.UseNumber()
 
 	writer := newRowWriter(db)
 	defer writer.rollback()
+	// A field takes its column, and its type, from its first value: untyped are
+	// those seen only as null, blank the records before there is any column.
+	untyped, blank := map[string]bool{}, 0
+	addColumns := func(names []string, types map[string]string) error {
+		if err := writer.ensureColumns(names, types); err != nil || len(writer.cols) == 0 {
+			return err
+		}
+		for ; blank > 0; blank-- {
+			if err := writer.writeNamed(nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	for {
 		var obj map[string]interface{}
@@ -498,22 +509,32 @@ func loadJSONLines(db *sql.DB, r io.Reader) (cols []string, scanned int64, err e
 			return nil, counter.n, fmt.Errorf("parsing JSON lines: %w", decErr)
 		}
 
-		names := make([]string, 0, len(obj))
-		for k := range obj {
+		names, types := make([]string, 0, len(obj)), map[string]string{}
+		for k, v := range obj {
+			switch v.(type) {
+			case nil:
+				untyped[k] = true
+				continue
+			case json.Number:
+				types[k] = "NUMERIC"
+			}
 			names = append(names, k)
+			obj[k] = jsonFieldValue(v)
 		}
 		sort.Strings(names) // a map iterates at random; columns must not
-		if err := writer.ensureColumns(names); err != nil {
+		if err := addColumns(names, types); err != nil {
 			return nil, counter.n, err
 		}
-
-		values := make(map[string]string, len(obj))
-		for k, v := range obj {
-			values[k] = jsonFieldToText(v)
+		if len(writer.cols) == 0 {
+			blank++
+			continue
 		}
-		if err := writer.writeNamed(values); err != nil {
+		if err := writer.writeNamed(obj); err != nil {
 			return nil, counter.n, err
 		}
+	}
+	if err := addColumns(slices.Sorted(maps.Keys(untyped)), nil); err != nil {
+		return nil, counter.n, err
 	}
 
 	if err := writer.commit(); err != nil {
@@ -522,13 +543,22 @@ func loadJSONLines(db *sql.DB, r io.Reader) (cols []string, scanned int64, err e
 	return writer.cols, counter.n, nil
 }
 
-// jsonFieldToText renders a JSON value as the text the query engine stores.
-func jsonFieldToText(v interface{}) string {
+// jsonFieldValue is a JSON value as the query engine stores it: a number, or
+// text, that of its JSON for what is neither.
+// shortcut: in a column whose first value is a number, a text that reads as one
+// ("007") is stored as it; type each value when someone mixes them.
+func jsonFieldValue(v interface{}) interface{} {
 	switch vv := v.(type) {
 	case string:
 		return vv
-	case nil:
-		return ""
+	case json.Number:
+		if n, err := vv.Int64(); err == nil {
+			return n
+		}
+		if f, err := vv.Float64(); err == nil {
+			return f
+		}
+		return vv.String()
 	default:
 		b, _ := json.Marshal(vv)
 		return string(b)
@@ -536,10 +566,10 @@ func jsonFieldToText(v interface{}) string {
 }
 
 // jsonOutputValue is a value of a JSON record: a number as a number, as S3
-// returns it, anything else as its text.
+// returns it, NULL as null, anything else as its text.
 func jsonOutputValue(v any, text string) []byte {
 	switch v.(type) {
-	case int64, float64:
+	case nil, int64, float64:
 		if b, err := json.Marshal(v); err == nil {
 			return b
 		}
@@ -627,7 +657,8 @@ type selectRecords struct {
 	w       io.Writer
 	flusher http.Flusher
 	cols    []string
-	csv     *csv.Writer // nil when the answer is JSON
+	csv     *csvAnswer // nil when the answer is JSON
+	record  string     // what ends a JSON record
 	buf     bytes.Buffer
 	rows    int
 	sent    int64
@@ -636,10 +667,9 @@ type selectRecords struct {
 func newSelectRecords(w io.Writer, flusher http.Flusher, cols []string, out selectOutputSerial) *selectRecords {
 	s := &selectRecords{w: w, flusher: flusher, cols: cols}
 	if out.JSON == nil {
-		s.csv = csv.NewWriter(&s.buf)
-		if out.CSV != nil {
-			s.csv.Comma = selectComma(out.CSV.FieldDelimiter)
-		}
+		s.csv = newCSVAnswer(out.CSV)
+	} else {
+		s.record = selectRecordDelimiter(out.JSON.RecordDelimiter)
 	}
 	return s
 }
@@ -652,11 +682,8 @@ func (s *selectRecords) write(values []any) error {
 	}
 	if s.csv == nil {
 		s.writeJSON(values, texts)
-	} else {
-		if err := s.csv.Write(texts); err != nil {
-			return err
-		}
-		s.csv.Flush()
+	} else if err := s.csv.append(&s.buf, texts); err != nil {
+		return err
 	}
 	if s.rows++; s.rows < selectBatchRows {
 		return nil
@@ -676,7 +703,8 @@ func (s *selectRecords) writeJSON(values []any, texts []string) {
 		s.buf.WriteByte(':')
 		s.buf.Write(jsonOutputValue(values[i], texts[i]))
 	}
-	s.buf.WriteString("}\n")
+	s.buf.WriteByte('}')
+	s.buf.WriteString(s.record)
 }
 
 // flush sends the records written since the last event.

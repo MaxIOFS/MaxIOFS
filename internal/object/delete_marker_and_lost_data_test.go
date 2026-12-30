@@ -75,3 +75,28 @@ func TestACopiedNullMarkerOfTheSameSecondKeepsTheNullVersion(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, isMetadataDeleteMarker(kept))
 }
+
+// Within one second, when each was written says whether a copied null marker
+// comes after the null version, current or behind a newer one.
+func TestACopiedNullMarkerWrittenAfterTheNullVersionReplacesIt(t *testing.T) {
+	for name, behind := range map[string]bool{"current": false, "behind a newer version": true} {
+		for step, replaces := range map[time.Duration]bool{time.Nanosecond: true, -time.Nanosecond: false} {
+			om, _, meta := managerWithBucket(t, "Suspended")
+			_, err := om.PutObject(t.Context(), "v", "k", strings.NewReader("data"), http.Header{})
+			require.NoError(t, err)
+			if behind {
+				_, err = om.PutObject(WithReplicatedVersionID(t.Context(), generateVersionID()), "v", "k", strings.NewReader("newer"), http.Header{})
+				require.NoError(t, err)
+			}
+			null, err := meta.GetObject(t.Context(), "v", "k", metadata.NullVersionID)
+			require.NoError(t, err)
+			copyCtx := WithReplicatedWrittenAt(WithReplicatedLastModified(WithReplicatedVersionID(t.Context(), metadata.NullVersionID), null.LastModified),
+				null.WrittenAt+int64(step))
+			_, err = om.DeleteObject(copyCtx, "v", "k", false)
+			require.NoError(t, err)
+			now, err := meta.GetObject(t.Context(), "v", "k", metadata.NullVersionID)
+			require.NoError(t, err)
+			assert.Equal(t, replaces, isMetadataDeleteMarker(now), "%s, %s", name, step)
+		}
+	}
+}
