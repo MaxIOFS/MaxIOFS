@@ -284,7 +284,7 @@ func inAddressRange(requestValue, cidr string) bool {
 // ending in IfExists; ForAnyValue does not.
 func evaluateOperator(operator string, requestValues []string, expected interface{}) bool {
 	op, set, ifExists, known := conditionOperatorNamed(operator)
-	policyValues := toStringSlice(expected)
+	policyValues := conditionValues(expected)
 	if !known || len(policyValues) == 0 {
 		return false
 	}
@@ -340,13 +340,13 @@ func readWithPattern(pattern, s []rune) (int, bool) {
 	var matchIdx int
 
 	for si < len(s) {
-		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]) {
-			pi++
-			si++
-		} else if pi < len(pattern) && pattern[pi] == '*' {
+		if pi < len(pattern) && pattern[pi] == '*' { // first: s may hold a '*' too
 			starIdx = pi
 			matchIdx = si
 			pi++
+		} else if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]) {
+			pi++
+			si++
 		} else if starIdx != -1 {
 			pi = starIdx + 1
 			matchIdx++
@@ -384,7 +384,27 @@ func ipMatchesCIDR(ip net.IP, cidr string) bool {
 	return false
 }
 
-// toStringSlice normalises a condition value (string or []interface{}) to []string.
+// conditionValues are what a condition names; booleans and numbers may go unquoted, as in AWS.
+func conditionValues(v interface{}) []string {
+	list, ok := v.([]interface{})
+	if !ok {
+		list = []interface{}{v}
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		switch val := item.(type) {
+		case string:
+			out = append(out, val)
+		case bool:
+			out = append(out, strconv.FormatBool(val))
+		case float64:
+			out = append(out, strconv.FormatFloat(val, 'f', -1, 64))
+		}
+	}
+	return out
+}
+
+// toStringSlice normalises a policy element (string or []interface{}) to []string.
 func toStringSlice(v interface{}) []string {
 	switch val := v.(type) {
 	case string:

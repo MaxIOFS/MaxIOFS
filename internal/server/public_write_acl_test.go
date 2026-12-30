@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -105,6 +107,53 @@ func TestAPublicWriteACLReplacesNothingCreatedMeanwhile(t *testing.T) {
 	out, err := m.owner.HeadObject(m.ctx, &s3.HeadObjectInput{Bucket: aws.String("inbox"), Key: aws.String("late")})
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, aws.ToInt64(out.ContentLength))
+}
+
+// With the ID of an upload finished already, no write replaces the object.
+func TestAFinishedUploadsIDReplacesNothing(t *testing.T) {
+	m := newMultipartTenants(t)
+	m.bucket("inbox", types.ObjectOwnershipObjectWriter, "")
+	name, key := aws.String("inbox"), aws.String("k")
+	_, err := m.owner.PutBucketAcl(m.ctx, &s3.PutBucketAclInput{Bucket: name, ACL: types.BucketCannedACLPublicReadWrite})
+	require.NoError(t, err)
+	id, err := m.create(m.outsider, "inbox", "k")
+	require.NoError(t, err)
+	_, err = m.outsider.AbortMultipartUpload(m.ctx, &s3.AbortMultipartUploadInput{Bucket: name, Key: key, UploadId: aws.String(id)})
+	require.NoError(t, err)
+	for _, k := range []string{"k", "source"} {
+		_, err = m.owner.PutObject(m.ctx, &s3.PutObjectInput{Bucket: name, Key: aws.String(k), Body: strings.NewReader("x" + k), ACL: types.ObjectCannedACLPublicRead})
+		require.NoError(t, err)
+	}
+
+	var form bytes.Buffer
+	fields := multipart.NewWriter(&form)
+	require.NoError(t, fields.WriteField("key", "k"))
+	file, err := fields.CreateFormFile("file", "f")
+	require.NoError(t, err)
+	_, err = file.Write([]byte("anonymous"))
+	require.NoError(t, err)
+	require.NoError(t, fields.Close())
+
+	for _, c := range []struct {
+		name, method, path, body string
+		header                   map[string]string
+	}{
+		{"an upload", http.MethodPut, "/inbox/k", "anonymous", nil},
+		{"a copy", http.MethodPut, "/inbox/k", "", map[string]string{"x-amz-copy-source": "/inbox/source"}},
+		{"a form", http.MethodPost, "/inbox", form.String(), map[string]string{"Content-Type": fields.FormDataContentType()}},
+	} {
+		req := httptest.NewRequest(c.method, c.path+"?uploadId="+id, strings.NewReader(c.body))
+		req.Header.Set("User-Agent", "aws-sdk-go")
+		for k, v := range c.header {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		m.s.httpServer.Handler.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code, "%s: %s", c.name, w.Body.String())
+		out, err := m.owner.HeadObject(m.ctx, &s3.HeadObjectInput{Bucket: name, Key: key})
+		require.NoError(t, err)
+		assert.EqualValues(t, 2, aws.ToInt64(out.ContentLength), c.name)
+	}
 }
 
 type createsOnRead struct {

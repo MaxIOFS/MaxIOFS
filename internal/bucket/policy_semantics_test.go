@@ -169,6 +169,11 @@ func TestWildcardsMatchAsAWSReadsThem(t *testing.T) {
 		{"", "a", false},
 		{"a", "", false},
 		{"x", "y", false},
+		{"b/*", "b/*x", true}, // a '*' in the text is a character like any other
+		{"b/*x", "b/*yx", true},
+		{"b/*", "b/*", true},
+		{"b/?x", "b/*x", true},
+		{"b/*x", "b/*y", false},
 	}
 	for _, c := range cases {
 		assert.Equal(t, c.matches, wildcardMatch(c.pattern, c.text), "%q against %q", c.pattern, c.text)

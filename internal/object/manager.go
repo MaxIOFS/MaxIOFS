@@ -2334,7 +2334,11 @@ func (om *objectManager) CreateMultipartUpload(ctx context.Context, bucket, key 
 		metadata[uploadTagging] = tagging
 	}
 	for _, name := range uploadPolicyHeaders {
-		if v := headers.Get(name); v != "" {
+		v := headers.Get(name)
+		if strings.HasPrefix(name, "x-amz-grant-") { // the ACL takes them all
+			v = strings.Join(headers.Values(name), ",")
+		}
+		if v != "" {
 			metadata[uploadPolicyPrefix+name] = v
 		}
 	}

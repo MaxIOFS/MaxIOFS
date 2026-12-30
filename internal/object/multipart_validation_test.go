@@ -93,12 +93,13 @@ func TestMultipartUploadFiltersRequestHeadersFromFinalUserMetadata(t *testing.T)
 	bucket = "tenant-1/" + bucket
 
 	headers := http.Header{
-		"Authorization": []string{"AWS4-HMAC-SHA256 Credential=should-not-persist"},
-		"User-Agent":    []string{"aws-cli/test"},
-		"X-Amz-Date":    []string{"20260503T120000Z"},
-		"Host":          []string{"localhost:8080"},
-		"Content-Type":  []string{"text/plain"},
-		"X-Amz-Acl":     []string{"public-read"},
+		"Authorization":    []string{"AWS4-HMAC-SHA256 Credential=should-not-persist"},
+		"User-Agent":       []string{"aws-cli/test"},
+		"X-Amz-Date":       []string{"20260503T120000Z"},
+		"Host":             []string{"localhost:8080"},
+		"Content-Type":     []string{"text/plain"},
+		"X-Amz-Acl":        []string{"public-read"},
+		"X-Amz-Grant-Read": []string{"id=a", "id=b"},
 		"X-Amz-Meta-Owner": []string{
 			"release-test",
 		},
@@ -107,6 +108,7 @@ func TestMultipartUploadFiltersRequestHeadersFromFinalUserMetadata(t *testing.T)
 	upload, err := om.CreateMultipartUpload(ctx, bucket, key, headers)
 	require.NoError(t, err)
 	require.Equal(t, "public-read", UploadPolicyHeaders(upload.Metadata).Get("x-amz-acl"), "multipart state must preserve canned ACL for S3 handler")
+	require.Equal(t, "id=a,id=b", UploadPolicyHeaders(upload.Metadata).Get("x-amz-grant-read"), "a grant header sent twice is one list")
 	require.NotContains(t, upload.Metadata, "authorization")
 	require.NotContains(t, upload.Metadata, "user-agent")
 	require.NotContains(t, upload.Metadata, "x-amz-date")

@@ -33,7 +33,7 @@ var grantHeaders = []grantHeader{
 
 // HasHeaderGrants reports whether a request grants permissions by header.
 func HasHeaderGrants(h http.Header) bool {
-	return slices.ContainsFunc(grantHeaders, func(g grantHeader) bool { return h.Get(g.name) != "" })
+	return slices.ContainsFunc(grantHeaders, func(g grantHeader) bool { return strings.Join(h.Values(g.name), "") != "" })
 }
 
 // HeaderGrants are the grants of the x-amz-grant-* headers of a request, each

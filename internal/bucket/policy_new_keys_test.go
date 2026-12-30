@@ -102,3 +102,42 @@ func TestAStatementForAServiceNamesNoOne(t *testing.T) {
 		assert.Equal(t, DecisionDeny, decide(t, statement, PolicyEvaluationRequest{Principal: principal, Action: "s3:PutObject", Resource: "arn:aws:s3:::b/logs/x"}), principal)
 	}
 }
+
+// Tags whose keys differ only in case do not hide each other.
+func TestTagsThatDifferInCaseAreBothSeen(t *testing.T) {
+	tags := map[string]string{"env": "secret", "Env": "public"}
+	for range 50 { // a map's order changes
+		assert.Equal(t, []string{"public", "secret"}, RequestTagKeys(tags)["s3:requestobjecttag/env"])
+		assert.Equal(t, []string{"public", "secret"}, tagKeys(existingObjectTagKey, tags)["s3:existingobjecttag/env"])
+	}
+}
+
+// A grant header sent more than once is one list, as the ACL takes it.
+func TestAPolicySeesEveryGrantHeader(t *testing.T) {
+	keys := RequestConditionKeys(http.Header{"X-Amz-Grant-Read": {`id="me"`, `uri="AllUsers"`}, "X-Amz-Acl": {"private", "public-read"}}, nil)
+	assert.Equal(t, []string{`id="me",uri="AllUsers"`}, keys["s3:x-amz-grant-read"])
+	assert.Equal(t, []string{"private"}, keys["s3:x-amz-acl"], "only the first canned ACL is applied")
+	for condition, want := range map[string]PolicyDecision{
+		`{"StringLike":{"s3:x-amz-grant-read":"*AllUsers*"}}`:  DecisionAllow,
+		`{"StringEquals":{"s3:x-amz-grant-read":"id=\"me\""}}`: DecisionDeny,
+	} {
+		statement := `{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*","Condition":` + condition + `}`
+		assert.Equal(t, want, decide(t, statement, PolicyEvaluationRequest{Action: "s3:PutObject", Resource: "arn:aws:s3:::b/k", Keys: keys}), condition)
+	}
+}
+
+// A boolean or a number may go unquoted in a condition, and nowhere else.
+func TestAConditionTakesUnquotedValues(t *testing.T) {
+	for condition, denied := range map[string]bool{
+		`{"Bool":{"aws:SecureTransport":false}}`:                        true,
+		`{"Bool":{"aws:SecureTransport":[true]}}`:                       false,
+		`{"Null":{"s3:x-amz-acl":true}}`:                                true,
+		`{"StringEquals":{"s3:RequestObjectTag/account":123456789012}}`: true,
+	} {
+		statement := `{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*","Condition":` + condition + `}`
+		got := decide(t, statement, PolicyEvaluationRequest{Action: "s3:PutObject", Resource: "arn:aws:s3:::b/k", Keys: RequestTagKeys(map[string]string{"account": "123456789012"})})
+		assert.Equal(t, denied, got == DecisionExplicitDeny, condition)
+	}
+	_, err := ValidatePolicy([]byte(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":true},"Action":"s3:*","Resource":"arn:aws:s3:::b/*"}]}`), "b")
+	assert.ErrorIs(t, err, ErrMalformedPolicy)
+}

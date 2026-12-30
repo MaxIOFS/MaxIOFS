@@ -180,13 +180,13 @@ func stsWildcardMatch(pattern, s string) bool {
 	starIdx, matchIdx := -1, 0
 	for si < len(s) {
 		switch {
-		case pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]):
-			pi++
-			si++
-		case pi < len(pattern) && pattern[pi] == '*':
+		case pi < len(pattern) && pattern[pi] == '*': // first: s may hold a '*' too
 			starIdx = pi
 			matchIdx = si
 			pi++
+		case pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]):
+			pi++
+			si++
 		case starIdx != -1:
 			pi = starIdx + 1
 			matchIdx++

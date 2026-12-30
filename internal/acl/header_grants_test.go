@@ -23,6 +23,7 @@ func TestHeaderGrants(t *testing.T) {
 	}, grants)
 	assert.True(t, HasHeaderGrants(h))
 	assert.False(t, HasHeaderGrants(http.Header{"X-Amz-Acl": {"private"}}))
+	assert.True(t, HasHeaderGrants(http.Header{"X-Amz-Grant-Read": {"", "id=a"}}), "an empty one hides no other")
 
 	for value, want := range map[string]error{
 		"a":                                   ErrInvalidGrantHeader,

@@ -144,7 +144,7 @@ func validateConditions(condition map[string]interface{}) error {
 			return fmt.Errorf("condition %s is malformed", operator)
 		}
 		for key, value := range keys {
-			if err := validateConditionValues(operator, key, toStringSlice(value), op); err != nil {
+			if err := validateConditionValues(operator, key, conditionValues(value), op); err != nil {
 				return err
 			}
 		}

@@ -88,10 +88,12 @@ func RequestTagKeys(tags map[string]string) map[string][]string {
 	return keys
 }
 
+// tagKeys gives tags whose keys differ only in case one condition key, with every value.
 func tagKeys(prefix string, tags map[string]string) map[string][]string {
 	keys := make(map[string][]string, len(tags)+1)
-	for tag, value := range tags {
-		keys[prefix+strings.ToLower(tag)] = []string{value}
+	for _, tag := range slices.Sorted(maps.Keys(tags)) {
+		key := prefix + strings.ToLower(tag)
+		keys[key] = append(keys[key], tags[tag])
 	}
 	return keys
 }
@@ -123,6 +125,9 @@ func RequestConditionKeys(header http.Header, query url.Values) map[string][]str
 		if name, ok := strings.CutPrefix(key, "s3:x-amz-"); ok {
 			if values := header.Values("x-amz-" + name); len(values) > 0 {
 				set(key, values[0])
+				if strings.HasPrefix(name, "grant-") { // the ACL takes them all
+					set(key, strings.Join(values, ","))
+				}
 			}
 		}
 	}

@@ -3433,12 +3433,11 @@ func (h *Handler) validateBucketWritePermission(
 // mayOnlyCreate: public WRITE lets anyone but the objects' owner create one, as
 // in AWS. It marks r, so that the write replaces none created meanwhile.
 func (h *Handler) mayOnlyCreate(r *http.Request, bucketName, objectKey string) bool {
-	path := h.getBucketPath(r, bucketName)
-	if id := r.URL.Query().Get("uploadId"); id != "" && h.finishedUploadOf(r, id, path, objectKey) != nil {
-		return true // the object is this upload's: its completion, sent again
-	}
-	ctx := object.WithOnlyCreates(r.Context())
-	if h.objectManager.CheckWriteConditions(ctx, path, objectKey, nil) != nil {
+	path, ctx := h.getBucketPath(r, bucketName), object.WithOnlyCreates(r.Context())
+	id := r.URL.Query().Get("uploadId")
+	// A completion sent again finds its own object and writes nothing.
+	repeated := id != "" && h.finishedUploadOf(r, id, path, objectKey) != nil
+	if !repeated && h.objectManager.CheckWriteConditions(ctx, path, objectKey, nil) != nil {
 		return false
 	}
 	*r = *r.WithContext(ctx)

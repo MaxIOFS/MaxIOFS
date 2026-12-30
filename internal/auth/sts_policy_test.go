@@ -130,6 +130,15 @@ func TestEvaluateSessionPolicy_Wildcards(t *testing.T) {
 	assert.True(t, EvaluateSessionPolicy(policy, ActionGetObjectTagging, "arn:aws:s3:::backups/2026/jan.tar"))
 	assert.False(t, EvaluateSessionPolicy(policy, ActionGetObject, "arn:aws:s3:::backups/2025/jan.tar"))
 	assert.False(t, EvaluateSessionPolicy(policy, ActionPutObject, "arn:aws:s3:::backups/2026/jan.tar"))
+
+	// A '*' in the key is a character like any other.
+	assert.True(t, EvaluateSessionPolicy(policy, ActionGetObject, "arn:aws:s3:::backups/2026/*jan.tar"))
+	policy, err = ParseSessionPolicy(`{"Statement":[
+		{"Effect":"Allow","Action":"s3:*","Resource":"*"},
+		{"Effect":"Deny","Action":"s3:*","Resource":"backups/*"}
+	]}`)
+	require.NoError(t, err)
+	assert.False(t, EvaluateSessionPolicy(policy, ActionGetObject, "arn:aws:s3:::backups/*jan.tar"))
 }
 
 // --- Action mapping ---

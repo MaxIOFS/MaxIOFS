@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An upload, a multipart upload or a copy that sends tags needs `s3:PutObjectTagging` besides `s3:PutObject`, as in AWS. The *write* permission on a bucket has it; add it, or `ObjectManageTags`, to users with `ObjectWrite` or a policy of their own whose clients send `x-amz-tagging`.
 - WRITE to everyone in a bucket's ACL (`public-read-write`) only creates objects, as in AWS: replacing or deleting them takes a bucket policy, or a user of the bucket's tenant.
 - A bucket policy that grants everyone (`"*"`) the actions on tags or ACLs, `s3:*` or `s3:GetObject*` included, now does, as in AWS: name only `s3:GetObject` where everyone should only download. So do `READ_ACP` and `WRITE_ACP` to everyone in an ACL.
+- The `x-amz-grant-*` headers, ignored until now, set the ACL, as in AWS: a client that sends them gives those permissions, or is refused where the bucket has its ACLs off or blocks public ones, or when they come with `x-amz-acl` or name an email address. Remove them from the clients that do not need them.
+- A GET or HEAD of an object that sends `x-amz-server-side-encryption` is refused with `400`, as in AWS: that header is only for writes. Remove it from the reads of your clients.
 
 ### Added
 - Form uploads take the `tagging` field, which a bucket policy sees as `s3:RequestObjectTag/<key>`.
@@ -34,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a cluster, an access key deactivated on one node and activated again on another right after no longer stays inactive on the first.
 - A node that joins a cluster learns the storage class of every other node, not only its own.
 - With a node down for long, the *cluster degraded* notice is no longer sent twice every five minutes.
+- A policy on `bucket/*` covers the keys that start with `*`, as in AWS: neither its `Allow` nor its `Deny` applied to them.
+- A bucket policy that tests a tag sees the value of each when two keys differ only in case, such as `env` and `Env`: it took either one.
+- A bucket policy's condition takes booleans and numbers without quotes, as in AWS.
 
 ## [1.13.0] - 2026-12-28
 
